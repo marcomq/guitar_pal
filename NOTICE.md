@@ -8,6 +8,7 @@ Guitar Pal, Copyright (c) 2026 Marco Mengelkoch, is licensed under MIT OR Apache
 | Part | From | Note |
 |---|---|---|
 | `rust/guitar_pal/src/audio/` (duplex setup, mic ring, device choice) | glo-mobile `rust/glo-core/src/audio.rs` | Written by the same author, who licenses it here under MIT OR Apache-2.0. glo-mobile as a whole is GPL-3.0 because of its firmware; no firmware or port code is used here. |
+| `rust/fx/src/display.rs` (spectrum bands, triggered waveform), `godot/flower.gdshader` (flower and loudspeaker) | glo-mobile (flono) `rust/glo-core/src/spectrum.rs`, `godot/glo.gdshader` | Same author, licensed here under MIT OR Apache-2.0. The shader's water caustic (after a Shadertoy original) is replaced by own noise. |
 | `rust/guitar_pal/src/platform/` (JavaVM/Context lookup, logcat) | llm_pal (MIT OR Apache-2.0) | Same author. |
 | `build.sh`, `godot/export_presets.cfg`, `.github/workflows/release.yml` | llm_pal, trippy-synth | Same author. |
 

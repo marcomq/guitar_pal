@@ -1,5 +1,6 @@
 //! Duplex audio: the input callback downmixes the microphone into a lock-free ring (and a copy into the
-//! analysis tap); the output callback takes it from there, runs `fx::Chain` and plays the result. The ring
+//! analysis tap); the output callback takes it from there, runs `fx::Chain` and plays the result (and a mono
+//! copy into the display tap). The ring
 //! holds only a few bursts, so the delay from microphone to loudspeaker stays at a few milliseconds plus what
 //! the devices add.
 
@@ -81,8 +82,14 @@ fn on_error(stats: &Arc<Stats>, side: &'static str) -> impl FnMut(cpal::Error) +
 
 impl Audio {
     /// Opens microphone and output and starts the effect. `tap` gets a copy of the microphone, for analysis
-    /// beside the audio thread; when it is full, samples are dropped there, never in the sound.
-    pub fn start(opts: AudioOptions, params: Arc<Params>, mut tap: rtrb::Producer<f32>) -> Result<Self> {
+    /// beside the audio thread, `display` a mono copy of the output; when one is full, samples are dropped
+    /// there, never in the sound.
+    pub fn start(
+        opts: AudioOptions,
+        params: Arc<Params>,
+        mut tap: rtrb::Producer<f32>,
+        mut display: rtrb::Producer<f32>,
+    ) -> Result<Self> {
         // cpal panics when opening a stream without the context.
         crate::platform::init_audio()?;
         let host = cpal::default_host();
@@ -159,6 +166,7 @@ impl Audio {
                         for (i, frame) in chunk.chunks_mut(out_ch).enumerate() {
                             frame[0] = left[i];
                             frame[1] = right[i];
+                            let _ = display.push(0.5 * (left[i] + right[i]));
                         }
                     }
                 },

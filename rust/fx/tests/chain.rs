@@ -33,6 +33,7 @@ fn process_does_not_allocate() {
 fn dry_only_leaves_no_tail() {
     let params = Arc::new(Params::default());
     params.set("reverb_mix", 0.0);
+    params.set("echo_mix", 0.0);
     params.set("output_gain_db", 0.0);
     let mut chain = Chain::new(SR, params);
     let mut input = vec![0.0; (SR * 1.5) as usize];

@@ -107,6 +107,19 @@ impl GuitarNode {
         KNOBS.iter().find(|k| k.0 == name).map(|k| vec![k.1, k.2, k.3]).unwrap_or_default().into_iter().collect()
     }
 
+    /// [rms, spectrum (`bins` levels 0..1, 40 Hz .. 16 kHz, log-spaced), wave (`points` samples -1..1, about
+    /// 10 ms)] of the output; all zero while stopped.
+    #[func]
+    fn analyze(&mut self, bins: u32, points: u32) -> PackedFloat32Array {
+        let mut v = vec![0.0; 1 + (bins + points) as usize];
+        if let Some(g) = &mut self.guitar {
+            let (rms, rest) = v.split_at_mut(1);
+            let (spectrum, wave) = rest.split_at_mut(bins as usize);
+            rms[0] = g.analyze(spectrum, wave);
+        }
+        PackedFloat32Array::from(v.as_slice())
+    }
+
     /// The delay the app adds between microphone and output, in ms (the devices add their own).
     #[func]
     fn buffer_ms(&self) -> f64 {

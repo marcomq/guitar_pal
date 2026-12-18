@@ -8,10 +8,10 @@ Later: pitch and beat detection, and a looper that starts and stops by itself.
 
 | Path | Role |
 |---|---|
-| `rust/fx` | The DSP, no devices, no threads: `chain` (gain → high-pass → notches → echo → reverb → limiter), `reverb` (8-line FDN), `delay`, `notch`, `howl` (feedback detection and notch placement), `params` (atomic knobs) |
+| `rust/fx` | The DSP, no devices, no threads: `chain` (gain → high-pass → notches → echo → reverb → limiter), `reverb` (8-line FDN), `delay`, `notch`, `howl` (feedback detection and notch placement), `params` (atomic knobs), `display` (spectrum and waveform for the UI) |
 | `rust/guitar_pal` | The app without UI: `audio/` (cpal duplex, device choice), `control` (mq-bridge topics and routes, diagram there), `guard` (feedback guard thread), `engine` (`Guitar`), `platform/` (Android vs. desktop) |
 | `rust/guitar_godot` | The GDExtension: `GuitarNode`. The only crate that compiles against Godot |
-| `godot/` | UI: sliders for the knobs, status line |
+| `godot/` | UI: an effect pedal with one fader per knob (reverb: mix, room, decay, tone, wood; echo: mix, time, repeats; guard strength; volume) above a flower with a loudspeaker that moves with the output (`flower.gdshader`) |
 
 The sound never passes through mq-bridge: microphone → ring → `fx::Chain` → output, inside the audio callbacks.
 mq-bridge carries the knob commands (`fx.control`) and the guard's reports (`fx.status`).
@@ -33,11 +33,13 @@ Needs Godot 4.7, and for Android cargo-ndk and the NDK (`ANDROID_NDK_HOME`).
 
 ## Feedback guard
 
-Over the loudspeaker, the guard looks at the microphone every 10 ms. A spectral peak that is far above the
-mean, has no harmonics (a guitar note always has them) and stays or grows at its frequency gets a narrow
-notch (6 dB, deepened in 3 dB steps up to 18 dB). After 5 quiet seconds the notch flattens out again; if the
-howl comes back, it starts at its old depth and is held longer. If a howl goes on at full depth, the output is
-pulled down for a moment. With headphones the guard is off. A notch system wins only a few dB before feedback;
+Over the loudspeaker, the guard looks at the microphone every 10 ms, from 70 Hz to 16 kHz. A spectral peak that
+is far above the mean, has no harmonics (a guitar note always has them; a howl that clips the microphone may
+have odd ones, but no 2nd) and stays or grows at its frequency gets a narrow
+notch, deepened in 3 dB steps. After some quiet seconds the notch flattens out to a rest it keeps, since the
+room's feedback frequencies come back. If a howl goes on at full depth, the output is pulled down for a moment.
+The "Guard" fader (`guard_strength`) sets how hard it works: at 0 late, shallow notches (3-12 dB) that go
+away again; at 1 detection after 80 ms, notches of 12-30 dB that keep 60 % of their depth. With headphones the guard is off. A notch system wins only a few dB before feedback;
 the distance between phone and guitar still matters most.
 
 ## License

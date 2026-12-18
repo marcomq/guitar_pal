@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use fx::Params;
+use fx::display::Display;
 
 use crate::Result;
 use crate::audio::{Audio, AudioOptions, MicSource};
@@ -13,6 +14,8 @@ use crate::guard::Guard;
 
 /// One second of microphone for the analysis: the guard reads it every few ms, so it never fills up.
 const TAP_SECONDS: usize = 1;
+/// A quarter second of output for the display; the UI reads it every frame, and drops what it missed.
+const DISPLAY_SECONDS: f32 = 0.25;
 
 /// What the audio side found when it started.
 #[derive(Clone, Debug)]
@@ -30,6 +33,8 @@ pub struct Guitar {
     _guard: Guard,
     control: Control,
     params: Arc<Params>,
+    display_rx: rtrb::Consumer<f32>,
+    display: Display,
 }
 
 impl Guitar {
@@ -39,9 +44,11 @@ impl Guitar {
         let params = params.unwrap_or_default();
         let control = Control::deploy(params.clone())?;
         let (tap, analysis) = rtrb::RingBuffer::new(opts.sample_rate as usize * TAP_SECONDS);
-        let audio = Audio::start(opts, params.clone(), tap)?;
+        let (display_tx, display_rx) = rtrb::RingBuffer::new((opts.sample_rate as f32 * DISPLAY_SECONDS) as usize);
+        let audio = Audio::start(opts, params.clone(), tap, display_tx)?;
         let guard = Guard::start(audio.sample_rate, params.clone(), analysis, control.status_publisher());
-        Ok(Self { audio, _guard: guard, control, params })
+        let display = Display::new(audio.sample_rate as f32);
+        Ok(Self { audio, _guard: guard, control, params, display_rx, display })
     }
 
     pub fn params(&self) -> Arc<Params> {
@@ -75,6 +82,17 @@ impl Guitar {
     /// The delay the app adds between microphone and output, in ms.
     pub fn buffer_ms(&self) -> f32 {
         self.audio.stats.buffer_ms(self.audio.sample_rate)
+    }
+
+    /// What the output sounds like now, for the UI: see `fx::display::Display::analyze`.
+    pub fn analyze(&mut self, spectrum: &mut [f32], wave: &mut [f32]) -> f32 {
+        if let Ok(chunk) = self.display_rx.read_chunk(self.display_rx.slots()) {
+            let (a, b) = chunk.as_slices();
+            self.display.push(a);
+            self.display.push(b);
+            chunk.commit_all();
+        }
+        self.display.analyze(spectrum, wave)
     }
 
     /// A stream failed (device gone, routing changed): stop and start again.

@@ -5,12 +5,17 @@
 //! notch-filter-based howling suppression", AES 2010):
 //! - it stands far above the spectrum's mean (PAPR) and above an absolute level (PTPR);
 //! - it has no harmonics and is no harmonic itself (PHPR): howling is close to a pure sine, while every guitar
-//!   note has overtones;
+//!   note has overtones. A howl loud enough to clip the microphone grows odd harmonics of its own (but no 2nd,
+//!   which a guitar note always has), so a loud peak needs to stand less far above its 3rd;
 //! - it stays at its frequency over many frames and grows, or holds its level (IPMP): a plucked note decays.
 //!
-//! [`Suppressor`] turns detections into notches: a new howl gets a 6 dB notch, one that goes on deepens it in
-//! 3 dB steps up to 18 dB, and after a few quiet seconds a notch flattens out and frees its slot. If a howl
+//! [`Suppressor`] turns detections into notches: a new howl gets a notch, one that goes on deepens it in 3 dB
+//! steps, and after some quiet seconds a notch flattens out, down to a rest it keeps (the howl's frequency is a
+//! property of the room and comes back), or at the lowest strength all the way, freeing its slot. If a howl
 //! still goes on at full depth, the output is pulled down for a moment.
+//!
+//! How hard both work is one knob, the strength 0..1 ([`Tuning`]): from late, shallow notches that go away
+//! again to quick, deep notches that stay.
 
 use std::sync::Arc;
 
@@ -21,20 +26,62 @@ use crate::params::{NOTCHES, Params};
 
 pub const FFT_SIZE: usize = 4096;
 const LOW_HZ: f32 = 70.0;
-/// Peaks up to here are checked; their 3rd harmonic must still lie in the spectrum.
-const HIGH_HZ: f32 = 8_000.0;
+/// Peaks up to here are checked; harmonics above the spectrum's end are not looked at.
+const HIGH_HZ: f32 = 16_000.0;
+/// The spectrum's mean is taken up to here, where a guitar still has energy.
+const MEAN_HIGH_HZ: f32 = 8_000.0;
 /// PTPR: below this a peak is no threat.
 const MIN_LEVEL_DB: f32 = -50.0;
 /// PAPR: how far a peak must stand above the band's mean power.
 const MIN_PAPR_DB: f32 = 15.0;
 /// PHPR: how far a peak must stand above its harmonics and subharmonics.
 const MIN_PHPR_DB: f32 = 15.0;
-/// IPMP: frames a peak must persist; it then must have grown by `GROWTH_DB`, or after `STEADY_FRAMES` not
-/// have fallen more than `STEADY_DB` below its maximum.
-const MIN_FRAMES: u32 = 20;
+/// From this level on, a peak may clip, and `CLIPPED_PHPR_DB` above its 3rd harmonic is enough.
+const CLIPPED_DB: f32 = -20.0;
+const CLIPPED_PHPR_DB: f32 = 6.0;
+/// IPMP: a peak must persist `Tuning::min_frames`; it then must have grown by `GROWTH_DB`, or after
+/// `Tuning::steady_frames` not have fallen more than `STEADY_DB` below its maximum.
 const GROWTH_DB: f32 = 3.0;
-const STEADY_FRAMES: u32 = 50;
 const STEADY_DB: f32 = 2.0;
+/// The strength when nothing else is set.
+pub const DEFAULT_STRENGTH: f32 = 0.6;
+
+/// What the strength 0..1 sets, from gentle to hard.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tuning {
+    pub min_frames: u32,
+    pub steady_frames: u32,
+    pub first_depth_db: f32,
+    pub max_depth_db: f32,
+    pub hold_s: f32,
+    /// Share of its deepest depth a released notch keeps; 0 releases it.
+    pub rest: f32,
+    pub deepen_every_s: f32,
+    pub duck_db: f32,
+}
+
+impl Tuning {
+    pub fn new(strength: f32) -> Self {
+        let s = strength.clamp(0.0, 1.0);
+        let lerp = |a: f32, b: f32| a + (b - a) * s;
+        Self {
+            min_frames: lerp(28.0, 8.0).round() as u32,
+            steady_frames: lerp(70.0, 25.0).round() as u32,
+            first_depth_db: lerp(3.0, 12.0),
+            max_depth_db: lerp(12.0, 30.0),
+            hold_s: lerp(3.0, 15.0),
+            rest: lerp(0.0, 0.6),
+            deepen_every_s: lerp(0.25, 0.08),
+            duck_db: lerp(-6.0, -15.0),
+        }
+    }
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self::new(DEFAULT_STRENGTH)
+    }
+}
 const MAX_MISSED: u32 = 8;
 const MAX_PEAKS: usize = 8;
 const MAX_TRACKS: usize = 16;
@@ -72,6 +119,7 @@ pub struct Detector {
     db: Vec<f32>,
     tracks: Vec<Track>,
     norm: f32,
+    tuning: Tuning,
 }
 
 impl Detector {
@@ -95,7 +143,12 @@ impl Detector {
             db: vec![-200.0; FFT_SIZE / 2 + 1],
             tracks: Vec::with_capacity(MAX_TRACKS),
             norm,
+            tuning: Tuning::default(),
         }
+    }
+
+    pub fn set_strength(&mut self, strength: f32) {
+        self.tuning = Tuning::new(strength);
     }
 
     /// Seconds between two frames.
@@ -131,8 +184,9 @@ impl Detector {
         }
         let bin_hz = self.sample_rate / FFT_SIZE as f32;
         let lo = (LOW_HZ / bin_hz) as usize;
-        let hi = ((HIGH_HZ / bin_hz) as usize).min(self.db.len() / 3 - 2);
-        let mean = self.db[lo..hi].iter().map(|d| 10f32.powf(d / 10.0)).sum::<f32>() / (hi - lo) as f32;
+        let hi = ((HIGH_HZ / bin_hz) as usize).min(self.db.len() - 3);
+        let mean_hi = ((MEAN_HIGH_HZ / bin_hz) as usize).min(hi);
+        let mean = self.db[lo..mean_hi].iter().map(|d| 10f32.powf(d / 10.0)).sum::<f32>() / (mean_hi - lo) as f32;
         let mean_db = 10.0 * (mean + 1e-20).log10();
 
         let mut peaks = [(0usize, f32::MIN); MAX_PEAKS];
@@ -177,8 +231,8 @@ impl Detector {
                 }
                 None => continue,
             };
-            let grows = track.frames >= MIN_FRAMES && track.last_db - track.first_db >= GROWTH_DB;
-            let holds = track.frames >= STEADY_FRAMES && track.max_db - track.last_db <= STEADY_DB;
+            let grows = track.frames >= self.tuning.min_frames && track.last_db - track.first_db >= GROWTH_DB;
+            let holds = track.frames >= self.tuning.steady_frames && track.max_db - track.last_db <= STEADY_DB;
             if grows || holds {
                 found[n] = Howl { freq, level_db: d };
                 n += 1;
@@ -188,14 +242,17 @@ impl Detector {
         n
     }
 
-    /// PHPR: the peak at bin `k` stands clear of its 2nd and 3rd harmonics and of its subharmonics.
+    /// PHPR: the peak at bin `k` stands clear of its 2nd and 3rd harmonics (where they lie in the spectrum) and
+    /// of its subharmonics.
     fn is_pure(&self, k: usize) -> bool {
-        let around = |c: usize| {
-            self.db[c.saturating_sub(2)..=(c + 2).min(self.db.len() - 1)].iter().fold(f32::MIN, |a, &b| a.max(b))
-        };
+        let len = self.db.len();
+        let around =
+            |c: usize| self.db[c.saturating_sub(2)..=(c + 2).min(len - 1)].iter().fold(f32::MIN, |a, &b| a.max(b));
         let d = self.db[k];
-        let clear = |c: usize| d - around(c) >= MIN_PHPR_DB;
-        clear(2 * k) && clear(3 * k) && (k / 2 < 4 || clear(k / 2)) && (k / 3 < 4 || clear(k / 3))
+        let clear_by = |c: usize, min: f32| c + 2 >= len || d - around(c) >= min;
+        let clear = |c: usize| clear_by(c, MIN_PHPR_DB);
+        let third = if d >= CLIPPED_DB { CLIPPED_PHPR_DB } else { MIN_PHPR_DB };
+        clear(2 * k) && clear_by(3 * k, third) && (k / 2 < 4 || clear(k / 2)) && (k / 3 < 4 || clear(k / 3))
     }
 
     /// The peak's position in bins, refined by a parabola through its neighbours.
@@ -227,17 +284,15 @@ struct Memory {
     age: f32,
 }
 
-const FIRST_DEPTH_DB: f32 = 6.0;
 const STEP_DB: f32 = 3.0;
-pub const MAX_DEPTH_DB: f32 = 18.0;
-const HOLD_S: f32 = 5.0;
 const MAX_HOLD_S: f32 = 60.0;
 const FORGET_S: f32 = 120.0;
 const RELEASE_DB_PER_S: f32 = 2.0;
-const DEEPEN_EVERY_S: f32 = 0.15;
 /// Howls within a semitone share a notch.
 const SAME_RATIO: f32 = 1.059;
-const DUCK_DB: f32 = -9.0;
+/// A howl further off its notch's centre than this moves the notch: 0.5 % off, an 18 dB notch still cuts 16.8 dB,
+/// 2 % off only 10.5 dB.
+const FOLLOW_RATIO: f32 = 1.005;
 const DUCK_HOLD_S: f32 = 2.0;
 const DUCK_RELEASE_DB_PER_S: f32 = 6.0;
 
@@ -247,9 +302,14 @@ pub struct Suppressor {
     memory: [Option<Memory>; NOTCHES],
     duck_db: f32,
     duck_hold: f32,
+    tuning: Tuning,
 }
 
 impl Suppressor {
+    pub fn set_strength(&mut self, strength: f32) {
+        self.tuning = Tuning::new(strength);
+    }
+
     pub fn slots(&self) -> &[Option<Slot>; NOTCHES] {
         &self.slots
     }
@@ -259,27 +319,32 @@ impl Suppressor {
     }
 
     pub fn howl(&mut self, h: &Howl) {
+        let t = self.tuning;
         let same = |f: f32| (f / h.freq).max(h.freq / f) < SAME_RATIO;
         if let Some(slot) = self.slots.iter_mut().flatten().find(|s| same(s.freq)) {
-            slot.hold = slot.hold.max(hold_for(slot.strikes));
-            if slot.since_deepened >= DEEPEN_EVERY_S {
+            slot.hold = slot.hold.max(hold_for(t.hold_s, slot.strikes));
+            if (slot.freq / h.freq).max(h.freq / slot.freq) > FOLLOW_RATIO {
+                slot.freq = h.freq;
+            }
+            if slot.since_deepened >= t.deepen_every_s {
                 slot.since_deepened = 0.0;
-                if slot.depth_db >= MAX_DEPTH_DB {
-                    self.duck_db = DUCK_DB;
+                if slot.depth_db >= t.max_depth_db {
+                    self.duck_db = t.duck_db;
                     self.duck_hold = DUCK_HOLD_S;
                 } else {
-                    slot.depth_db = (slot.depth_db + STEP_DB).min(MAX_DEPTH_DB);
+                    slot.depth_db = (slot.depth_db + STEP_DB).min(t.max_depth_db);
                     slot.max_depth_db = slot.max_depth_db.max(slot.depth_db);
                 }
             }
             return;
         }
         let back = self.memory.iter_mut().find(|m| m.is_some_and(|m| same(m.freq))).and_then(Option::take);
-        let (depth_db, strikes) = back.map_or((FIRST_DEPTH_DB, 0), |m| (m.depth_db, m.strikes + 1));
+        let (depth_db, strikes) =
+            back.map_or((t.first_depth_db, 0), |m| (m.depth_db.min(t.max_depth_db), m.strikes + 1));
         let new = Slot {
             freq: h.freq,
             depth_db,
-            hold: hold_for(strikes),
+            hold: hold_for(t.hold_s, strikes),
             since_deepened: 0.0,
             strikes,
             max_depth_db: depth_db,
@@ -297,26 +362,29 @@ impl Suppressor {
         self.slots[target] = Some(new);
     }
 
-    /// Advances time by `dt` seconds: holds run down, released notches flatten out, the duck recovers.
+    /// Advances time by `dt` seconds: holds run down, released notches flatten out to their rest, the duck
+    /// recovers.
     pub fn tick(&mut self, dt: f32) {
+        let rest = self.tuning.rest;
         for slot in &mut self.slots {
             if let Some(s) = slot {
                 s.since_deepened += dt;
                 if s.hold > 0.0 {
                     s.hold -= dt;
-                } else {
-                    s.depth_db -= RELEASE_DB_PER_S * dt;
-                    if s.depth_db <= 0.0 {
-                        let m = Memory { freq: s.freq, depth_db: s.max_depth_db, strikes: s.strikes, age: 0.0 };
-                        let oldest = (0..NOTCHES)
-                            .max_by(|&a, &b| {
-                                let age = |i: usize| self.memory[i].map_or(f32::MAX, |m| m.age);
-                                age(a).total_cmp(&age(b))
-                            })
-                            .unwrap_or(0);
-                        self.memory[oldest] = Some(m);
-                        *slot = None;
-                    }
+                    continue;
+                }
+                let floor = rest * s.max_depth_db;
+                s.depth_db = (s.depth_db - RELEASE_DB_PER_S * dt).max(floor);
+                if s.depth_db <= 0.0 {
+                    let m = Memory { freq: s.freq, depth_db: s.max_depth_db, strikes: s.strikes, age: 0.0 };
+                    let oldest = (0..NOTCHES)
+                        .max_by(|&a, &b| {
+                            let age = |i: usize| self.memory[i].map_or(f32::MAX, |m| m.age);
+                            age(a).total_cmp(&age(b))
+                        })
+                        .unwrap_or(0);
+                    self.memory[oldest] = Some(m);
+                    *slot = None;
                 }
             }
         }
@@ -335,8 +403,9 @@ impl Suppressor {
         }
     }
 
+    /// Forgets all notches; the strength stays.
     pub fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self { tuning: self.tuning, ..Self::default() };
     }
 
     /// Writes the notches and the duck into the audio thread's parameters.
@@ -354,38 +423,47 @@ impl Suppressor {
     }
 }
 
-fn hold_for(strikes: u32) -> f32 {
-    (HOLD_S * 2f32.powi(strikes.min(8) as i32)).min(MAX_HOLD_S)
+fn hold_for(hold_s: f32, strikes: u32) -> f32 {
+    (hold_s * 2f32.powi(strikes.min(8) as i32)).min(MAX_HOLD_S)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn gentle() -> Suppressor {
+        let mut s = Suppressor::default();
+        s.set_strength(0.0);
+        s
+    }
+
     #[test]
     fn a_new_howl_takes_a_slot_and_deepens_while_it_goes_on() {
         let mut s = Suppressor::default();
+        let t = Tuning::default();
         let h = Howl { freq: 1234.0, level_db: -10.0 };
         s.howl(&h);
-        assert_eq!(s.slots()[0].unwrap().depth_db, FIRST_DEPTH_DB);
-        for _ in 0..100 {
+        assert_eq!(s.slots()[0].unwrap().depth_db, t.first_depth_db);
+        for _ in 0..200 {
             s.tick(0.01);
             s.howl(&Howl { freq: 1240.0, ..h });
         }
         assert_eq!(s.slots().iter().flatten().count(), 1);
-        assert_eq!(s.slots()[0].unwrap().depth_db, MAX_DEPTH_DB);
+        assert_eq!(s.slots()[0].unwrap().depth_db, t.max_depth_db);
         assert!(s.duck_db() < 0.0);
     }
 
     #[test]
-    fn a_quiet_notch_is_released() {
-        let mut s = Suppressor::default();
+    fn at_the_lowest_strength_a_quiet_notch_is_released() {
+        let mut s = gentle();
+        let t = Tuning::new(0.0);
         s.howl(&Howl { freq: 500.0, level_db: -10.0 });
-        for _ in 0..450 {
+        let ticks = |secs: f32| (secs * 100.0) as usize;
+        for _ in 0..ticks(t.hold_s - 0.5) {
             s.tick(0.01);
         }
         assert!(s.slots()[0].is_some());
-        for _ in 0..500 {
+        for _ in 0..ticks(1.0 + t.first_depth_db / RELEASE_DB_PER_S) {
             s.tick(0.01);
         }
         assert!(s.slots().iter().all(Option::is_none));
@@ -393,10 +471,23 @@ mod tests {
     }
 
     #[test]
-    fn a_howl_that_comes_back_starts_deep_and_is_held_longer() {
+    fn a_released_notch_keeps_its_rest() {
         let mut s = Suppressor::default();
+        let t = Tuning::default();
+        s.howl(&Howl { freq: 500.0, level_db: -10.0 });
+        for _ in 0..6000 {
+            s.tick(0.01);
+        }
+        let slot = s.slots()[0].unwrap();
+        assert!((slot.depth_db - t.rest * t.first_depth_db).abs() < 1e-3, "{}", slot.depth_db);
+    }
+
+    #[test]
+    fn a_howl_that_comes_back_starts_deep_and_is_held_longer() {
+        let mut s = gentle();
+        let t = Tuning::new(0.0);
         let h = Howl { freq: 800.0, level_db: -10.0 };
-        for _ in 0..50 {
+        for _ in 0..80 {
             s.howl(&h);
             s.tick(0.01);
         }
@@ -408,6 +499,6 @@ mod tests {
         s.howl(&h);
         let again = s.slots().iter().flatten().next().copied().unwrap();
         assert_eq!(again.depth_db, first.max_depth_db);
-        assert_eq!(again.hold, 2.0 * HOLD_S);
+        assert_eq!(again.hold, 2.0 * t.hold_s);
     }
 }

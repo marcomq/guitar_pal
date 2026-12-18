@@ -30,6 +30,12 @@ fn slow_strums_with_long_sustain_are_no_howl() {
 }
 
 #[test]
+fn loud_strums_near_the_microphone_are_no_howl() {
+    let found = detections(&guitar(&CHORDS, 1.5, 10.0, 1.0));
+    assert!(found.is_empty(), "false detections at {:?}", &found[..found.len().min(10)]);
+}
+
+#[test]
 fn a_growing_sine_under_the_guitar_is_found() {
     let signal = mix(&guitar(&CHORDS, 0.8, 4.0, 0.2), &howl(1234.0, -45.0, 20.0, -10.0, 4.0));
     let found = detections(&signal);
@@ -43,30 +49,70 @@ fn a_steady_howl_is_found() {
     assert!(found.iter().any(|f| (f / 3100.0 - 1.0).abs() < 0.01));
 }
 
-/// The phone in a room: its output comes back into the microphone after `delay` samples, through a room
-/// resonance at `resonance` Hz where the loop gain is a little above 1. Returns the howl's loudest 100 ms
-/// after the first 3 s, when the guard has found it.
-fn feedback_loop(guard: bool) -> f32 {
-    // A whole number of periods in `delay`: the loop is in phase there.
-    let resonance = 1800.0;
+#[test]
+fn a_shrill_howl_above_8_khz_is_found() {
+    let found = detections(&howl(10_500.0, -30.0, 0.0, -30.0, 2.0));
+    assert!(found.iter().any(|f| (f / 10_500.0 - 1.0).abs() < 0.01), "found {:?}", &found[..found.len().min(10)]);
+}
+
+#[test]
+fn a_howl_that_clips_the_microphone_is_found() {
+    let clipped: Vec<f32> = howl(3100.0, 0.0, 0.0, 0.0, 2.0).iter().map(|x| (x * 3.0).clamp(-0.9, 0.9)).collect();
+    let found = detections(&clipped);
+    assert!(found.iter().any(|f| (f / 3100.0 - 1.0).abs() < 0.01), "found {:?}", &found[..found.len().min(10)]);
+}
+
+#[test]
+fn a_notch_follows_its_drifting_howl() {
+    // Moving the phone shifts the room's resonance: 1800 Hz glides to 1880 Hz (+4.4 %, still the same notch).
+    let (from, to, seconds) = (1800.0f32, 1880.0f32, 4.0);
+    let mut phase = 0.0f32;
+    let signal: Vec<f32> = (0..(seconds * SR) as usize)
+        .map(|i| {
+            phase += std::f32::consts::TAU * (from + (to - from) * i as f32 / (seconds * SR)) / SR;
+            0.1 * phase.sin()
+        })
+        .collect();
+    let mut detector = Detector::new(SR);
+    let mut suppressor = Suppressor::default();
+    let dt = detector.hop_seconds();
+    detector.push(&signal, |howls| {
+        howls.iter().for_each(|h| suppressor.howl(h));
+        suppressor.tick(dt);
+    });
+    let slots: Vec<_> = suppressor.slots().iter().flatten().collect();
+    assert_eq!(slots.len(), 1, "{slots:?}");
+    assert!((slots[0].freq / to - 1.0).abs() < 0.006, "notch at {} Hz, howl at {to} Hz", slots[0].freq);
+}
+
+/// The phone in a room: its output comes back into the microphone after `delay` samples, through room
+/// resonances at `resonances` Hz where the loop gain is `excess_db` above 1. Returns the loudest howl's loudest
+/// 100 ms after the first 3 s, when the guard has found it.
+fn feedback_loop(guard: bool, resonances: &[f32], excess_db: f32) -> f32 {
+    // `delay` holds a whole number of periods of each resonance (multiples of 200 Hz): the loop is in phase there.
     let delay = 240;
     let seconds = 20.0;
     let block = 48;
     let params = Arc::new(Params::default());
     params.set("reverb_mix", 0.0);
+    params.set("echo_mix", 0.0);
     params.set("output_gain_db", 0.0);
     let mut chain = Chain::new(SR, params.clone());
     let mut detector = Detector::new(SR);
     let mut suppressor = Suppressor::default();
     let dt = detector.hop_seconds();
 
-    // Room: +12 dB at the resonance, -11.7 dB broadband: +0.3 dB per round trip at the resonance only.
-    let (b, a) = peaking(resonance, 30.0, 12.0);
-    let (mut x1, mut x2, mut y1, mut y2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    // Room: +12 dB at each resonance, 12 dB less broadband, plus the excess.
+    let mut filters: Vec<_> = resonances.iter().map(|&f| (peaking(f, 30.0, 12.0), [0.0f32; 4])).collect();
+    let broadband = 10f32.powf((excess_db - 12.0) / 20.0);
     let mut room = |x: f32| {
-        let y = b[0] * x + b[1] * x1 + b[2] * x2 - a[1] * y1 - a[2] * y2;
-        (x2, x1, y2, y1) = (x1, x, y1, y);
-        y * 10f32.powf(-11.7 / 20.0)
+        let mut y = x;
+        for ((b, a), [x1, x2, y1, y2]) in &mut filters {
+            let v = b[0] * y + b[1] * *x1 + b[2] * *x2 - a[1] * *y1 - a[2] * *y2;
+            (*x2, *x1, *y2, *y1) = (*x1, y, *y1, v);
+            y = v;
+        }
+        y * broadband
     };
 
     let n = (seconds * SR) as usize;
@@ -94,13 +140,14 @@ fn feedback_loop(guard: bool) -> f32 {
         }
     }
     let win = SR as usize / 10;
-    // HOWL_TRACE=1 cargo test -p fx --test howl -- --nocapture: the howl's level every 200 ms, in dB.
+    let level = |w: usize| resonances.iter().map(|&f| level_at(&out[w * win..(w + 1) * win], f)).fold(0.0, f32::max);
+    // HOWL_TRACE=1 cargo test -p fx --test howl -- --nocapture: the loudest howl every 200 ms, in dB.
     if std::env::var("HOWL_TRACE").is_ok() {
-        let db = |w: usize| 20.0 * level_at(&out[w * win..(w + 1) * win], resonance).max(1e-6).log10();
-        let levels: Vec<String> = (0..n / win).step_by(2).map(|w| format!("{:.0}", db(w))).collect();
-        eprintln!("guard {guard}: {}", levels.join(" "));
+        let levels: Vec<String> =
+            (0..n / win).step_by(2).map(|w| format!("{:.0}", 20.0 * level(w).max(1e-6).log10())).collect();
+        eprintln!("guard {guard}, {resonances:?} +{excess_db} dB: {}", levels.join(" "));
     }
-    (3 * SR as usize / win..n / win).map(|w| level_at(&out[w * win..(w + 1) * win], resonance)).fold(0.0, f32::max)
+    (3 * SR as usize / win..n / win).map(level).fold(0.0, f32::max)
 }
 
 /// Coefficients of a peaking EQ (b, a with a[0] = 1).
@@ -117,8 +164,17 @@ fn peaking(hz: f32, q: f32, gain_db: f32) -> ([f32; 3], [f32; 3]) {
 
 #[test]
 fn the_guard_stops_a_feedback_loop() {
-    let without = feedback_loop(false);
-    let with = feedback_loop(true);
+    let without = feedback_loop(false, &[1800.0], 0.3);
+    let with = feedback_loop(true, &[1800.0], 0.3);
+    assert!(without > 0.3, "the simulated room should howl without the guard: {without}");
+    assert!(with < without * 0.05, "with the guard {with}, without {without}");
+}
+
+#[test]
+fn the_guard_stops_strong_feedback_at_several_frequencies() {
+    let room = [2600.0, 4200.0, 6400.0];
+    let without = feedback_loop(false, &room, 3.0);
+    let with = feedback_loop(true, &room, 3.0);
     assert!(without > 0.3, "the simulated room should howl without the guard: {without}");
     assert!(with < without * 0.05, "with the guard {with}, without {without}");
 }

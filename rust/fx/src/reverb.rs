@@ -2,10 +2,13 @@
 //! onset → an 8-line feedback delay network with a Hadamard matrix. Each line has its decay gain from the RT60
 //! and a lowpass for the absorption of high frequencies. The lines' lengths drift slowly by a few samples,
 //! which smooths the metallic ringing a fixed network has.
+//!
+//! `wood` makes it a small wooden room: louder early reflections, darkened (wood absorbs the highs), a
+//! shorter-sounding tail behind them, and warm low mids in the whole reverb.
 
 use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 
-use crate::filter::OnePole;
+use crate::filter::{Biquad, OnePole};
 use crate::line::DelayLine;
 use crate::params::Smoothed;
 
@@ -38,6 +41,15 @@ const OUT_R: [f32; N] = [1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0];
 const IN_SIGN: [f32; N] = [1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0];
 const EARLY_LEVEL: f32 = 0.35;
 const LATE_LEVEL: f32 = 0.45;
+/// At full `wood`: early reflections this much louder, the tail this much softer, the early lowpass this low.
+const WOOD_EARLY: f32 = 1.0;
+const WOOD_LATE: f32 = 0.35;
+const WOOD_EARLY_LOWPASS_HZ: f32 = 3_000.0;
+const PLAIN_EARLY_LOWPASS_HZ: f32 = 14_000.0;
+/// The warm low mids: a broad peak, up to `WOOD_BODY_DB` at full `wood`.
+const WOOD_BODY_HZ: f32 = 250.0;
+const WOOD_BODY_Q: f32 = 0.7;
+const WOOD_BODY_DB: f32 = 5.0;
 
 struct Allpass {
     line: DelayLine,
@@ -60,6 +72,7 @@ pub struct Settings {
     pub decay_s: f32,
     pub tone: f32,
     pub predelay_ms: f32,
+    pub wood: f32,
 }
 
 pub struct Reverb {
@@ -69,6 +82,10 @@ pub struct Reverb {
     lines: [DelayLine; N],
     damping: [OnePole; N],
     input_highpass: OnePole,
+    early_lowpass: [OnePole; 2],
+    body: [Biquad; 2],
+    early_level: f32,
+    late_level: f32,
     scale: Smoothed,
     predelay: Smoothed,
     /// Quadrature oscillators for the drift: (cos, sin) and their rotation per sample.
@@ -94,6 +111,10 @@ impl Reverb {
             lines: LINE_MS.map(|l| DelayLine::new((ms(l) + mod_depth) as usize + 4)),
             damping: std::array::from_fn(|_| OnePole::new()),
             input_highpass,
+            early_lowpass: [OnePole::new(), OnePole::new()],
+            body: [Biquad::passthrough(); 2],
+            early_level: EARLY_LEVEL,
+            late_level: LATE_LEVEL,
             scale: Smoothed::new(sample_rate, 300.0, 0.6),
             predelay: Smoothed::new(sample_rate, 100.0, 15.0),
             lfo: std::array::from_fn(|i| ((i as f32).cos(), (i as f32).sin())),
@@ -107,7 +128,11 @@ impl Reverb {
     /// Once per block: decay gains and damping follow `s`. The room size and pre-delay glide inside `process`.
     pub fn set(&mut self, s: Settings) {
         if self.settings.is_some_and(|old| {
-            old.decay_s == s.decay_s && old.tone == s.tone && old.room == s.room && old.predelay_ms == s.predelay_ms
+            old.decay_s == s.decay_s
+                && old.tone == s.tone
+                && old.room == s.room
+                && old.predelay_ms == s.predelay_ms
+                && old.wood == s.wood
         }) {
             return;
         }
@@ -120,6 +145,13 @@ impl Reverb {
         // A dark room absorbs from 1.5 kHz up, a bright one only above 12 kHz.
         let hz = 1500.0 * 2f32.powf(s.tone.clamp(0.0, 1.0) * 3.0);
         self.damping.iter_mut().for_each(|f| f.set_cutoff(self.sample_rate, hz));
+        let wood = s.wood.clamp(0.0, 1.0);
+        self.early_level = EARLY_LEVEL * (1.0 + WOOD_EARLY * wood);
+        self.late_level = LATE_LEVEL * (1.0 - WOOD_LATE * wood);
+        let early_hz = PLAIN_EARLY_LOWPASS_HZ * (WOOD_EARLY_LOWPASS_HZ / PLAIN_EARLY_LOWPASS_HZ).powf(wood);
+        self.early_lowpass.iter_mut().for_each(|f| f.set_cutoff(self.sample_rate, early_hz));
+        let body_db = WOOD_BODY_DB * wood;
+        self.body.iter_mut().for_each(|f| f.set_peaking(self.sample_rate, WOOD_BODY_HZ, WOOD_BODY_Q, body_db));
     }
 
     /// One mono sample in, the reverb (without the dry signal) out.
@@ -165,8 +197,10 @@ impl Reverb {
             *c *= norm;
             *s_ *= norm;
         }
-        let late = LATE_LEVEL / (N as f32).sqrt();
-        (early_l * EARLY_LEVEL + late_l * late, early_r * EARLY_LEVEL + late_r * late)
+        let late = self.late_level / (N as f32).sqrt();
+        let early_l = self.early_lowpass[0].lowpass(early_l) * self.early_level;
+        let early_r = self.early_lowpass[1].lowpass(early_r) * self.early_level;
+        (self.body[0].process(early_l + late_l * late), self.body[1].process(early_r + late_r * late))
     }
 }
 
@@ -197,7 +231,7 @@ mod tests {
     use super::*;
 
     fn settings(decay_s: f32) -> Settings {
-        Settings { room: 0.6, decay_s, tone: 0.5, predelay_ms: 10.0 }
+        Settings { room: 0.6, decay_s, tone: 0.5, predelay_ms: 10.0, wood: 0.0 }
     }
 
     fn energy(v: &[(f32, f32)]) -> f32 {
@@ -225,6 +259,19 @@ mod tests {
         // High frequencies decay faster than the RT60 through the damping, so a little more than 60 dB.
         assert!((50.0..85.0).contains(&drop_db), "drop over 1.5 s: {drop_db:.1} dB");
         assert!(win(0.2) > 0.0);
+    }
+
+    #[test]
+    fn wood_brings_the_early_reflections_forward() {
+        let sr = 48_000.0;
+        let early_to_late = |wood: f32| {
+            let mut reverb = Reverb::new(sr);
+            reverb.set(Settings { wood, ..settings(1.5) });
+            let out: Vec<_> = (0..24_000).map(|i| reverb.process(if i == 0 { 1.0 } else { 0.0 })).collect();
+            energy(&out[..2_400]) / energy(&out[2_400..])
+        };
+        let (plain, wood) = (early_to_late(0.0), early_to_late(1.0));
+        assert!(wood > 2.0 * plain, "early/late: plain {plain}, wood {wood}");
     }
 
     #[test]

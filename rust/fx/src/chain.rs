@@ -76,6 +76,7 @@ impl Chain {
             decay_s: p.decay_s.get(),
             tone: p.tone.get(),
             predelay_ms: p.predelay_ms.get(),
+            wood: p.wood.get(),
         });
         let input_gain = db_to_gain(p.input_gain_db.get());
         let output_gain = db_to_gain(p.output_gain_db.get() + p.duck_db.get().min(0.0));

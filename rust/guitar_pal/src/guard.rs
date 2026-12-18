@@ -53,6 +53,7 @@ fn run(sample_rate: u32, params: &Params, mut tap: rtrb::Consumer<f32>, status: 
     let mut on = None;
     let mut checked = Instant::now() - HEADPHONES_EVERY;
     let mut reported = Reported::default();
+    let mut tuned = f32::NAN;
     let report = |s: Status| {
         if let Err(e) = status.blocking_send(s.to_message()) {
             eprintln!("guitar_pal: status: {e}");
@@ -81,6 +82,12 @@ fn run(sample_rate: u32, params: &Params, mut tap: rtrb::Consumer<f32>, status: 
         if on != Some(true) {
             continue;
         }
+        let strength = params.guard_strength.get();
+        if strength != tuned {
+            tuned = strength;
+            detector.set_strength(strength);
+            suppressor.set_strength(strength);
+        }
         detector.push(&buf[..n], |howls| {
             howls.iter().for_each(|h| suppressor.howl(h));
             suppressor.tick(dt);
@@ -105,6 +112,11 @@ impl Reported {
         for (old, new) in self.slots.iter_mut().zip(s.slots()) {
             match (*old, *new) {
                 (None, Some(n)) => report(Status::Notch { freq: n.freq, depth_db: n.depth_db }),
+                // A new howl took the slot over, or the notch moved with its howl: the old one is gone.
+                (Some(o), Some(n)) if n.freq != o.freq => {
+                    report(Status::Released { freq: o.freq });
+                    report(Status::Notch { freq: n.freq, depth_db: n.depth_db });
+                }
                 (Some(o), Some(n)) if n.depth_db > o.depth_db => {
                     report(Status::Notch { freq: n.freq, depth_db: n.depth_db })
                 }
@@ -118,5 +130,39 @@ impl Reported {
             self.ducked = ducked;
             report(Status::Duck { db: s.duck_db() });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use fx::howl::Howl;
+
+    use super::*;
+
+    fn reports(reported: &mut Reported, s: &Suppressor) -> Vec<Status> {
+        let out = RefCell::new(Vec::new());
+        reported.update(s, |st| out.borrow_mut().push(st));
+        out.into_inner()
+    }
+
+    #[test]
+    fn a_notch_that_makes_way_is_reported_released() {
+        let mut s = Suppressor::default();
+        let mut reported = Reported::default();
+        let freqs: Vec<f32> = (0..NOTCHES as i32).map(|i| 200.0 * 1.2f32.powi(i)).collect();
+        for &freq in &freqs {
+            s.howl(&Howl { freq, level_db: -10.0 });
+        }
+        assert_eq!(reports(&mut reported, &s).len(), NOTCHES);
+
+        s.howl(&Howl { freq: 5000.0, level_db: -10.0 });
+        let r = reports(&mut reported, &s);
+        let released: Vec<f32> =
+            r.iter().filter_map(|st| if let Status::Released { freq } = st { Some(*freq) } else { None }).collect();
+        assert_eq!(released.len(), 1, "{r:?}");
+        assert!(freqs.contains(&released[0]), "{r:?}");
+        assert!(r.iter().any(|st| matches!(st, Status::Notch { freq, .. } if *freq == 5000.0)), "{r:?}");
     }
 }

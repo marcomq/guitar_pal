@@ -7,13 +7,15 @@
 //! delay     stereo ping-pong echo with a filtered, softly limited feedback path
 //! notch     the notch filters that hold back acoustic feedback
 //! howl      finds acoustic feedback in the microphone signal and decides where the notches go
+//! display   spectrum, waveform and loudness of the output, for the UI
 //! ```
 //!
 //! `Chain::process` runs on the audio thread: it never allocates, locks or blocks. `howl` runs beside it, on
-//! a thread of its own.
+//! a thread of its own, `display` on the UI thread.
 
 pub mod chain;
 pub mod delay;
+pub mod display;
 mod filter;
 pub mod howl;
 mod line;
