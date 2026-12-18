@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = ["fx", "guitar_pal", "guitar_godot"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+fx = { path = "fx" }
+guitar_pal = { path = "guitar_pal" }
+
+# Dependencies optimized, own code light: the DSP must run in real time also in dev builds and tests.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev.package.fx]
+opt-level = 2
+
+# Line numbers in backtraces; build.sh strips the Android library that goes into the APK.
+[profile.release]
+debug = "line-tables-only"

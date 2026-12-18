@@ -1,0 +1,4 @@
+rust/target/
+build/
+godot/bin/
+godot/.godot/

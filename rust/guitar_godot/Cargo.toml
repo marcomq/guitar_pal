@@ -1,0 +1,13 @@
+[package]
+name = "guitar_godot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "guitar_pal_godot"
+crate-type = ["cdylib"]
+
+[dependencies]
+godot = { version = "0.5.6", features = ["api-4-7"] }
+guitar_pal.workspace = true

@@ -1,0 +1,136 @@
+//! Which microphone and output to use. On Android the default input follows routing, so a plugged-in headset
+//! would take over without asking; the choice is made here instead.
+
+/// Which microphone to record from (Android). Unavailable sources fall back to the built-in mic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MicSource {
+    Builtin,
+    Usb,
+    /// Wired headset or jack adapter (USB headsets count as `Usb`).
+    #[default]
+    Headset,
+}
+
+impl MicSource {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::Usb => "usb",
+            Self::Headset => "headset",
+        }
+    }
+}
+
+/// Android devices with their descriptions; empty when enumeration is unavailable.
+#[cfg(target_os = "android")]
+fn android_devices(host: &cpal::Host, input: bool) -> Vec<(cpal::Device, cpal::DeviceDescription)> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    if crate::platform::init_audio().is_err() {
+        return Vec::new();
+    }
+    let devs = if input {
+        host.input_devices().map(|d| d.collect::<Vec<_>>())
+    } else {
+        host.output_devices().map(|d| d.collect::<Vec<_>>())
+    };
+    devs.unwrap_or_default().into_iter().filter_map(|d| d.description().ok().map(|desc| (d, desc))).collect()
+}
+
+#[cfg(target_os = "android")]
+fn is_headphones(desc: &cpal::DeviceDescription) -> bool {
+    use cpal::{DeviceType, InterfaceType};
+    matches!(desc.device_type(), DeviceType::Headphones | DeviceType::Headset | DeviceType::HearingAid)
+        || desc.device_type() != DeviceType::Speaker
+            && matches!(desc.interface_type(), InterfaceType::Bluetooth | InterfaceType::Usb | InterfaceType::Line)
+}
+
+/// The output side of a USB microphone (e.g. its monitor jack), which is not headphones.
+#[cfg(target_os = "android")]
+fn is_usb_mic_output(out: &cpal::DeviceDescription, inputs: &[(cpal::Device, cpal::DeviceDescription)]) -> bool {
+    use cpal::{DeviceType, InterfaceType};
+    out.interface_type() == InterfaceType::Usb
+        && out.device_type() != DeviceType::Headset
+        && inputs.iter().any(|(_, i)| i.interface_type() == InterfaceType::Usb && i.name() == out.name())
+}
+
+/// Bluetooth mics are skipped: Android only routes them in call mode (SCO), which also degrades the output.
+pub(crate) fn mic_source_of(desc: &cpal::DeviceDescription) -> Option<MicSource> {
+    use cpal::{DeviceType, InterfaceType};
+    if desc.interface_type() == InterfaceType::Bluetooth {
+        None
+    } else if desc.interface_type() == InterfaceType::Usb {
+        Some(MicSource::Usb)
+    } else if desc.device_type() == DeviceType::Headset {
+        Some(MicSource::Headset)
+    } else if desc.device_type() == DeviceType::Microphone {
+        Some(MicSource::Builtin)
+    } else {
+        None
+    }
+}
+
+/// The preferred `source` when it is connected, else the built-in mic.
+#[cfg(target_os = "android")]
+pub(crate) fn input_device(host: &cpal::Host, source: MicSource, _rate: u32) -> Option<cpal::Device> {
+    use cpal::traits::HostTrait;
+    let mut devs = android_devices(host, true);
+    let find = |s| devs.iter().position(|(_, d)| mic_source_of(d) == Some(s));
+    find(source)
+        .or_else(|| find(MicSource::Builtin))
+        .map(|i| devs.swap_remove(i).0)
+        .or_else(|| host.default_input_device())
+}
+
+/// The default input, unless it cannot record at `rate` (e.g. a Bluetooth headset mic at 16 kHz on macOS); then
+/// the first input that can.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn input_device(host: &cpal::Host, _source: MicSource, rate: u32) -> Option<cpal::Device> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let takes_rate = |d: &cpal::Device| {
+        d.supported_input_configs()
+            .is_ok_and(|mut c| c.any(|r| (r.min_sample_rate()..=r.max_sample_rate()).contains(&rate)))
+    };
+    host.default_input_device()
+        .filter(takes_rate)
+        .or_else(|| host.input_devices().ok()?.find(takes_rate))
+        .or_else(|| host.default_input_device())
+}
+
+/// Whether headphones (wired, USB, Bluetooth, hearing aid, line out) are connected. `None` when unknown:
+/// on desktop, or when Android device enumeration is unavailable. A USB microphone's own output does not count.
+#[cfg(target_os = "android")]
+pub fn headphones_connected() -> Option<bool> {
+    let host = cpal::default_host();
+    let inputs = android_devices(&host, true);
+    let outputs = android_devices(&host, false);
+    if outputs.is_empty() {
+        return None;
+    }
+    Some(outputs.iter().any(|(_, d)| is_headphones(d) && !is_usb_mic_output(d, &inputs)))
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn headphones_connected() -> Option<bool> {
+    None
+}
+
+/// Bluetooth output adds 100 ms and more of latency: too late to play along, worth a warning.
+#[cfg(target_os = "android")]
+pub(crate) fn bluetooth_output(host: &cpal::Host) -> bool {
+    android_devices(host, false).iter().any(|(_, d)| d.interface_type() == cpal::InterfaceType::Bluetooth)
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn bluetooth_output(_host: &cpal::Host) -> bool {
+    false
+}
+
+/// `preferred` when the output device supports it, else the device's default rate (e.g. 44.1 kHz Bluetooth
+/// headphones on macOS).
+pub(crate) fn output_rate(dev: &cpal::Device, preferred: u32) -> u32 {
+    use cpal::traits::DeviceTrait;
+    let supported = dev
+        .supported_output_configs()
+        .is_ok_and(|mut c| c.any(|r| (r.min_sample_rate()..=r.max_sample_rate()).contains(&preferred)));
+    if supported { preferred } else { dev.default_output_config().map_or(preferred, |c| c.sample_rate()) }
+}

@@ -1,0 +1,122 @@
+//! The feedback guard's thread: reads the microphone tap, finds howling (`fx::howl::Detector`), sets the
+//! notches (`fx::howl::Suppressor` → `fx::Params`) and reports changes on `[fx.status]`. With headphones there
+//! is no acoustic loop, so it stands aside.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use fx::Params;
+use fx::howl::{Detector, Slot, Suppressor};
+use fx::params::NOTCHES;
+use mq_bridge::Publisher;
+
+use crate::audio::headphones_connected;
+use crate::control::Status;
+
+const CHUNK: usize = 1024;
+const IDLE: Duration = Duration::from_millis(5);
+const HEADPHONES_EVERY: Duration = Duration::from_secs(2);
+
+pub(crate) struct Guard {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Guard {
+    pub fn start(sample_rate: u32, params: Arc<Params>, tap: rtrb::Consumer<f32>, status: Publisher) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("guitar-guard".into())
+            .spawn(move || run(sample_rate, &params, tap, &status, &stopped))
+            .ok();
+        Self { stop, thread }
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn run(sample_rate: u32, params: &Params, mut tap: rtrb::Consumer<f32>, status: &Publisher, stop: &AtomicBool) {
+    let mut detector = Detector::new(sample_rate as f32);
+    let mut suppressor = Suppressor::default();
+    let dt = detector.hop_seconds();
+    let mut buf = [0.0f32; CHUNK];
+    let mut on = None;
+    let mut checked = Instant::now() - HEADPHONES_EVERY;
+    let mut reported = Reported::default();
+    let report = |s: Status| {
+        if let Err(e) = status.blocking_send(s.to_message()) {
+            eprintln!("guitar_pal: status: {e}");
+        }
+    };
+
+    while !stop.load(Ordering::Relaxed) {
+        if checked.elapsed() >= HEADPHONES_EVERY {
+            checked = Instant::now();
+            let now = headphones_connected() != Some(true);
+            if on != Some(now) {
+                on = Some(now);
+                suppressor.clear();
+                suppressor.apply(params);
+                report(Status::Guard { on: now });
+            }
+        }
+        let n = tap.slots().min(CHUNK);
+        if n == 0 {
+            std::thread::sleep(IDLE);
+            continue;
+        }
+        for s in &mut buf[..n] {
+            *s = tap.pop().unwrap_or(0.0);
+        }
+        if on != Some(true) {
+            continue;
+        }
+        detector.push(&buf[..n], |howls| {
+            howls.iter().for_each(|h| suppressor.howl(h));
+            suppressor.tick(dt);
+        });
+        suppressor.apply(params);
+        reported.update(&suppressor, report);
+    }
+    suppressor.clear();
+    suppressor.apply(params);
+}
+
+/// What the UI was last told, so it hears of new and deeper notches, releases and the duck, but not of every
+/// fraction of a dB while a notch flattens out.
+#[derive(Default)]
+struct Reported {
+    slots: [Option<Slot>; NOTCHES],
+    ducked: bool,
+}
+
+impl Reported {
+    fn update(&mut self, s: &Suppressor, report: impl Fn(Status)) {
+        for (old, new) in self.slots.iter_mut().zip(s.slots()) {
+            match (*old, *new) {
+                (None, Some(n)) => report(Status::Notch { freq: n.freq, depth_db: n.depth_db }),
+                (Some(o), Some(n)) if n.depth_db > o.depth_db => {
+                    report(Status::Notch { freq: n.freq, depth_db: n.depth_db })
+                }
+                (Some(o), None) => report(Status::Released { freq: o.freq }),
+                _ => {}
+            }
+            *old = *new;
+        }
+        let ducked = s.duck_db() < 0.0;
+        if ducked != self.ducked {
+            self.ducked = ducked;
+            report(Status::Duck { db: s.duck_db() });
+        }
+    }
+}
