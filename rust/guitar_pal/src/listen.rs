@@ -1,6 +1,7 @@
 //! The listening thread: reads the dry microphone tap, brings it to 16 kHz and puts it on `[audio.mic]` in
 //! chunks of 64 ms (`music::pcm_message`), where the `music` route listens to it. When the topic is full, a chunk
-//! is dropped: nothing here waits for the routes.
+//! is dropped: nothing here waits for the routes. The same 16 kHz go into the voice thread's ring, dropped
+//! there too when it is full.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,13 +28,13 @@ pub(crate) struct Listen {
 }
 
 impl Listen {
-    pub fn start(sample_rate: u32, tap: rtrb::Consumer<f32>) -> Self {
+    pub fn start(sample_rate: u32, tap: rtrb::Consumer<f32>, speech: rtrb::Producer<f32>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let thread = std::thread::Builder::new()
             .name("guitar-listen".into())
             .spawn(move || {
-                if let Err(e) = run(sample_rate, tap, &stopped) {
+                if let Err(e) = run(sample_rate, tap, speech, &stopped) {
                     eprintln!("guitar_pal: listen: {e}");
                 }
             })
@@ -51,7 +52,12 @@ impl Drop for Listen {
     }
 }
 
-fn run(sample_rate: u32, mut tap: rtrb::Consumer<f32>, stop: &AtomicBool) -> Result<()> {
+fn run(
+    sample_rate: u32,
+    mut tap: rtrb::Consumer<f32>,
+    mut speech: rtrb::Producer<f32>,
+    stop: &AtomicBool,
+) -> Result<()> {
     let channel = get_or_create_channel(&MemoryConfig::new(AUDIO, Some(CAPACITY)));
     let mut resampler = Resampler16k::new(sample_rate)?;
     let mut buf = [0.0f32; READ];
@@ -65,7 +71,13 @@ fn run(sample_rate: u32, mut tap: rtrb::Consumer<f32>, stop: &AtomicBool) -> Res
         for s in &mut buf[..n] {
             *s = tap.pop().unwrap_or(0.0);
         }
+        let new = out.len();
         resampler.push(&buf[..n], &mut out)?;
+        for &s in &out[new..] {
+            if speech.push(s).is_err() {
+                break;
+            }
+        }
         while out.len() >= CHUNK {
             let _ = channel.sender.try_send(vec![pcm_message(&out[..CHUNK])]);
             out.drain(..CHUNK);

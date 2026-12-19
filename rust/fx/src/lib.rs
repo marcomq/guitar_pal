@@ -12,19 +12,23 @@
 //! pitch     YIN: the pitch of a single note
 //! chord     chromagram and chord templates
 //! rhythm    onsets (spectral flux), tempo and beat phase
+//! clock     the bar grid: sample position ↔ bar, beat and phase at a set tempo and meter
+//! looper    named loops on the bar grid: count-in, record, play, switch on a bar line or at the loop end
 //! ```
 //!
-//! `Chain::process` runs on the audio thread: it never allocates, locks or blocks. `howl` and `listen` run beside
+//! `Chain::process` and `Looper::process` run on the audio thread: it never allocates, locks or blocks. `howl` and `listen` run beside
 //! it, on threads of their own, `display` on the UI thread.
 
 pub mod chain;
 pub mod chord;
+pub mod clock;
 pub mod delay;
 pub mod display;
 mod filter;
 pub mod howl;
 mod line;
 pub mod listen;
+pub mod looper;
 pub mod notch;
 pub mod params;
 pub mod pitch;

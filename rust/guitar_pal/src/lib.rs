@@ -6,6 +6,12 @@
 //! control    mq-bridge: knob commands in, status reports out (the diagram is there)
 //! guard      the feedback guard's thread: howl detection → notches
 //! listen     the listening thread: dry microphone → 16 kHz chunks on [audio.mic]
+//! looper     the looper's control side: slot names, buffers, reports on [loop.status]
+//! voice      voice commands as text: German and English words → Commands
+//! speech     the voice thread: VAD → Parakeet (mq-bridge-onnx) → voice → [fx.control], reports on [voice.status]
+//! vad        Silero VAD and the segmenter: where an utterance starts and ends
+//! downloader the voice models, fetched once and checked by sha256
+//! song       songs on disk: a folder with song.json and one WAV per loop
 //! music      the mq-bridge middleware `music`: audio chunks → notes, chords, beats on [music.events]
 //! ```
 //!
@@ -14,18 +20,26 @@
 
 pub mod audio;
 pub mod control;
+pub mod downloader;
 mod engine;
 mod guard;
 mod listen;
+pub mod looper;
 pub mod music;
 mod platform;
+pub mod song;
+mod speech;
+mod vad;
+pub mod voice;
 
 pub use audio::MicSource;
-pub use control::Status;
+pub use control::{Command, Status};
 pub use engine::{Guitar, Info};
 pub use fx::Params;
 pub use fx::params::KNOBS;
+pub use looper::{LoopAction, LoopStatus};
 pub use music::Music;
+pub use speech::VoiceStatus;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -33,6 +47,12 @@ pub enum Error {
     Audio(String),
     #[error("routes: {0}")]
     Routes(String),
+    #[error("download: {0}")]
+    Download(String),
+    #[error("voice: {0}")]
+    Voice(String),
+    #[error("song: {0}")]
+    Song(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

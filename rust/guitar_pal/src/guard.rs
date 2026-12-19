@@ -66,6 +66,7 @@ fn run(sample_rate: u32, params: &Params, mut tap: rtrb::Consumer<f32>, status: 
             let now = headphones_connected() != Some(true);
             if on != Some(now) {
                 on = Some(now);
+                params.speaker.set(if now { 1.0 } else { 0.0 });
                 suppressor.clear();
                 suppressor.apply(params);
                 report(Status::Guard { on: now });

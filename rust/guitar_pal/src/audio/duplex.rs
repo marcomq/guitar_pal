@@ -1,6 +1,6 @@
 //! Duplex audio: the input callback downmixes the microphone into a lock-free ring (and a copy into the
 //! analysis tap); the output callback takes it from there, runs `fx::Chain` and plays the result (and a mono
-//! copy into the display tap). The ring
+//! copy into the display tap), and the looper on top when there is one. The ring
 //! holds only a few bursts, so the delay from microphone to loudspeaker stays at a few milliseconds plus what
 //! the devices add.
 
@@ -9,9 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Stream, StreamConfig};
+use fx::looper::{LoopState, Looper};
 use fx::{Chain, Params};
 
 use super::devices::{self, MicSource};
+use crate::looper::LoopAudio;
 use crate::{Error, Result};
 
 const MAX_FRAMES: usize = 4096;
@@ -60,6 +62,8 @@ pub struct Audio {
     pub mic_source: MicSource,
     pub bluetooth: bool,
     pub stats: Arc<Stats>,
+    /// What the looper shows, when it was started with one.
+    pub loop_state: Option<Arc<LoopState>>,
 }
 
 fn config(opts: &AudioOptions, channels: u16) -> StreamConfig {
@@ -87,9 +91,21 @@ impl Audio {
     pub fn start(
         opts: AudioOptions,
         params: Arc<Params>,
+        tap: rtrb::Producer<f32>,
+        listen: rtrb::Producer<f32>,
+        display: rtrb::Producer<f32>,
+    ) -> Result<Self> {
+        Self::start_with_looper(opts, params, tap, listen, display, None)
+    }
+
+    /// As `start`, with a looper after the chain: it records the effect's output and plays its loops on top.
+    pub fn start_with_looper(
+        opts: AudioOptions,
+        params: Arc<Params>,
         mut tap: rtrb::Producer<f32>,
         mut listen: rtrb::Producer<f32>,
         mut display: rtrb::Producer<f32>,
+        mut looper: Option<LoopAudio>,
     ) -> Result<Self> {
         // cpal panics when opening a stream without the context.
         crate::platform::init_audio()?;
@@ -128,7 +144,9 @@ impl Audio {
         let mic_name = desc.map_or_else(|| "?".into(), |d| d.name().to_string());
 
         let out_ch = 2usize;
-        let mut chain = Chain::new(rate as f32, params);
+        let mut chain = Chain::new(rate as f32, params.clone());
+        let mut looping = looper.as_ref().map(|_| Looper::new(rate as f32));
+        let loop_state = looping.as_ref().map(Looper::state);
         let mut mic = vec![0.0f32; MAX_FRAMES];
         let (mut left, mut right) = (vec![0.0f32; MAX_FRAMES], vec![0.0f32; MAX_FRAMES]);
         let mut mic_last = 0.0f32;
@@ -165,6 +183,14 @@ impl Audio {
                             mic_last = *s;
                         }
                         chain.process(&mic[..n], &mut left[..n], &mut right[..n]);
+                        if let (Some(l), Some(io)) = (looping.as_mut(), looper.as_mut()) {
+                            while let Some((cmd, late)) = io.next_command() {
+                                l.command_late(cmd, late, io);
+                            }
+                            l.set_offset_ms(params.loop_offset_ms.get());
+                            l.set_speaker(params.speaker.get() > 0.5);
+                            l.process(&mut left[..n], &mut right[..n], io);
+                        }
                         for (i, frame) in chunk.chunks_mut(out_ch).enumerate() {
                             frame[0] = left[i];
                             frame[1] = right[i];
@@ -186,6 +212,7 @@ impl Audio {
             mic_source,
             bluetooth: devices::bluetooth_output(&host),
             stats,
+            loop_state,
         })
     }
 }

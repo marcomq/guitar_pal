@@ -1,24 +1,37 @@
-//! `Guitar`: the effect as a whole. `start` deploys the control routes, opens the audio and starts the
-//! feedback guard and the listening thread; dropping it stops all of it, the audio first.
+//! `Guitar`: the effect as a whole. `start` deploys the control routes, opens the audio with the looper and
+//! starts the feedback guard, the listening thread and the looper's reporter; dropping it stops all of it, the
+//! audio first. `start_voice` adds the voice thread.
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use fx::Params;
 use fx::display::Display;
+use fx::clock::BarClock;
+use fx::looper::{LoopSnapshot, SLOTS};
 
-use crate::Result;
+use crate::song::{self, SavedLoop, Song};
+use crate::{Error, Result};
 use crate::audio::{Audio, AudioOptions, MicSource};
 use crate::control::{Command, Control, Status};
+use crate::downloader::Progress;
 use crate::guard::Guard;
 use crate::listen::Listen;
+use crate::looper::{Desk, LoopAction, LoopStatus, Reporter};
 use crate::music::Music;
+use crate::speech::{Ears, Voice, VoiceStatus};
 
 /// One second of microphone for the analysis: the guard and the listening thread read it every few ms, so it
 /// never fills up.
 const TAP_SECONDS: usize = 1;
+/// Two seconds at 16 kHz for the voice thread; while it is off, the ring stays full and drops the rest.
+const SPEECH_SAMPLES: usize = 2 * fx::listen::RATE as usize;
 /// A quarter second of output for the display; the UI reads it every frame, and drops what it missed.
 const DISPLAY_SECONDS: f32 = 0.25;
+/// A loop of 60 s goes out in a fraction of this.
+const EXPORT_WAIT: Duration = Duration::from_secs(5);
 
 /// What the audio side found when it started.
 #[derive(Clone, Debug)]
@@ -35,10 +48,16 @@ pub struct Guitar {
     audio: Audio,
     _guard: Guard,
     _listen: Listen,
+    _reporter: Reporter,
+    voice: Option<Voice>,
     control: Control,
+    desk: Arc<Mutex<Desk>>,
     params: Arc<Params>,
     display_rx: rtrb::Consumer<f32>,
     display: Display,
+    speech_mic: Arc<Mutex<rtrb::Consumer<f32>>>,
+    voice_wake: Arc<AtomicBool>,
+    voice_progress: Arc<Progress>,
 }
 
 impl Guitar {
@@ -46,15 +65,36 @@ impl Guitar {
     /// Only one `Guitar` may run at a time: stop the old one first (they share the routes' names).
     pub fn start(opts: AudioOptions, params: Option<Arc<Params>>) -> Result<Self> {
         let params = params.unwrap_or_default();
-        let control = Control::deploy(params.clone())?;
+        let (desk, loop_audio, loop_reports) = Desk::new();
+        let desk = Arc::new(Mutex::new(desk));
+        let control = Control::deploy_with_looper(params.clone(), Some(desk.clone()))?;
         let (tap, analysis) = rtrb::RingBuffer::new(opts.sample_rate as usize * TAP_SECONDS);
         let (listen_tap, listening) = rtrb::RingBuffer::new(opts.sample_rate as usize * TAP_SECONDS);
         let (display_tx, display_rx) = rtrb::RingBuffer::new((opts.sample_rate as f32 * DISPLAY_SECONDS) as usize);
-        let audio = Audio::start(opts, params.clone(), tap, listen_tap, display_tx)?;
+        let audio = Audio::start_with_looper(opts, params.clone(), tap, listen_tap, display_tx, Some(loop_audio))?;
+        if let Some(state) = audio.loop_state.clone() {
+            desk.lock().unwrap_or_else(|e| e.into_inner()).attach(audio.sample_rate as f32, state);
+        }
+        let reporter = Reporter::start(loop_reports, control.loop_publisher());
         let guard = Guard::start(audio.sample_rate, params.clone(), analysis, control.status_publisher());
-        let listen = Listen::start(audio.sample_rate, listening);
+        let (speech, speech_mic) = rtrb::RingBuffer::new(SPEECH_SAMPLES);
+        let listen = Listen::start(audio.sample_rate, listening, speech);
         let display = Display::new(audio.sample_rate as f32);
-        Ok(Self { audio, _guard: guard, _listen: listen, control, params, display_rx, display })
+        Ok(Self {
+            audio,
+            _guard: guard,
+            _listen: listen,
+            _reporter: reporter,
+            voice: None,
+            control,
+            desk,
+            params,
+            display_rx,
+            display,
+            speech_mic: Arc::new(Mutex::new(speech_mic)),
+            voice_wake: Arc::default(),
+            voice_progress: Arc::default(),
+        })
     }
 
     pub fn params(&self) -> Arc<Params> {
@@ -78,6 +118,151 @@ impl Guitar {
     /// Notes, chords and beats heard since the last call, from `[music.events]`.
     pub fn music(&self) -> Vec<Music> {
         self.control.drain_music()
+    }
+
+    /// Tells the looper what to do with a slot, by name, through `[fx.control]`.
+    pub fn looper(&self, action: LoopAction, slot: Option<&str>) -> Result<()> {
+        self.control.send(&Command::Loop { action, slot: slot.map(String::from), late_ms: 0 })
+    }
+
+    /// Any other command, e.g. `Command::LoopTempo` or `Command::RenameSlot`, through `[fx.control]`.
+    pub fn send(&self, command: &Command) -> Result<()> {
+        self.control.send(command)
+    }
+
+    /// Where the looper is now, for every UI frame.
+    pub fn loop_state(&self) -> LoopSnapshot {
+        self.audio.loop_state.as_ref().map(|s| s.snapshot()).unwrap_or_default()
+    }
+
+    /// What the looper did since the last call, from `[loop.status]`.
+    pub fn loop_events(&self) -> Vec<LoopStatus> {
+        self.control.drain_loop()
+    }
+
+    pub fn slot_names(&self) -> [String; SLOTS] {
+        self.desk().slots().names().clone()
+    }
+
+    /// The songs saved in `dir`.
+    pub fn songs(&self, dir: &Path) -> Vec<String> {
+        song::list(dir)
+    }
+
+    /// Saves the loops, their names and the tempo as the song `name` in `dir`, over one of that name.
+    pub fn save_song(&self, dir: &Path, name: &str) -> Result<()> {
+        let folder = song::folder(dir, name)?;
+        let st = self.loop_state();
+        if st.recording.is_some() {
+            return Err(Error::Song("stop the recording first".into()));
+        }
+        let full: Vec<usize> = (0..SLOTS).filter(|&s| st.slot_bars[s] > 0).collect();
+        if full.is_empty() {
+            return Err(Error::Song("nothing recorded yet".into()));
+        }
+        let names = self.slot_names();
+        let (mut audio, mut loops) = (Vec::new(), Vec::new());
+        for slot in full {
+            let (pcm, frames) = self.export(slot)?;
+            audio.push((pcm, frames as usize));
+            loops.push(SavedLoop { slot, bars: st.slot_bars[slot], file: song::file_name(slot, &names[slot]) });
+        }
+        let song = Song {
+            bpm: st.bpm,
+            beats_per_bar: st.beats_per_bar,
+            rate: self.audio.sample_rate,
+            names: names.to_vec(),
+            loops,
+        };
+        let pcm: Vec<&[f32]> = audio.iter().map(|(p, frames)| &p[..2 * frames]).collect();
+        song::write(&folder, &song, &pcm)
+    }
+
+    /// Replaces the loops, names and tempo with the song `name` from `dir`; the looper stops.
+    pub fn load_song(&self, dir: &Path, name: &str) -> Result<()> {
+        let folder = song::folder(dir, name)?;
+        let song = song::read(&folder)?;
+        let rate = self.audio.sample_rate;
+        let bar = BarClock::new(rate as f32, song.bpm, song.beats_per_bar).samples_per_bar() as usize;
+        let names: [String; SLOTS] =
+            song.names.clone().try_into().map_err(|_| Error::Song(format!("{name}: needs {SLOTS} names")))?;
+        let mut loops = Vec::new();
+        for l in &song.loops {
+            let (from, mut pcm) = song::read_wav(&folder.join(&l.file))?;
+            if from != rate {
+                pcm = song::resample(&pcm, from, rate);
+            }
+            pcm.resize(pcm.len().max(2 * l.bars as usize * bar), 0.0);
+            loops.push((l.slot, pcm.into_boxed_slice(), l.bars));
+        }
+        let mut desk = self.desk();
+        if !desk.set_names(names) {
+            return Err(Error::Song(format!("{name}: the slot names must differ")));
+        }
+        desk.act(LoopAction::Reset, None).map_err(Error::Song)?;
+        desk.tempo(song.bpm, song.beats_per_bar).map_err(Error::Song)?;
+        for (slot, audio, bars) in loops {
+            desk.load(slot, audio, bars).map_err(Error::Song)?;
+        }
+        Ok(())
+    }
+
+    /// A copy of the loop in `slot` from the audio thread, and how many frames of it hold the loop.
+    fn export(&self, slot: usize) -> Result<(Box<[f32]>, u64)> {
+        self.desk().export(slot).map_err(Error::Song)?;
+        let start = Instant::now();
+        while start.elapsed() < EXPORT_WAIT {
+            if let Some((got, pcm, frames)) = self.desk().take_export()
+                && got == slot
+            {
+                return Ok((pcm, frames));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(Error::Song(format!("the looper did not hand over slot {}", slot + 1)))
+    }
+
+    fn desk(&self) -> MutexGuard<'_, Desk> {
+        self.desk.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Listens for voice commands; the models are downloaded into `models` first if they are not there
+    /// (about 700 MB, `[voice.status]` says `downloading`). Running already: nothing happens.
+    pub fn start_voice(&mut self, models: PathBuf) {
+        if self.voice.is_some() {
+            return;
+        }
+        self.voice = Some(Voice::start(Ears {
+            models,
+            mic: self.speech_mic.clone(),
+            wake: self.voice_wake.clone(),
+            progress: self.voice_progress.clone(),
+            desk: self.desk.clone(),
+            loop_state: self.audio.loop_state.clone(),
+            commands: self.control.command_publisher(),
+            status: self.control.voice_publisher(),
+        }));
+    }
+
+    /// Stops listening, and a download that is running.
+    pub fn stop_voice(&mut self) {
+        self.voice = None;
+    }
+
+    /// With `on`, only words after "Pal" count.
+    pub fn set_voice_wake(&self, on: bool) {
+        self.voice_wake.store(on, Ordering::Relaxed);
+    }
+
+    /// Bytes of the running download: (done, total), both 0 without one.
+    pub fn voice_progress(&self) -> (u64, u64) {
+        let p = &self.voice_progress;
+        (p.done.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed))
+    }
+
+    /// What the voice thread reported since the last call, from `[voice.status]`.
+    pub fn voice_events(&self) -> Vec<VoiceStatus> {
+        self.control.drain_voice()
     }
 
     pub fn info(&self) -> Info {

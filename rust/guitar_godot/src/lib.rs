@@ -1,11 +1,11 @@
 //! The Godot node: `main.gd` calls `GuitarNode.start`, sets knobs, and gets the guard's reports and what was
-//! played (notes, chords, beats) as signals.
+//! played (notes, chords, beats), the looper's and the voice's reports as signals.
 //! Kept apart from `guitar_pal` so that only this small crate compiles against Godot.
 
 use godot::classes::{INode, Node};
 use godot::prelude::*;
 use guitar_pal::audio::AudioOptions;
-use guitar_pal::{Guitar, KNOBS, Music, Status};
+use guitar_pal::{Command, Guitar, KNOBS, LoopAction, LoopStatus, Music, Status, VoiceStatus};
 
 struct GuitarExtension;
 
@@ -22,13 +22,16 @@ unsafe impl ExtensionLibrary for GuitarExtension {
 #[class(base = Node)]
 pub struct GuitarNode {
     guitar: Option<Guitar>,
+    /// The models' folder while the voice is on; it comes back when the audio is opened again.
+    voice: Option<std::path::PathBuf>,
+    wake: bool,
     base: Base<Node>,
 }
 
 #[godot_api]
 impl INode for GuitarNode {
     fn init(base: Base<Node>) -> Self {
-        Self { guitar: None, base }
+        Self { guitar: None, voice: None, wake: false, base }
     }
 
     fn process(&mut self, _delta: f64) {
@@ -38,7 +41,17 @@ impl INode for GuitarNode {
             self.open(params);
         }
         let Some(guitar) = &self.guitar else { return };
-        let (statuses, heard) = (guitar.status(), guitar.music());
+        let (statuses, heard, looped, voiced) =
+            (guitar.status(), guitar.music(), guitar.loop_events(), guitar.voice_events());
+        for v in voiced {
+            let (kind, text, understood) = match v {
+                VoiceStatus::Downloading => ("downloading", String::new(), false),
+                VoiceStatus::Ready => ("ready", String::new(), false),
+                VoiceStatus::Heard { text, understood } => ("heard", text, understood),
+                VoiceStatus::Failed { message } => ("failed", message, false),
+            };
+            self.signals().voice_event().emit(&GString::from(kind), &GString::from(&text), understood);
+        }
         for status in statuses {
             let mut s = self.signals();
             match status {
@@ -60,6 +73,33 @@ impl INode for GuitarNode {
                 Music::BeatOff { .. } => s.beat_off().emit(),
                 Music::Onset { .. } | Music::Frame { .. } => {}
             }
+        }
+        for e in looped {
+            let mut s = self.signals();
+            let (kind, slot, bars, why) = match e {
+                LoopStatus::CountIn { slot } => ("count_in", slot as i64, 0, ""),
+                LoopStatus::Recording { slot } => ("recording", slot as i64, 0, ""),
+                LoopStatus::Recorded { slot, bars } => ("recorded", slot as i64, bars as i64, ""),
+                LoopStatus::Playing { slot } => ("playing", slot as i64, 0, ""),
+                LoopStatus::Queued { slot } => ("queued", slot as i64, 0, ""),
+                LoopStatus::Stopped => ("stopped", -1, 0, ""),
+                LoopStatus::Cleared { slot } => ("cleared", slot as i64, 0, ""),
+                LoopStatus::Loaded { slot, bars } => ("loaded", slot as i64, bars as i64, ""),
+                LoopStatus::Tempo { bpm, beats_per_bar } => {
+                    s.tempo_changed().emit(bpm as f64, beats_per_bar as i64);
+                    continue;
+                }
+                LoopStatus::Refused { slot, ref why } => {
+                    s.loop_event().emit(
+                        &GString::from("refused"),
+                        slot.map_or(-1, |s| s as i64),
+                        0,
+                        &GString::from(why),
+                    );
+                    continue;
+                }
+            };
+            s.loop_event().emit(&GString::from(kind), slot, bars, &GString::from(why));
         }
     }
 }
@@ -92,6 +132,15 @@ impl GuitarNode {
     /// No beat any more: nothing struck for 4 s.
     #[signal]
     fn beat_off();
+    /// The looper: count_in, recording, recorded (with `bars`), playing, queued, stopped, cleared or refused
+    /// (with `why`: empty, busy, tempo, slot); `slot` is an index into `slot_names`, -1 for none.
+    #[signal]
+    fn loop_event(kind: GString, slot: i64, bars: i64, why: GString);
+    #[signal]
+    fn tempo_changed(bpm: f64, beats_per_bar: i64);
+    /// The voice: downloading, ready, heard (`text`, and whether it held a command) or failed (`text` says why).
+    #[signal]
+    fn voice_event(kind: GString, text: GString, understood: bool);
 
     /// Starts microphone and output; `started` or `failed` follows.
     #[func]
@@ -148,6 +197,129 @@ impl GuitarNode {
         PackedFloat32Array::from(v.as_slice())
     }
 
+    /// `action`: select (record when empty, end the take, else play), record, play, clear, stop, reset; `slot`
+    /// by name, "" for stop and reset.
+    #[func]
+    fn loop_command(&mut self, action: GString, slot: GString) {
+        let action = match action.to_string().as_str() {
+            "select" => LoopAction::Select,
+            "record" => LoopAction::Record,
+            "play" => LoopAction::Play,
+            "clear" => LoopAction::Clear,
+            "stop" => LoopAction::Stop,
+            "reset" => LoopAction::Reset,
+            other => return godot_error!("guitar_pal: no loop action {other}"),
+        };
+        let slot = slot.to_string();
+        let slot = (!slot.is_empty()).then_some(slot.as_str());
+        self.report(self.guitar.as_ref().map(|g| g.looper(action, slot)));
+    }
+
+    /// Only while no slot holds a loop and the looper is stopped; else `loop_event` says refused / tempo.
+    #[func]
+    fn loop_tempo(&mut self, bpm: f64, beats_per_bar: i64) {
+        let cmd = Command::LoopTempo { bpm: bpm as f32, beats_per_bar: beats_per_bar.clamp(1, 16) as u32 };
+        self.send(cmd);
+    }
+
+    #[func]
+    fn metronome(&mut self, on: bool) {
+        self.send(Command::Metronome { on });
+    }
+
+    /// A queued slot takes over at the end of the playing loop instead of on the next bar line.
+    #[func]
+    fn loop_switch(&mut self, at_loop_end: bool) {
+        self.send(Command::LoopSwitch { at_loop_end });
+    }
+
+    #[func]
+    fn rename_slot(&mut self, slot: GString, name: GString) {
+        self.send(Command::RenameSlot { slot: slot.to_string(), name: name.to_string() });
+    }
+
+    #[func]
+    fn slot_names(&self) -> PackedStringArray {
+        self.guitar.as_ref().map(|g| g.slot_names().iter().map(GString::from).collect()).unwrap_or_default()
+    }
+
+    /// running, counting_in, recording / playing / queued (slot or -1), bar, bars, beat, beat_phase,
+    /// switch_in_beats (-1 for none), bpm, beats_per_bar, metronome, slot_bars (bars per slot, 0 = empty).
+    #[func]
+    fn loop_state(&self) -> VarDictionary {
+        let st = self.guitar.as_ref().map(Guitar::loop_state).unwrap_or_default();
+        let slot = |s: Option<usize>| s.map_or(-1, |s| s as i64);
+        let slot_bars: PackedInt32Array = st.slot_bars.iter().map(|&b| b as i32).collect();
+        vdict! {
+            "running" => st.running,
+            "counting_in" => st.counting_in,
+            "recording" => slot(st.recording),
+            "playing" => slot(st.playing),
+            "queued" => slot(st.queued),
+            "bar" => st.bar as i64,
+            "bars" => st.bars as i64,
+            "beat" => st.beat as i64,
+            "beat_phase" => st.beat_phase as f64,
+            "switch_in_beats" => st.switch_in_beats.map_or(-1, |b| b as i64),
+            "bpm" => st.bpm as f64,
+            "beats_per_bar" => st.beats_per_bar as i64,
+            "metronome" => st.metronome,
+            "slot_bars" => &slot_bars,
+        }
+    }
+
+    /// Listens for voice commands; downloads the models into `models_dir` first (about 700 MB) if needed.
+    #[func]
+    fn start_voice(&mut self, models_dir: GString) {
+        self.voice = Some(models_dir.to_string().into());
+        self.open_voice();
+    }
+
+    #[func]
+    fn stop_voice(&mut self) {
+        self.voice = None;
+        if let Some(g) = &mut self.guitar {
+            g.stop_voice();
+        }
+    }
+
+    /// With `on`, only words after "Pal" count.
+    #[func]
+    fn voice_wake(&mut self, on: bool) {
+        self.wake = on;
+        if let Some(g) = &self.guitar {
+            g.set_voice_wake(on);
+        }
+    }
+
+    /// The running download: done and total bytes, both 0 without one.
+    #[func]
+    fn voice_progress(&self) -> VarDictionary {
+        let (done, total) = self.guitar.as_ref().map_or((0, 0), Guitar::voice_progress);
+        vdict! { "done" => done as i64, "total" => total as i64 }
+    }
+
+    /// The songs saved in `dir`, by name.
+    #[func]
+    fn songs(&self, dir: GString) -> PackedStringArray {
+        let dir = std::path::PathBuf::from(dir.to_string());
+        self.guitar.as_ref().map(|g| g.songs(&dir).iter().map(GString::from).collect()).unwrap_or_default()
+    }
+
+    /// Saves the loops, names and tempo as the song `name` in `dir`, over one of that name; the error or "".
+    #[func]
+    fn save_song(&self, dir: GString, name: GString) -> GString {
+        let dir = std::path::PathBuf::from(dir.to_string());
+        self.song_result(self.guitar.as_ref().map(|g| g.save_song(&dir, &name.to_string())))
+    }
+
+    /// Replaces the loops, names and tempo with the song `name` from `dir`; the error or "".
+    #[func]
+    fn load_song(&self, dir: GString, name: GString) -> GString {
+        let dir = std::path::PathBuf::from(dir.to_string());
+        self.song_result(self.guitar.as_ref().map(|g| g.load_song(&dir, &name.to_string())))
+    }
+
     /// The delay the app adds between microphone and output, in ms (the devices add their own).
     #[func]
     fn buffer_ms(&self) -> f64 {
@@ -156,11 +328,37 @@ impl GuitarNode {
 }
 
 impl GuitarNode {
+    fn send(&self, cmd: Command) {
+        self.report(self.guitar.as_ref().map(|g| g.send(&cmd)));
+    }
+
+    fn song_result(&self, r: Option<guitar_pal::Result<()>>) -> GString {
+        match r {
+            None => GString::from("the audio is not running"),
+            Some(Err(e)) => GString::from(&e.to_string()),
+            Some(Ok(())) => GString::new(),
+        }
+    }
+
+    fn report(&self, r: Option<guitar_pal::Result<()>>) {
+        if let Some(Err(e)) = r {
+            godot_error!("guitar_pal: {e}");
+        }
+    }
+
+    fn open_voice(&mut self) {
+        if let (Some(g), Some(models)) = (&mut self.guitar, &self.voice) {
+            g.set_voice_wake(self.wake);
+            g.start_voice(models.clone());
+        }
+    }
+
     fn open(&mut self, params: Option<std::sync::Arc<guitar_pal::Params>>) {
         match Guitar::start(AudioOptions::default(), params) {
             Ok(g) => {
                 let info = g.info();
                 self.guitar = Some(g);
+                self.open_voice();
                 let mic = format!("{} ({})", info.mic_name, info.mic_source.name());
                 self.signals().started().emit(&GString::from(&mic), info.sample_rate as i64, info.bluetooth);
             }

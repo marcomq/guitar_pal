@@ -8,15 +8,19 @@
 //!   Guitar::status ◄── [fx.status] ◄── guard thread: howl::Detector → Suppressor ◄───────┤
 //!                        Status          notches and duck also go into fx::Params        │ dry tap (ring)
 //!                                                                                        │
-//!   Guitar::music  ◄── [music.events] ◄── route music ◄── [audio.mic] ◄── listen thread ◄─┘
-//!                        Music            middleware       16 kHz chunks    resample
-//!                                         `music`          (float32 PCM)
+//!   Guitar::music  ◄── [music.events] ◄── route music ◄── [audio.mic] ◄── listen thread ◄─┤
+//!                        Music            middleware       16 kHz chunks    resample      │
+//!                                         `music`          (float32 PCM)                  │
+//!                                                                                        │
+//!   Command::Loop ──► route fx_control ──► looper::Desk ──► ring ──► fx::looper::Looper ──┘ after Chain
+//!   Guitar::loop_events ◄── [loop.status] ◄── looper::Reporter ◄── ring ◄── LoopEvent
+//!                             LoopStatus
 //! ```
 //!
 //! The `music` middleware (`crate::music`) turns the audio into notes, chords and beats; a looper or a model can
 //! listen to `[music.events]`, or to `[audio.mic]` itself. The sound path stays as it is.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use fx::Params;
 use mq_bridge::blocking_handler::{HandlerContext, ThreadedHandler};
@@ -26,7 +30,9 @@ use mq_bridge::{CanonicalMessage, DeployedTopology, Handled, HandlerError, Publi
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 
+use crate::looper::{Desk, LoopAction, LoopStatus};
 use crate::music::{self, Music};
+use crate::speech::VoiceStatus;
 use crate::{Error, Result};
 
 pub(crate) const CAPACITY: usize = 256;
@@ -35,6 +41,8 @@ pub const STATUS: &str = "fx.status";
 /// The dry microphone at 16 kHz, in chunks of 64 ms (`music::pcm_message`).
 pub const AUDIO: &str = "audio.mic";
 pub const MUSIC: &str = "music.events";
+pub const LOOP: &str = "loop.status";
+pub const VOICE: &str = "voice.status";
 const ROUTE_CONTROL: &str = "fx_control";
 const ROUTE_MUSIC: &str = "music";
 
@@ -43,7 +51,35 @@ const ROUTE_MUSIC: &str = "music";
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Command {
     /// A knob from `fx::params::KNOBS`.
-    Set { knob: String, value: f32 },
+    Set {
+        knob: String,
+        value: f32,
+    },
+    /// A looper slot by name (`looper::Slots`); `Stop` and `Reset` need none.
+    Loop {
+        action: LoopAction,
+        #[serde(default)]
+        slot: Option<String>,
+        /// How long ago it was said: the looper then cuts on the bar line nearest to that moment.
+        #[serde(default)]
+        late_ms: u32,
+    },
+    /// Only while no slot holds a loop and the looper is stopped.
+    LoopTempo {
+        bpm: f32,
+        beats_per_bar: u32,
+    },
+    Metronome {
+        on: bool,
+    },
+    /// A queued slot takes over once the playing loop is through, instead of on the next bar line.
+    LoopSwitch {
+        at_loop_end: bool,
+    },
+    RenameSlot {
+        slot: String,
+        name: String,
+    },
 }
 
 /// What travels on `[fx.status]`.
@@ -72,23 +108,30 @@ pub struct Control {
     topology: Option<DeployedTopology>,
     commands: Publisher,
     status: Publisher,
+    loop_status: Publisher,
+    voice_status: Publisher,
 }
 
 impl Control {
     pub fn deploy(params: Arc<Params>) -> Result<Self> {
+        Self::deploy_with_looper(params, None)
+    }
+
+    /// As `deploy`, and `Command::Loop` and its kin go to `desk`; without one they are refused.
+    pub fn deploy_with_looper(params: Arc<Params>, desk: Option<Arc<Mutex<Desk>>>) -> Result<Self> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("guitar-control")
             .enable_all()
             .build()
             .map_err(routes_error)?;
-        for topic in [CONTROL, STATUS, AUDIO, MUSIC] {
+        for topic in [CONTROL, STATUS, AUDIO, MUSIC, LOOP, VOICE] {
             get_or_create_channel(&MemoryConfig::new(topic, Some(CAPACITY))).drain_messages();
         }
         music::register();
         let listener = Middleware::Custom { name: music::NAME.into(), config: serde_json::json!({}) };
         let handler = ThreadedHandler::new(move |msg: CanonicalMessage, _: &HandlerContext| {
-            apply(&params, &msg)?;
+            apply(&params, desk.as_deref(), &msg)?;
             Ok(Handled::Ack)
         });
         let topology = Topology::new("guitar")
@@ -100,13 +143,15 @@ impl Control {
                     Endpoint::new_memory(MUSIC, CAPACITY).add_middleware(listener),
                 ),
             );
-        let (topology, commands, status) = rt.block_on(async {
+        let (topology, commands, status, loop_status, voice_status) = rt.block_on(async {
             let topology = topology.deploy().await.map_err(|e| routes_error(format!("{:#}", e.source)))?;
             let commands = Publisher::new(Endpoint::new_memory(CONTROL, CAPACITY)).await.map_err(routes_error)?;
             let status = Publisher::new(Endpoint::new_memory(STATUS, CAPACITY)).await.map_err(routes_error)?;
-            Ok::<_, Error>((topology, commands, status))
+            let loop_status = Publisher::new(Endpoint::new_memory(LOOP, CAPACITY)).await.map_err(routes_error)?;
+            let voice_status = Publisher::new(Endpoint::new_memory(VOICE, CAPACITY)).await.map_err(routes_error)?;
+            Ok::<_, Error>((topology, commands, status, loop_status, voice_status))
         })?;
-        Ok(Self { rt, topology: Some(topology), commands, status })
+        Ok(Self { rt, topology: Some(topology), commands, status, loop_status, voice_status })
     }
 
     pub fn send(&self, command: &Command) -> Result<()> {
@@ -122,6 +167,38 @@ impl Control {
     /// Everything published on `[fx.status]` since the last call.
     pub fn drain_status(&self) -> Vec<Status> {
         get_or_create_channel(&MemoryConfig::new(STATUS, Some(CAPACITY)))
+            .drain_messages()
+            .iter()
+            .filter_map(|m| serde_json::from_slice(&m.payload).ok())
+            .collect()
+    }
+
+    /// A way into `[loop.status]`, for the looper's reporter.
+    pub fn loop_publisher(&self) -> Publisher {
+        self.loop_status.clone()
+    }
+
+    /// A way into `[fx.control]`, for threads outside the runtime.
+    pub fn command_publisher(&self) -> Publisher {
+        self.commands.clone()
+    }
+
+    pub fn voice_publisher(&self) -> Publisher {
+        self.voice_status.clone()
+    }
+
+    /// Everything published on `[voice.status]` since the last call.
+    pub fn drain_voice(&self) -> Vec<VoiceStatus> {
+        get_or_create_channel(&MemoryConfig::new(VOICE, Some(CAPACITY)))
+            .drain_messages()
+            .iter()
+            .filter_map(|m| serde_json::from_slice(&m.payload).ok())
+            .collect()
+    }
+
+    /// Everything published on `[loop.status]` since the last call.
+    pub fn drain_loop(&self) -> Vec<LoopStatus> {
+        get_or_create_channel(&MemoryConfig::new(LOOP, Some(CAPACITY)))
             .drain_messages()
             .iter()
             .filter_map(|m| serde_json::from_slice(&m.payload).ok())
@@ -146,16 +223,28 @@ impl Drop for Control {
     }
 }
 
-fn apply(params: &Params, msg: &CanonicalMessage) -> std::result::Result<(), HandlerError> {
+fn apply(params: &Params, desk: Option<&Mutex<Desk>>, msg: &CanonicalMessage) -> std::result::Result<(), HandlerError> {
     let command: Command = serde_json::from_slice(&msg.payload).map_err(non_retryable)?;
-    match command {
-        Command::Set { knob, value } => {
-            if !params.set(&knob, value) {
-                return Err(non_retryable(format!("unknown knob or bad value: {knob} = {value}")));
-            }
+    if let Command::Set { knob, value } = command {
+        if !params.set(&knob, value) {
+            return Err(non_retryable(format!("unknown knob or bad value: {knob} = {value}")));
         }
+        return Ok(());
     }
-    Ok(())
+    let desk = desk.ok_or_else(|| non_retryable("no looper"))?;
+    let mut desk = desk.lock().unwrap_or_else(|e| e.into_inner());
+    match command {
+        Command::Set { .. } => Ok(()),
+        Command::Loop { action, slot, late_ms } => desk.act_late(action, slot.as_deref(), late_ms),
+        Command::LoopTempo { bpm, beats_per_bar } => desk.tempo(bpm, beats_per_bar),
+        Command::Metronome { on } => desk.metronome(on),
+        Command::LoopSwitch { at_loop_end } => {
+            desk.set_switch_at_loop_end(at_loop_end);
+            Ok(())
+        }
+        Command::RenameSlot { slot, name } => desk.rename(&slot, &name),
+    }
+    .map_err(non_retryable)
 }
 
 fn non_retryable(e: impl std::fmt::Display) -> HandlerError {
@@ -189,6 +278,27 @@ mod tests {
 
         control.status_publisher().blocking_send(Status::Duck { db: -9.0 }.to_message()).unwrap();
         assert_eq!(control.drain_status(), [Status::Duck { db: -9.0 }]);
+    }
+
+    #[test]
+    fn a_loop_command_reaches_the_looper_queue() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut desk, mut audio, _) = Desk::new();
+        desk.attach(8_000.0, Arc::new(fx::looper::LoopState::default()));
+        let control =
+            Control::deploy_with_looper(Arc::new(Params::default()), Some(Arc::new(Mutex::new(desk)))).unwrap();
+        let json = r#"{"kind":"loop","action":"select","slot":"Refrain"}"#;
+        control.commands.blocking_send(CanonicalMessage::from(json)).unwrap();
+        let start = Instant::now();
+        let mut got = None;
+        while got.is_none() && start.elapsed() < Duration::from_secs(2) {
+            got = audio.next_command();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(got, Some((fx::looper::LoopCommand::Record { slot: 2, .. }, 0))));
+
+        control.loop_publisher().blocking_send(LoopStatus::Recorded { slot: 2, bars: 4 }.to_message()).unwrap();
+        assert_eq!(control.drain_loop(), [LoopStatus::Recorded { slot: 2, bars: 4 }]);
     }
 
     #[test]
