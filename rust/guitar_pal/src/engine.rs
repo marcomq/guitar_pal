@@ -1,5 +1,5 @@
 //! `Guitar`: the effect as a whole. `start` deploys the control routes, opens the audio and starts the
-//! feedback guard; dropping it stops all of it, the audio first.
+//! feedback guard and the listening thread; dropping it stops all of it, the audio first.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -11,8 +11,11 @@ use crate::Result;
 use crate::audio::{Audio, AudioOptions, MicSource};
 use crate::control::{Command, Control, Status};
 use crate::guard::Guard;
+use crate::listen::Listen;
+use crate::music::Music;
 
-/// One second of microphone for the analysis: the guard reads it every few ms, so it never fills up.
+/// One second of microphone for the analysis: the guard and the listening thread read it every few ms, so it
+/// never fills up.
 const TAP_SECONDS: usize = 1;
 /// A quarter second of output for the display; the UI reads it every frame, and drops what it missed.
 const DISPLAY_SECONDS: f32 = 0.25;
@@ -31,6 +34,7 @@ pub struct Guitar {
     // Dropped in this order: the sound stops first, the routes last.
     audio: Audio,
     _guard: Guard,
+    _listen: Listen,
     control: Control,
     params: Arc<Params>,
     display_rx: rtrb::Consumer<f32>,
@@ -44,11 +48,13 @@ impl Guitar {
         let params = params.unwrap_or_default();
         let control = Control::deploy(params.clone())?;
         let (tap, analysis) = rtrb::RingBuffer::new(opts.sample_rate as usize * TAP_SECONDS);
+        let (listen_tap, listening) = rtrb::RingBuffer::new(opts.sample_rate as usize * TAP_SECONDS);
         let (display_tx, display_rx) = rtrb::RingBuffer::new((opts.sample_rate as f32 * DISPLAY_SECONDS) as usize);
-        let audio = Audio::start(opts, params.clone(), tap, display_tx)?;
+        let audio = Audio::start(opts, params.clone(), tap, listen_tap, display_tx)?;
         let guard = Guard::start(audio.sample_rate, params.clone(), analysis, control.status_publisher());
+        let listen = Listen::start(audio.sample_rate, listening);
         let display = Display::new(audio.sample_rate as f32);
-        Ok(Self { audio, _guard: guard, control, params, display_rx, display })
+        Ok(Self { audio, _guard: guard, _listen: listen, control, params, display_rx, display })
     }
 
     pub fn params(&self) -> Arc<Params> {
@@ -67,6 +73,11 @@ impl Guitar {
     /// Reports since the last call.
     pub fn status(&self) -> Vec<Status> {
         self.control.drain_status()
+    }
+
+    /// Notes, chords and beats heard since the last call, from `[music.events]`.
+    pub fn music(&self) -> Vec<Music> {
+        self.control.drain_music()
     }
 
     pub fn info(&self) -> Info {

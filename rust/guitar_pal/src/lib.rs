@@ -5,6 +5,8 @@
 //! audio      cpal duplex: the output callback pulls the microphone through fx::Chain
 //! control    mq-bridge: knob commands in, status reports out (the diagram is there)
 //! guard      the feedback guard's thread: howl detection → notches
+//! listen     the listening thread: dry microphone → 16 kHz chunks on [audio.mic]
+//! music      the mq-bridge middleware `music`: audio chunks → notes, chords, beats on [music.events]
 //! ```
 //!
 //! The sound itself never goes through mq-bridge: microphone → ring → `fx::Chain` → loudspeaker, all inside
@@ -14,6 +16,8 @@ pub mod audio;
 pub mod control;
 mod engine;
 mod guard;
+mod listen;
+pub mod music;
 mod platform;
 
 pub use audio::MicSource;
@@ -21,6 +25,7 @@ pub use control::Status;
 pub use engine::{Guitar, Info};
 pub use fx::Params;
 pub use fx::params::KNOBS;
+pub use music::Music;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

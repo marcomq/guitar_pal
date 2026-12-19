@@ -1,10 +1,11 @@
-//! The Godot node: `main.gd` calls `GuitarNode.start`, sets knobs, and gets the guard's reports as signals.
+//! The Godot node: `main.gd` calls `GuitarNode.start`, sets knobs, and gets the guard's reports and what was
+//! played (notes, chords, beats) as signals.
 //! Kept apart from `guitar_pal` so that only this small crate compiles against Godot.
 
 use godot::classes::{INode, Node};
 use godot::prelude::*;
 use guitar_pal::audio::AudioOptions;
-use guitar_pal::{Guitar, KNOBS, Status};
+use guitar_pal::{Guitar, KNOBS, Music, Status};
 
 struct GuitarExtension;
 
@@ -37,13 +38,27 @@ impl INode for GuitarNode {
             self.open(params);
         }
         let Some(guitar) = &self.guitar else { return };
-        for status in guitar.status() {
+        let (statuses, heard) = (guitar.status(), guitar.music());
+        for status in statuses {
             let mut s = self.signals();
             match status {
                 Status::Guard { on } => s.guard().emit(on),
                 Status::Notch { freq, depth_db } => s.notch().emit(freq as f64, depth_db as f64),
                 Status::Released { freq } => s.released().emit(freq as f64),
                 Status::Duck { db } => s.duck().emit(db as f64),
+            }
+        }
+        for music in heard {
+            let mut s = self.signals();
+            match music {
+                Music::Note { midi, name, cents, .. } => {
+                    s.note().emit(&GString::from(&name), midi as i64, cents as f64)
+                }
+                Music::NoteOff { midi, .. } => s.note_off().emit(midi as i64),
+                Music::Chord { name, .. } => s.chord().emit(&GString::from(&name.unwrap_or_default())),
+                Music::Beat { bpm, .. } => s.beat().emit(bpm as f64),
+                Music::BeatOff { .. } => s.beat_off().emit(),
+                Music::Onset { .. } | Music::Frame { .. } => {}
             }
         }
     }
@@ -64,6 +79,19 @@ impl GuitarNode {
     fn released(freq: f64);
     #[signal]
     fn duck(db: f64);
+    /// A single note began: "E2", MIDI number, cents off.
+    #[signal]
+    fn note(name: GString, midi: i64, cents: f64);
+    #[signal]
+    fn note_off(midi: i64);
+    /// Another chord: "Am", "G7", ...; empty when none sounds any more.
+    #[signal]
+    fn chord(name: GString);
+    #[signal]
+    fn beat(bpm: f64);
+    /// No beat any more: nothing struck for 4 s.
+    #[signal]
+    fn beat_off();
 
     /// Starts microphone and output; `started` or `failed` follows.
     #[func]

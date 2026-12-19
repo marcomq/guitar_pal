@@ -81,13 +81,14 @@ fn on_error(stats: &Arc<Stats>, side: &'static str) -> impl FnMut(cpal::Error) +
 }
 
 impl Audio {
-    /// Opens microphone and output and starts the effect. `tap` gets a copy of the microphone, for analysis
-    /// beside the audio thread, `display` a mono copy of the output; when one is full, samples are dropped
-    /// there, never in the sound.
+    /// Opens microphone and output and starts the effect. `tap` and `listen` get a copy of the microphone, for
+    /// the guard and the listening beside the audio thread, `display` a mono copy of the output; when one is
+    /// full, samples are dropped there, never in the sound.
     pub fn start(
         opts: AudioOptions,
         params: Arc<Params>,
         mut tap: rtrb::Producer<f32>,
+        mut listen: rtrb::Producer<f32>,
         mut display: rtrb::Producer<f32>,
     ) -> Result<Self> {
         // cpal panics when opening a stream without the context.
@@ -114,6 +115,7 @@ impl Audio {
                         let mono = frame.iter().sum::<f32>() / in_ch as f32;
                         let _ = mic_tx.push(mono);
                         let _ = tap.push(mono);
+                        let _ = listen.push(mono);
                     }
                 },
                 on_error(&stats, "input"),

@@ -1,6 +1,7 @@
 extends Control
 ## A flower that moves with the sound (flower.gdshader) above an effect pedal with one fader per knob of
-## GuitarNode, in groups. Ranges and defaults come from the knobs (fx::params::KNOBS).
+## GuitarNode, in groups. Ranges and defaults come from the knobs (fx::params::KNOBS). At the top, what is
+## played: the note and how far off it is, the chord, the tempo, lit up on each beat.
 
 const RECORD_AUDIO := "android.permission.RECORD_AUDIO"
 const BINS := 64
@@ -31,6 +32,11 @@ const GROUPS := [
 @onready var visual: ColorRect = $Visual
 var _info: Label
 var _status: Label
+var _music: Label
+var _note := ""
+var _chord := ""
+var _bpm := 0.0
+var _pulse := 0.0
 var _lamp: Panel
 var _faders := {}
 var _notches := {}
@@ -56,6 +62,13 @@ func _ready() -> void:
 	guitar.duck.connect(func(db: float) -> void:
 		_ducked = db < 0.0
 		_show_status())
+	guitar.note.connect(_on_note)
+	guitar.note_off.connect(_on_note_off)
+	guitar.chord.connect(_on_chord)
+	guitar.beat.connect(_on_beat)
+	guitar.beat_off.connect(func() -> void:
+		_bpm = 0.0
+		_show_music())
 	if OS.get_name() == "Android":
 		get_tree().on_request_permissions_result.connect(_on_permission_result)
 		if OS.request_permission(RECORD_AUDIO):
@@ -89,6 +102,8 @@ func _process(delta: float) -> void:
 	mat.set_shader_parameter("alarm", _alarm)
 	var on := Color(0.35, 1.0, 0.55) if guitar.is_running() else Color(0.2, 0.2, 0.2)
 	(_lamp.get_theme_stylebox("panel") as StyleBoxFlat).bg_color = on.lerp(ALARM, _alarm)
+	_pulse = lerpf(_pulse, 0.0, 1.0 - exp(-delta * 6.0))
+	_music.add_theme_color_override("font_color", Color(0.95, 0.93, 0.85).lerp(Color(0.95, 0.75, 0.3), _pulse))
 
 
 func _on_permission_result(permission: String, granted: bool) -> void:
@@ -104,6 +119,7 @@ func _build_ui() -> void:
 	top.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE, Control.PRESET_MODE_MINSIZE, 24)
 	add_child(top)
 	_info = _label(top, "Starting…", 22)
+	_music = _label(top, "", 34)
 
 	var pedal := PanelContainer.new()
 	pedal.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE, Control.PRESET_MODE_MINSIZE, 28)
@@ -264,3 +280,32 @@ func _show_status() -> void:
 		for f in _notches:
 			parts.append("%.1f kHz" % (f / 1000.0) if f >= 1000 else "%d Hz" % f)
 		_status.text = "Feedback held down: " + ", ".join(parts)
+
+
+func _on_note(note_name: String, _midi: int, cents: float) -> void:
+	_note = "%s %+d¢" % [note_name, roundi(cents)]
+	_show_music()
+
+
+func _on_note_off(_midi: int) -> void:
+	_note = ""
+	_show_music()
+
+
+func _on_chord(chord_name: String) -> void:
+	_chord = chord_name
+	_show_music()
+
+
+func _on_beat(bpm: float) -> void:
+	_bpm = bpm
+	_pulse = 1.0
+	_show_music()
+
+
+func _show_music() -> void:
+	var parts: PackedStringArray = []
+	for part in [_note, _chord, "%d BPM" % roundi(_bpm) if _bpm > 0.0 else ""]:
+		if part != "":
+			parts.append(part)
+	_music.text = "   ·   ".join(parts)
