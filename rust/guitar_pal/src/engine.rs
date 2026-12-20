@@ -31,7 +31,8 @@ use crate::{Error, Result};
 const TAP_SECONDS: usize = 1;
 /// Two seconds at 16 kHz for the voice thread; while it is off, the ring stays full and drops the rest.
 const SPEECH_SAMPLES: usize = 2 * fx::listen::RATE as usize;
-/// A quarter second of output for the display; the UI reads it every frame, and drops what it missed.
+/// A quarter second of (microphone, output) pairs for the display; the UI reads it every frame, and drops what
+/// it missed.
 const DISPLAY_SECONDS: f32 = 0.25;
 /// A loop of 60 s goes out in a fraction of this.
 const EXPORT_WAIT: Duration = Duration::from_secs(5);
@@ -59,7 +60,10 @@ pub struct Guitar {
     desk: Arc<Mutex<Desk>>,
     params: Arc<Params>,
     display_rx: rtrb::Consumer<f32>,
-    display: Display,
+    mic_display: Display,
+    out_display: Display,
+    mic_buf: Vec<f32>,
+    out_buf: Vec<f32>,
     #[cfg_attr(not(feature = "voice"), allow(dead_code))]
     speech_mic: Arc<Mutex<rtrb::Consumer<f32>>>,
     voice_wake: Arc<AtomicBool>,
@@ -77,7 +81,7 @@ impl Guitar {
         let control = Control::deploy_with_looper(params.clone(), Some(desk.clone()))?;
         let (tap, analysis) = rtrb::RingBuffer::new(opts.sample_rate as usize * TAP_SECONDS);
         let (listen_tap, listening) = rtrb::RingBuffer::new(opts.sample_rate as usize * TAP_SECONDS);
-        let (display_tx, display_rx) = rtrb::RingBuffer::new((opts.sample_rate as f32 * DISPLAY_SECONDS) as usize);
+        let (display_tx, display_rx) = rtrb::RingBuffer::new(2 * (opts.sample_rate as f32 * DISPLAY_SECONDS) as usize);
         let audio = Audio::start_with_looper(opts, params.clone(), tap, listen_tap, display_tx, Some(loop_audio))?;
         if let Some(state) = audio.loop_state.clone() {
             desk.lock().unwrap_or_else(|e| e.into_inner()).attach(audio.sample_rate as f32, state);
@@ -87,7 +91,7 @@ impl Guitar {
         let guard = Guard::start(audio.sample_rate, params.clone(), analysis, control.status_publisher());
         let (speech, speech_mic) = rtrb::RingBuffer::new(SPEECH_SAMPLES);
         let listen = Listen::start(audio.sample_rate, listening, speech);
-        let display = Display::new(audio.sample_rate as f32);
+        let rate = audio.sample_rate as f32;
         Ok(Self {
             audio,
             _guard: guard,
@@ -100,7 +104,10 @@ impl Guitar {
             desk,
             params,
             display_rx,
-            display,
+            mic_display: Display::new(rate),
+            out_display: Display::new(rate),
+            mic_buf: Vec::new(),
+            out_buf: Vec::new(),
             speech_mic: Arc::new(Mutex::new(speech_mic)),
             voice_wake: Arc::default(),
             #[cfg(feature = "voice")]
@@ -317,15 +324,21 @@ impl Guitar {
         self.audio.stats.buffer_ms(self.audio.sample_rate)
     }
 
-    /// What the output sounds like now, for the UI: see `fx::display::Display::analyze`.
-    pub fn analyze(&mut self, spectrum: &mut [f32], wave: &mut [f32]) -> f32 {
-        if let Ok(chunk) = self.display_rx.read_chunk(self.display_rx.slots()) {
-            let (a, b) = chunk.as_slices();
-            self.display.push(a);
-            self.display.push(b);
-            chunk.commit_all();
+    /// What the microphone sounds like now, for the UI (see `fx::display::Display::analyze`), even while the
+    /// speaker leaves it out; returns its RMS and that of the output.
+    pub fn analyze(&mut self, spectrum: &mut [f32], wave: &mut [f32]) -> (f32, f32) {
+        if let Ok(chunk) = self.display_rx.read_chunk(self.display_rx.slots() & !1) {
+            self.mic_buf.clear();
+            self.out_buf.clear();
+            let mut pairs = chunk.into_iter();
+            while let (Some(m), Some(o)) = (pairs.next(), pairs.next()) {
+                self.mic_buf.push(m);
+                self.out_buf.push(o);
+            }
+            self.mic_display.push(&self.mic_buf);
+            self.out_display.push(&self.out_buf);
         }
-        self.display.analyze(spectrum, wave)
+        (self.mic_display.analyze(spectrum, wave), self.out_display.rms())
     }
 
     /// A stream failed (device gone, routing changed): stop and start again.

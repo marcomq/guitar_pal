@@ -1,6 +1,7 @@
 //! What happens to every block of microphone, whatever drives it: the clean `fx::Chain::front`, the looper
-//! (it records that clean signal and adds the loops), then `fx::Chain::back` with the effects on both, and a
-//! mono copy of the result into the display tap. The cpal output callback (`duplex.rs`) and the emulated
+//! (it records that clean signal and adds the loops), then `fx::Chain::back` with the effects on both, and
+//! (microphone, result) pairs in mono into the display tap: the microphone as the front left it, so the UI
+//! shows the playing even while the speaker leaves it out. The cpal output callback (`duplex.rs`) and the emulated
 //! device (`memory.rs`) both run it, so a test on the emulator runs the same code as the phone.
 
 use std::sync::Arc;
@@ -20,6 +21,7 @@ pub struct Process {
     display: rtrb::Producer<f32>,
     pub left: Box<[f32]>,
     pub right: Box<[f32]>,
+    mic: Box<[f32]>,
 }
 
 impl Process {
@@ -31,6 +33,7 @@ impl Process {
             display,
             left: vec![0.0; MAX_FRAMES].into_boxed_slice(),
             right: vec![0.0; MAX_FRAMES].into_boxed_slice(),
+            mic: vec![0.0; MAX_FRAMES].into_boxed_slice(),
         }
     }
 
@@ -43,6 +46,9 @@ impl Process {
         let n = mic.len();
         let (left, right) = (&mut self.left[..n], &mut self.right[..n]);
         self.chain.front(mic, left, right);
+        for ((m, l), r) in self.mic.iter_mut().zip(left.iter()).zip(right.iter()) {
+            *m = 0.5 * (l + r);
+        }
         if let Some((l, io)) = self.looping.as_mut() {
             l.set_offset_ms(self.params.loop_offset_ms.get());
             let speaker = self.params.speaker.get() > 0.5;
@@ -54,7 +60,11 @@ impl Process {
             l.process(left, right, io);
         }
         self.chain.back(left, right);
-        for (l, r) in left.iter().zip(right.iter()) {
+        for ((m, l), r) in self.mic.iter().zip(left.iter()).zip(right.iter()) {
+            if self.display.slots() < 2 {
+                break;
+            }
+            let _ = self.display.push(*m);
             let _ = self.display.push(0.5 * (l + r));
         }
     }

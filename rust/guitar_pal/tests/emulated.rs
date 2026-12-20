@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use guitar_pal::looper::{LoopAction, LoopStatus};
-use guitar_pal::{Command, Params};
+use guitar_pal::{Command, Params, Status};
 
 /// Samples at or above this count as clipped.
 const CLIP: f32 = 0.99;
@@ -230,4 +230,34 @@ fn a_retake_replaces_the_part_and_keeps_its_name() {
     assert!((bpm - 120.0).abs() < 0.5, "{bpm}");
     assert_eq!(session.guitar.slot_names()[0], "Verse");
     assert_eq!(session.guitar.loop_state().slot_bars.iter().filter(|&&b| b > 0).count(), 1);
+}
+
+#[test]
+fn the_flower_sees_the_playing_while_the_speaker_leaves_it_out() {
+    let mut session = Session::start(Params::default(), 1.0);
+    let run = session.run(&sine(220.0, 0.2, 0.3), &[], 0.0);
+    let (mut spectrum, mut wave) = ([0.0; 64], [0.0; 128]);
+    let (mic, out) = session.guitar.analyze(&mut spectrum, &mut wave);
+    println!("mic rms {mic:.4}, display out rms {out:.4}, played out rms {:.4}", rms(&run.left()));
+    assert!(mic > 0.05, "the microphone reaches the display: {mic}");
+    assert!(spectrum.iter().any(|&s| s > 0.5), "and its spectrum: {spectrum:?}");
+    assert!(out < 0.2 * mic, "the output stays as it was, without the guitar: {out}");
+}
+
+/// A steady tone at the mic, as a loop sounds when the phone hears it back. Only with the monitor on can it be
+/// feedback; with the guitar left out of the speaker the guard must not notch or turn anything down.
+#[test]
+fn the_guard_only_acts_while_the_guitar_is_in_the_speaker() {
+    let fought = |monitor: f32| {
+        let params = Params::default();
+        params.set("monitor", monitor);
+        let session = Session::start(params, 1.0);
+        session.run(&sine(1000.0, 3.0, 0.5), &[], 0.2);
+        let st = session.guitar.status();
+        st.iter().filter(|s| matches!(s, Status::Notch { .. } | Status::Duck { .. })).count()
+    };
+    let (off, on) = (fought(0.0), fought(1.0));
+    println!("guard acted: monitor off {off}, monitor on {on}");
+    assert!(on > 0, "with the monitor on the steady tone is fought as a howl");
+    assert_eq!(off, 0, "with the monitor off nothing is fought");
 }

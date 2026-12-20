@@ -1,13 +1,15 @@
 shader_type canvas_item;
 
-// A flower with a loudspeaker at its heart, moved by the output: loudness, FFT spectrum (40 Hz .. 16 kHz, 0..1)
-// and waveform (-1..1). After the visuals of flono (same author). `tint` is the pedal's colour; `alarm` 0..1
-// turns it towards red while the feedback guard holds a howl down.
+// A flower with a loudspeaker at its heart, moved by the microphone: loudness, FFT spectrum (40 Hz .. 16 kHz,
+// 0..1) and waveform (-1..1); the water around it by the output's loudness (`out_rms`), e.g. a loop playing. After the visuals of flono (same author). `tint` is the colour of what plays; `alarm`
+// 0..1 turns it towards magenta while the feedback guard holds a howl down; `rim_glow` brightens the speaker's rim.
 uniform vec4 tint : source_color = vec4(0.1, 0.55, 0.45, 1.0);
 uniform float alarm = 0.0;
+uniform float rim_glow = 1.0;
 // Where the flower sits, in UV.
 uniform vec2 flower_at = vec2(0.5, 0.2);
 uniform float rms = 0.0;
+uniform float out_rms = 0.0;
 uniform float spectrum[64];
 uniform float wave[128];
 
@@ -116,8 +118,9 @@ void fragment() {
 	float t = abs(psi) / PI;
 
 	float loud = clamp(rms * 9.0, 0.0, 2.0);
+	float flow = clamp(out_rms * 9.0, 0.0, 2.0);
 	float ring_r = 0.12 + 0.03 * loud;
-	vec3 lit = mix(tint.rgb, vec3(0.9, 0.12, 0.08), clamp(alarm, 0.0, 1.0));
+	vec3 lit = mix(tint.rgb, vec3(0.9, 0.2, 0.75), clamp(alarm, 0.0, 1.0));
 	vec3 base = max(lit, vec3(0.06, 0.09, 0.14));
 	float drift = sin(TIME * 0.12) * 0.25;
 	vec2 dir = p / max(r, 1e-4);
@@ -125,11 +128,11 @@ void fragment() {
 
 	// Water: drifting shimmer, pushed outwards by slow ripples from the flower.
 	float ripple = sin(r * 38.0 - TIME * 1.1);
-	float ripple_amt = (0.3 + 0.7 * loud) * smoothstep(rr, rr + 0.12, r) * exp(-r * 2.5);
+	float ripple_amt = (0.3 + 0.9 * flow) * smoothstep(rr, rr + 0.12, r) * exp(-r * 2.5);
 	vec2 wuv = p * 1.3 + dir * 0.012 * ripple * ripple_amt;
 	float caus = r < rr - 0.004 ? 0.0 : shimmer(wuv, TIME * 0.12);
 	vec3 water_c = hue(base, drift + 0.25 * sin(p.x * 3.0 + p.y * 2.0 + TIME * 0.1));
-	vec3 col = water_c * (0.045 + 0.2 * caus + 0.03 * loud);
+	vec3 col = water_c * (0.045 + 0.2 * caus * (1.0 + 0.6 * flow) + 0.03 * flow);
 	col += water_c * 0.05 * pow(0.5 + 0.5 * ripple, 3.0) * ripple_amt;
 
 	// Flower: a back whorl peeking between the front petals, both led by the spectrum.
@@ -171,7 +174,7 @@ void fragment() {
 		vec3 speaker = cone_c * (0.05 + 0.32 * diff) + mix(cone_c, vec3(1.0), 0.5) * 0.5 * spec;
 		col = mix(col, speaker, heart);
 	}
-	col += hue(base, drift + 0.15) * 0.6 * exp(-abs(r - rr) * 220.0);
+	col += hue(base, drift + 0.15) * 0.6 * rim_glow * exp(-abs(r - rr) * 220.0 / sqrt(rim_glow));
 
 	col += lit * (0.12 + 0.18 * loud) * exp(-r * r * 30.0);
 

@@ -83,6 +83,15 @@ fn run(sample_rate: u32, params: &Params, mut tap: rtrb::Consumer<f32>, status: 
         if on != Some(true) {
             continue;
         }
+        // Without the guitar in the speaker there is no loop to howl: what the mic hears back is the loops.
+        if params.monitor.get() <= 0.5 {
+            if !reported.is_quiet() {
+                suppressor.clear();
+                suppressor.apply(params);
+                reported.update(&suppressor, report);
+            }
+            continue;
+        }
         let strength = params.guard_strength.get();
         if strength != tuned {
             tuned = strength;
@@ -109,6 +118,10 @@ struct Reported {
 }
 
 impl Reported {
+    fn is_quiet(&self) -> bool {
+        !self.ducked && self.slots.iter().all(Option::is_none)
+    }
+
     fn update(&mut self, s: &Suppressor, report: impl Fn(Status)) {
         for (old, new) in self.slots.iter_mut().zip(s.slots()) {
             match (*old, *new) {

@@ -12,6 +12,10 @@ const PEDAL := Color(0.08, 0.42, 0.36)
 const ALARM := Color(0.85, 0.15, 0.1)
 const GOLD := Color(0.95, 0.75, 0.3)
 const CREAM := Color(0.95, 0.93, 0.85)
+## The flower's colour: idle, while recording, and while the howl guard holds a howl down.
+const IDLE := Color(0.1, 0.55, 0.45)
+const RECORDING := Color(0.9, 0.15, 0.1)
+const HOWL := Color(0.9, 0.2, 0.75)
 ## Groups of [knob, label, unit]; unit "" shows 0..10.
 const GROUPS := [
 	["HALL", [
@@ -67,10 +71,15 @@ var _settings := {}
 var _knobs := {}
 var _dirty := false
 var _save_in := 0.0
+## Seconds until the loops are kept as the session, after a part or the song changed; below 0 nothing waits.
+var _session_in := -1.0
 var _info: Label
 var _status: Label
-var _music: Label
+var _dial: Control
+var _tint := IDLE
 var _note := ""
+var _midi := -1
+var _cents := 0.0
 var _chord := ""
 var _bpm := 0.0
 var _pulse := 0.0
@@ -82,7 +91,10 @@ var _spectrum := PackedFloat32Array()
 var _wave := PackedFloat32Array()
 var _wave_peak := 0.05
 var _rms := 0.0
+var _out_rms := 0.0
 var _alarm := 0.0
+## Seconds the flower stays pink after the guard last struck or deepened a notch; resting notches stay quiet.
+var _howl_left := 0.0
 var _loop := {}
 var _slot_names := PackedStringArray()
 var _names_in := 0.0
@@ -169,6 +181,7 @@ func _process(delta: float) -> void:
 			_voice_msg.text = "Loading the voice models: %d / %d MB" % [p.done >> 20, p.total >> 20]
 	var a: PackedFloat32Array = guitar.analyze(BINS, POINTS)
 	_rms = lerpf(_rms, a[0], 1.0 - exp(-delta * 6.0))
+	_out_rms = lerpf(_out_rms, a[1 + BINS + POINTS], 1.0 - exp(-delta * 6.0))
 	var rise := 1.0 - exp(-delta * 14.0)
 	var fall := 1.0 - exp(-delta * 2.5)
 	for i in BINS:
@@ -181,19 +194,21 @@ func _process(delta: float) -> void:
 	var glide := 1.0 - exp(-delta * 8.0)
 	for i in POINTS:
 		_wave[i] = lerpf(_wave[i], a[1 + BINS + i] / _wave_peak, glide)
-	var howling := 1.0 if _ducked or not _notches.is_empty() else 0.0
+	_howl_left = maxf(0.0, _howl_left - delta)
+	var howling := 1.0 if _ducked or _howl_left > 0.0 else 0.0
 	_alarm = lerpf(_alarm, howling, 1.0 - exp(-delta * (8.0 if howling > _alarm else 1.5)))
 
 	var mat := visual.material as ShaderMaterial
 	mat.set_shader_parameter("rms", _rms)
+	mat.set_shader_parameter("out_rms", _out_rms)
 	mat.set_shader_parameter("spectrum", _spectrum)
 	mat.set_shader_parameter("wave", _wave)
 	mat.set_shader_parameter("alarm", _alarm)
 	var on := Color(0.35, 1.0, 0.55) if guitar.is_running() else Color(0.2, 0.2, 0.2)
-	(_lamp.get_theme_stylebox("panel") as StyleBoxFlat).bg_color = on.lerp(ALARM, _alarm)
+	(_lamp.get_theme_stylebox("panel") as StyleBoxFlat).bg_color = on.lerp(HOWL, _alarm)
 	_pulse = lerpf(_pulse, 0.0, 1.0 - exp(-delta * 6.0))
-	_music.add_theme_color_override("font_color", CREAM.lerp(GOLD, _pulse))
 	_loop = guitar.loop_state()
+	_show_dial(mat, delta)
 	_blink = fmod(_blink + delta * 2.0, 1.0)
 	_names_in -= delta
 	if _names_in <= 0.0:
@@ -213,6 +228,13 @@ func _process(delta: float) -> void:
 		_save_in -= delta
 		if _save_in <= 0.0:
 			_save_settings()
+	if _session_in >= 0.0:
+		_session_in -= delta
+		if _session_in < 0.0:
+			if _take != "" or not _restoring.is_empty() or _loop.get("recording", -1) >= 0:
+				_session_in = 1.0
+			else:
+				_save_session()
 	_show_parts()
 	_show_buttons()
 	_fit_pedal()
@@ -257,6 +279,11 @@ func _changed() -> void:
 	_save_in = 1.0
 
 
+## Kept right away, not only when the app is left: it may be stopped without being told.
+func _session_changed() -> void:
+	_session_in = 1.0
+
+
 func _put(key: String, value: Variant) -> void:
 	_settings[key] = value
 	_changed()
@@ -290,14 +317,20 @@ func _build_ui() -> void:
 	var top := VBoxContainer.new()
 	top.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE, Control.PRESET_MODE_MINSIZE, 24)
 	add_child(top)
+	_dial = preload("res://dial.gd").new()
+	_dial.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_dial.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_dial.top = top
+	add_child(_dial)
+	move_child(_dial, top.get_index())
 	_info = _label(top, "Starting …", 22)
-	_music = _label(top, "", 34)
 
 	var pedal := PanelContainer.new()
 	pedal.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE, Control.PRESET_MODE_MINSIZE, 28)
 	pedal.grow_vertical = Control.GROW_DIRECTION_BEGIN
 	pedal.add_theme_stylebox_override("panel", _box(Color(PEDAL, 0.92), 40, PEDAL.darkened(0.5), 6, 28))
 	add_child(pedal)
+	_dial.pedal = pedal
 	_pedal_scroll = ScrollContainer.new()
 	_pedal_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	pedal.add_child(_pedal_scroll)
@@ -547,6 +580,7 @@ func _build_song_menu() -> void:
 
 
 func _show_song_menu() -> void:
+	_session_changed()
 	(_setting_controls["endless_song"] as CheckButton).set_pressed_no_signal(_settings.endless)
 	for c in _song_entries.get_children():
 		c.queue_free()
@@ -637,6 +671,7 @@ func _build_settings_menu() -> void:
 			_order.clear()
 			_song.clear()
 			_song_name = ""
+			_session_changed()
 			_show_song()))
 	box.add_child(clear)
 	var reset := Button.new()
@@ -1000,7 +1035,10 @@ func _show_buttons() -> void:
 
 func _on_take_event(kind: String, slot: int, bars: int, bpm: float, passes: int, choices: PackedInt32Array,
 		why: String) -> void:
-	_take = kind if kind in ["listening", "cutting"] else ""
+	if kind == "hearing":
+		_take = "listening"
+	else:
+		_take = kind if kind in ["listening", "cutting"] else ""
 	match kind:
 		"listening":
 			_choices.visible = false
@@ -1056,6 +1094,7 @@ func _on_loop_event(kind: String, slot: int, bars: int, why: String) -> void:
 		"recorded":
 			if not slot in _order:
 				_order.append(slot)
+			_session_changed()
 			_msg.text = "%s: %d bars" % [_name(slot), bars]
 			_show_song()
 		"loaded":
@@ -1071,6 +1110,7 @@ func _on_loop_event(kind: String, slot: int, bars: int, why: String) -> void:
 				_msg.text = "Stopped. ● for a new part, ▶ for the song."
 		"cleared":
 			_order.erase(slot)
+			_session_changed()
 			var kept := []
 			for e in _song:
 				if e[0] != slot:
@@ -1254,6 +1294,7 @@ func _on_guard(on: bool) -> void:
 
 func _on_notch(freq: float, depth_db: float) -> void:
 	_notches[int(freq)] = depth_db
+	_howl_left = 1.5
 	_show_status()
 
 
@@ -1274,12 +1315,14 @@ func _show_status() -> void:
 		_status.text = "Howl damped: " + ", ".join(parts)
 
 
-func _on_note(note_name: String, _midi: int, cents: float) -> void:
-	_note = "%s %+d¢" % [note_name, roundi(cents)]
+func _on_note(note_name: String, midi: int, cents: float) -> void:
+	_note = note_name
+	_midi = midi
+	_cents = cents
 	_show_music()
 
 
-func _on_note_off(_midi: int) -> void:
+func _on_note_off(_off: int) -> void:
 	_note = ""
 	_show_music()
 
@@ -1295,9 +1338,37 @@ func _on_beat(bpm: float) -> void:
 	_show_music()
 
 
+## The flower takes the colour of the part playing (red while recording, its rim pulsing on the beat).
+func _show_dial(mat: ShaderMaterial, delta: float) -> void:
+	var recording: bool = _loop.get("recording", -1) >= 0 or _loop.get("counting_in", false) \
+		or _take == "listening"
+	var playing: int = _loop.get("playing", -1)
+	var want := IDLE
+	if recording:
+		want = RECORDING
+	elif playing >= 0 and playing < SLOT_COLORS.size():
+		want = SLOT_COLORS[playing].darkened(0.2)
+	_tint = _tint.lerp(want, 1.0 - exp(-delta * 3.0))
+	mat.set_shader_parameter("tint", _tint)
+	var beat := _pulse
+	if _loop.get("running", false):
+		beat = pow(1.0 - float(_loop.get("beat_phase", 0.0)), 3.0)
+	mat.set_shader_parameter("rim_glow", 1.0 + (2.5 * beat if recording else 0.0))
+
+	var song := []
+	for e in _arrangement():
+		song.append([_name(e[0]) + ("" if e[1] == 1 else " ×%d" % e[1]), SLOT_COLORS[e[0] % SLOT_COLORS.size()]])
+	_dial.song = song
+	_dial.song_at = _loop.get("song_part", -1)
+	_dial.loop = _loop
+	_dial.tint = _tint
+	_dial.queue_redraw()
+
+
 func _show_music() -> void:
-	var parts: PackedStringArray = []
-	for part in [_note, _chord, "%d BPM" % roundi(_bpm) if _bpm > 0.0 else ""]:
-		if part != "":
-			parts.append(part)
-	_music.text = "   ·   ".join(parts)
+	_dial.note_text = _note
+	_dial.note_pc = _midi % 12 if _note != "" else -1
+	_dial.cents = _cents
+	if _dial.chord != _chord:
+		_dial.set_chord(_chord)
+	_dial.bpm = _bpm

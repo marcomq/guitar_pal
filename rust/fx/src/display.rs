@@ -1,5 +1,5 @@
-//! What the UI shows of the output: a log-spaced spectrum, a triggered waveform and the loudness. Runs on the
-//! UI thread, fed from a copy of the output.
+//! What the UI shows of a signal (the microphone, the output): a log-spaced spectrum, a triggered waveform and
+//! the loudness. Runs on the UI thread, fed from a copy of the audio.
 
 use std::sync::Arc;
 
@@ -54,6 +54,11 @@ impl Display {
     pub fn analyze(&mut self, spectrum: &mut [f32], wave: &mut [f32]) -> f32 {
         self.bands(spectrum);
         triggered_wave(&self.history, wave);
+        self.rms()
+    }
+
+    /// The RMS of the last `WAVE_SPAN` samples.
+    pub fn rms(&self) -> f32 {
         let tail = &self.history[HISTORY - WAVE_SPAN..];
         (tail.iter().map(|x| x * x).sum::<f32>() / WAVE_SPAN as f32).sqrt()
     }

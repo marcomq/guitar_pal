@@ -220,14 +220,15 @@ impl GuitarNode {
     }
 
     /// [rms, spectrum (`bins` levels 0..1, 40 Hz .. 16 kHz, log-spaced), wave (`points` samples -1..1, about
-    /// 10 ms)] of the output; all zero while stopped.
+    /// 10 ms)] of the microphone, then the rms of the output; all zero while stopped.
     #[func]
     fn analyze(&mut self, bins: u32, points: u32) -> PackedFloat32Array {
-        let mut v = vec![0.0; 1 + (bins + points) as usize];
+        let mut v = vec![0.0; 2 + (bins + points) as usize];
         if let Some(g) = &mut self.guitar {
             let (rms, rest) = v.split_at_mut(1);
-            let (spectrum, wave) = rest.split_at_mut(bins as usize);
-            rms[0] = g.analyze(spectrum, wave);
+            let (spectrum, rest) = rest.split_at_mut(bins as usize);
+            let (wave, out) = rest.split_at_mut(points as usize);
+            (rms[0], out[0]) = g.analyze(spectrum, wave);
         }
         PackedFloat32Array::from(v.as_slice())
     }
