@@ -2,6 +2,8 @@
 //!
 //! Each file is checked against its sha256 while it arrives; it gets its name only once the hash matches, so a
 //! file in the folder is always whole. Ported from llm_pal's downloader (same author).
+//!
+//! Shared module: near the same as llm_pal `pal/src/downloader.rs`; a change here belongs there too.
 
 use std::fs::File;
 use std::io::{Read, Write};

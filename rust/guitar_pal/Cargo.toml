@@ -11,20 +11,24 @@ fx.workspace = true
 # Only the core and in-process memory topics.
 mq-bridge = { version = "2.1.0", default-features = false, features = ["config"] }
 # Speech to text: Parakeet TDT through the `transcribe` task; the plugin export stays off.
-mq-bridge-onnx = { version = "0.3.1", default-features = false, features = ["asr"] }
+mq-bridge-onnx = { version = "0.3.1", default-features = false, features = ["asr"], optional = true }
 # Silero VAD runs on the same ONNX Runtime. ort has no stable 2.0 and its rc releases break the API, hence the
 # exact pin, the same as mq-bridge-onnx's.
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "api-22"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "api-22"], optional = true }
 rtrb = "0.4.1"
 rubato = "5.0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hound = "3.5.1"
-sha2 = "0.10"
+sha2 = { version = "0.10", optional = true }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 # Model downloads over HTTPS.
-ureq = "3"
+ureq = { version = "3", optional = true }
+
+[features]
+# Voice commands (Silero VAD + Parakeet over ONNX Runtime, ~700 MB of models): off, the looper needs no voice.
+voice = ["dep:mq-bridge-onnx", "dep:ort", "dep:sha2", "dep:ureq"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 # AAudio LowLatency performance mode; without it Android uses the slow mixer path with large bursts.

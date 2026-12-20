@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! params    the knobs: atomics written by the control side, read by the audio thread
-//! chain     input gain → high-pass → notches → echo → reverb → limiter   ← start reading here
+//! chain     front: input gain → high-pass → notches; back: echo → reverb → limiter   ← start reading here
 //! reverb    room reverb: pre-delay, early reflections, 8-line feedback delay network
 //! delay     stereo ping-pong echo with a filtered, softly limited feedback path
 //! notch     the notch filters that hold back acoustic feedback
@@ -13,6 +13,7 @@
 //! chord     chromagram and chord templates
 //! rhythm    onsets (spectral flux), tempo and beat phase
 //! clock     the bar grid: sample position ↔ bar, beat and phase at a set tempo and meter
+//! repeat    finds the loop in a take: period, start, bars and tempo, or whole bars of one pass
 //! looper    named loops on the bar grid: count-in, record, play, switch on a bar line or at the loop end
 //! ```
 //!
@@ -32,6 +33,7 @@ pub mod looper;
 pub mod notch;
 pub mod params;
 pub mod pitch;
+pub mod repeat;
 pub mod reverb;
 pub mod rhythm;
 

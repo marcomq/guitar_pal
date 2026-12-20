@@ -32,7 +32,7 @@ use tokio::runtime::Runtime;
 
 use crate::looper::{Desk, LoopAction, LoopStatus};
 use crate::music::{self, Music};
-use crate::speech::VoiceStatus;
+use crate::take::{Job, TakeSettings};
 use crate::{Error, Result};
 
 pub(crate) const CAPACITY: usize = 256;
@@ -45,6 +45,29 @@ pub const LOOP: &str = "loop.status";
 pub const VOICE: &str = "voice.status";
 const ROUTE_CONTROL: &str = "fx_control";
 const ROUTE_MUSIC: &str = "music";
+
+/// What travels on `[voice.status]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VoiceStatus {
+    /// The models are coming; `Guitar::voice_progress` tells how far.
+    Downloading,
+    Ready,
+    /// `understood` is false when the words held no command.
+    Heard {
+        text: String,
+        understood: bool,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+impl VoiceStatus {
+    pub(crate) fn to_message(&self) -> CanonicalMessage {
+        CanonicalMessage::from(serde_json::to_string(self).unwrap_or_default())
+    }
+}
 
 /// What travels on `[fx.control]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -79,6 +102,29 @@ pub enum Command {
     RenameSlot {
         slot: String,
         name: String,
+    },
+    /// The record button: listen, then cut the loop out of what was played (`crate::take`).
+    Take,
+    /// Records the part in `slot` again, as `Take` does; it keeps its name, and the old loop stays until then.
+    Retake {
+        slot: usize,
+    },
+    /// The other length the last take offered (`LoopStatus::Took::choices`).
+    TakeLength {
+        bars: u32,
+    },
+    TakeSettings {
+        settings: TakeSettings,
+    },
+    /// Names a part by slot; when another part has the name: "Verse 2", ...
+    NamePart {
+        slot: usize,
+        name: String,
+    },
+    /// Plays the parts (slot, times) in turn, over and over; `endless` repeats them without the intro.
+    Song {
+        parts: Vec<(usize, u32)>,
+        endless: bool,
     },
 }
 
@@ -243,6 +289,15 @@ fn apply(params: &Params, desk: Option<&Mutex<Desk>>, msg: &CanonicalMessage) ->
             Ok(())
         }
         Command::RenameSlot { slot, name } => desk.rename(&slot, &name),
+        Command::Take => desk.job(Job::Tap),
+        Command::Retake { slot } => desk.job(Job::Retake(slot)),
+        Command::TakeLength { bars } => desk.job(Job::Choose(bars)),
+        Command::TakeSettings { settings } => desk.job(Job::Settings(settings)),
+        Command::NamePart { slot, name } => {
+            let bars = desk.attached().map(|(_, s)| s.snapshot().slot_bars).unwrap_or_default();
+            desk.name_part(slot, &name, &bars).map(|_| ())
+        }
+        Command::Song { parts, endless } => desk.song(&parts, endless),
     }
     .map_err(non_retryable)
 }

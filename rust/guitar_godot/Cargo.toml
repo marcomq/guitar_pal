@@ -11,3 +11,6 @@ crate-type = ["cdylib"]
 [dependencies]
 godot = { version = "0.5.6", features = ["api-4-7"] }
 guitar_pal.workspace = true
+
+[features]
+voice = ["guitar_pal/voice"]

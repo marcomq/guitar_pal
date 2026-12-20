@@ -1,6 +1,8 @@
 //! Where speech is: Silero VAD gives each 32 ms its speech probability, the `Segmenter` turns those into
 //! utterances. Ported from llm_pal's `hear/vad.rs` and `hear/segmenter.rs` (same author); the segmenter is cut
 //! down to what a short command needs.
+//!
+//! Shared module: near the same as llm_pal `pal/src/hear/vad.rs`; a change here belongs there too.
 
 use std::collections::VecDeque;
 use std::path::Path;

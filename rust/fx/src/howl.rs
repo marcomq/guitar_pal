@@ -16,6 +16,8 @@
 //!
 //! How hard both work is one knob, the strength 0..1 ([`Tuning`]): from late, shallow notches that go away
 //! again to quick, deep notches that stay.
+//!
+//! Shared module: near the same as trippy-synth `synth-core/src/feedback.rs`; a change here belongs there too.
 
 use std::sync::Arc;
 

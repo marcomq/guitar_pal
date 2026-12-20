@@ -5,6 +5,8 @@
 //!
 //! `wood` makes it a small wooden room: louder early reflections, darkened (wood absorbs the highs), a
 //! shorter-sounding tail behind them, and warm low mids in the whole reverb.
+//!
+//! Shared module: near the same as trippy-synth `synth-core/src/mic_fx.rs`; a change here belongs there too.
 
 use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 

@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use fx::looper::LoopState;
 use mq_bridge::models::Endpoint;
 use mq_bridge::{Caller, CanonicalMessage, Publisher, Route};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-use crate::control::Command;
+use crate::control::{Command, VoiceStatus};
 use crate::downloader::{self, PARAKEET, Progress, SILERO};
 use crate::looper::Desk;
 use crate::music::pcm_message;
@@ -29,29 +29,6 @@ const REQUESTS: &str = "voice.stt";
 /// Parakeet loads while the route starts; on a phone that takes well over mq-bridge's default of 5 s.
 const STARTUP_MS: u64 = 120_000;
 const IDLE: Duration = Duration::from_millis(10);
-
-/// What travels on `[voice.status]`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum VoiceStatus {
-    /// The models are coming; `Guitar::voice_progress` tells how far.
-    Downloading,
-    Ready,
-    /// `understood` is false when the words held no command.
-    Heard {
-        text: String,
-        understood: bool,
-    },
-    Failed {
-        message: String,
-    },
-}
-
-impl VoiceStatus {
-    fn to_message(&self) -> CanonicalMessage {
-        CanonicalMessage::from(serde_json::to_string(self).unwrap_or_default())
-    }
-}
 
 /// What the voice thread works with, all of it from the `Guitar`.
 pub(crate) struct Ears {

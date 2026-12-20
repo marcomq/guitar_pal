@@ -3,20 +3,22 @@
 //! copy into the display tap), and the looper on top when there is one. The ring
 //! holds only a few bursts, so the delay from microphone to loudspeaker stays at a few milliseconds plus what
 //! the devices add.
+//!
+//! Shared module: near the same as trippy-synth `synth-core/src/audio.rs`; a change here belongs there too.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Stream, StreamConfig};
-use fx::looper::{LoopState, Looper};
-use fx::{Chain, Params};
+use fx::Params;
+use fx::looper::LoopState;
 
 use super::devices::{self, MicSource};
+use super::memory::Emulated;
+use super::process::{MAX_FRAMES, Process};
 use crate::looper::LoopAudio;
 use crate::{Error, Result};
-
-const MAX_FRAMES: usize = 4096;
 
 #[derive(Clone, Copy, Debug)]
 pub struct AudioOptions {
@@ -25,11 +27,13 @@ pub struct AudioOptions {
     pub buffer_frames: Option<u32>,
     /// Android: the preferred microphone, used when it is connected.
     pub mic_source: MicSource,
+    /// No devices: the microphone comes from the memory topic `audio::IN`, the output goes to `audio::OUT`.
+    pub emulated: bool,
 }
 
 impl Default for AudioOptions {
     fn default() -> Self {
-        Self { sample_rate: 48_000, buffer_frames: None, mic_source: MicSource::Headset }
+        Self { sample_rate: 48_000, buffer_frames: None, mic_source: MicSource::Headset, emulated: false }
     }
 }
 
@@ -43,7 +47,12 @@ pub struct Stats {
     pub backlog: AtomicUsize,
     /// Set once a stream can't go on: the device is gone or the stream must be rebuilt.
     pub failed: AtomicBool,
+    /// Microphone samples at full scale or above, since the start: the input clips before the app.
+    pub input_clipped: AtomicUsize,
 }
+
+/// A microphone sample this loud counts as clipped.
+pub const CLIPPED: f32 = 0.99;
 
 impl Stats {
     /// The delay this side adds, in ms: what waits in the ring plus one output burst. The devices' own
@@ -54,9 +63,13 @@ impl Stats {
     }
 }
 
+enum Backend {
+    Device { _output: Stream, _input: Stream },
+    Emulated(#[allow(dead_code)] Emulated),
+}
+
 pub struct Audio {
-    _output: Stream,
-    _input: Stream,
+    _backend: Backend,
     pub sample_rate: u32,
     pub mic_name: String,
     pub mic_source: MicSource,
@@ -98,15 +111,31 @@ impl Audio {
         Self::start_with_looper(opts, params, tap, listen, display, None)
     }
 
-    /// As `start`, with a looper after the chain: it records the effect's output and plays its loops on top.
+    /// As `start`, with a looper between the clean stage and the effects: it records the clean signal, the effects
+    /// then apply to the live signal and the loops alike.
     pub fn start_with_looper(
         opts: AudioOptions,
         params: Arc<Params>,
         mut tap: rtrb::Producer<f32>,
         mut listen: rtrb::Producer<f32>,
-        mut display: rtrb::Producer<f32>,
-        mut looper: Option<LoopAudio>,
+        display: rtrb::Producer<f32>,
+        looper: Option<LoopAudio>,
     ) -> Result<Self> {
+        if opts.emulated {
+            let stats = Arc::new(Stats::default());
+            let process = Process::new(opts.sample_rate, params, display, looper);
+            let loop_state = process.loop_state();
+            let emulated = Emulated::start(process, tap, listen, stats.clone());
+            return Ok(Self {
+                _backend: Backend::Emulated(emulated),
+                sample_rate: opts.sample_rate,
+                mic_name: "emulated".into(),
+                mic_source: MicSource::Builtin,
+                bluetooth: false,
+                stats,
+                loop_state,
+            });
+        }
         // cpal panics when opening a stream without the context.
         crate::platform::init_audio()?;
         let host = cpal::default_host();
@@ -127,6 +156,10 @@ impl Audio {
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
                     in_stats.input_burst.fetch_max(data.len() / in_ch, Ordering::Relaxed);
                     fed.store(true, Ordering::Relaxed);
+                    let clipped = data.iter().filter(|s| s.abs() >= CLIPPED).count();
+                    if clipped > 0 {
+                        in_stats.input_clipped.fetch_add(clipped, Ordering::Relaxed);
+                    }
                     for frame in data.chunks(in_ch) {
                         let mono = frame.iter().sum::<f32>() / in_ch as f32;
                         let _ = mic_tx.push(mono);
@@ -144,11 +177,9 @@ impl Audio {
         let mic_name = desc.map_or_else(|| "?".into(), |d| d.name().to_string());
 
         let out_ch = 2usize;
-        let mut chain = Chain::new(rate as f32, params.clone());
-        let mut looping = looper.as_ref().map(|_| Looper::new(rate as f32));
-        let loop_state = looping.as_ref().map(Looper::state);
+        let mut process = Process::new(rate, params, display, looper);
+        let loop_state = process.loop_state();
         let mut mic = vec![0.0f32; MAX_FRAMES];
-        let (mut left, mut right) = (vec![0.0f32; MAX_FRAMES], vec![0.0f32; MAX_FRAMES]);
         let mut mic_last = 0.0f32;
         let (mut out_max, mut out_run) = (0usize, 0usize);
         let out_stats = stats.clone();
@@ -182,19 +213,10 @@ impl Audio {
                             *s = if starved { fade } else { mic_rx.pop().unwrap_or(fade) };
                             mic_last = *s;
                         }
-                        chain.process(&mic[..n], &mut left[..n], &mut right[..n]);
-                        if let (Some(l), Some(io)) = (looping.as_mut(), looper.as_mut()) {
-                            while let Some((cmd, late)) = io.next_command() {
-                                l.command_late(cmd, late, io);
-                            }
-                            l.set_offset_ms(params.loop_offset_ms.get());
-                            l.set_speaker(params.speaker.get() > 0.5);
-                            l.process(&mut left[..n], &mut right[..n], io);
-                        }
+                        process.run(&mic[..n]);
                         for (i, frame) in chunk.chunks_mut(out_ch).enumerate() {
-                            frame[0] = left[i];
-                            frame[1] = right[i];
-                            let _ = display.push(0.5 * (left[i] + right[i]));
+                            frame[0] = process.left[i];
+                            frame[1] = process.right[i];
                         }
                     }
                 },
@@ -205,8 +227,7 @@ impl Audio {
         output.play().map_err(|e| Error::Audio(format!("output: {e}")))?;
 
         Ok(Self {
-            _output: output,
-            _input: input,
+            _backend: Backend::Device { _output: output, _input: input },
             sample_rate: rate,
             mic_name,
             mic_source,

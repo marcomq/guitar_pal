@@ -2,7 +2,7 @@
 //! switched on bar lines. Names live on the control side; here a slot is an index.
 //!
 //! ```text
-//!   input ──► ring (last 30 s, always) ──copy [start + offset, end + seam)──► slot buffer
+//!   input ──► ring (last 60 s, always) ──copy [start + offset, end + seam)──► slot buffer
 //!   slot buffer ──► voice (one playing, one fading out) ──► + output     metronome clicks ──► + output
 //! ```
 //!
@@ -14,10 +14,14 @@
 //! `process` runs on the audio thread: it never allocates, locks or frees. Slot buffers come in with
 //! `LoopCommand::Record` and `Load` and go back through `Sink::free`; `Export` copies a loop out, a little
 //! each callback, into a buffer it then hands to `Sink::exported`.
+//!
+//! Recorded afterwards: `Capture` copies a span of the ring out (`Sink::captured`), the control side finds the
+//! loop in it (`crate::repeat`) and `Place` puts it back, playing as if it had begun where it was played. `Song`
+//! plays slots one after another, each a number of times.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64};
 
 use crate::clock::BarClock;
 use crate::params::Param;
@@ -26,7 +30,8 @@ pub const SLOTS: usize = 8;
 pub const MAX_BARS: u64 = 32;
 /// Upper bound for one slot, whatever the tempo: 60 s of stereo are 23 MB at 48 kHz.
 pub const MAX_SLOT_S: f32 = 60.0;
-const RING_S: f32 = 30.0;
+/// 16 bars of 4/4 at 90 BPM are 43 s.
+pub const RING_S: f32 = 60.0;
 const SEAM_S: f32 = 0.005;
 /// The first pass of a voice fades in this fast, against a click when the take starts mid-wave.
 const ENTRY_S: f32 = 0.001;
@@ -34,6 +39,10 @@ const CLICK_S: f32 = 0.03;
 const CLICK_GAIN: f32 = 0.25;
 /// Audio an export copies per callback: 0.2 MB at 48 kHz, so a 30 s loop is out in 60 callbacks.
 const EXPORT_S: f32 = 0.5;
+/// Audio a capture copies per callback: 0.8 MB at 48 kHz, a full ring in 30 callbacks.
+const CAPTURE_S: f32 = 2.0;
+/// Parts of a song.
+pub const SONG_PARTS: usize = 16;
 
 /// When a queued slot takes over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +53,7 @@ pub enum Switch {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant, reason = "a boxed song would be freed on the audio thread")]
 pub enum LoopCommand {
     /// Only while stopped and with all slots empty: the loops are cut to the grid.
     Tempo {
@@ -83,6 +93,29 @@ pub enum LoopCommand {
     Metronome(bool),
     /// Stops at once and empties every slot.
     Reset,
+    /// Copies the ring from frame `from` (`LoopSnapshot::frame`) into `into`, stereo, and hands it to
+    /// `Sink::captured` once that much is played; what the ring no longer holds stays silent. One at a time.
+    Capture {
+        from: u64,
+        into: Box<[f32]>,
+    },
+    /// Puts a loop of `bars` bars into `slot` and plays it as if it had begun at frame `anchor`, bar 0 there:
+    /// the loop goes on where the player is. With `tempo` (bpm, beats per bar), that tempo first; refused while
+    /// another slot holds a loop or a take runs.
+    Place {
+        slot: usize,
+        audio: Box<[f32]>,
+        bars: u32,
+        tempo: Option<(f32, u32)>,
+        anchor: u64,
+    },
+    /// Plays `parts[..len]`, (slot, times) each, from the end of the loop playing now; after the last, again
+    /// from `parts[again]`. Any other `Play`, `Stop`, `Record` or `Place` ends it.
+    Song {
+        parts: [(usize, u32); SONG_PARTS],
+        len: usize,
+        again: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +153,11 @@ pub trait Sink {
         let _ = (slot, frames);
         self.free(audio);
     }
+    /// `audio` holds the ring from frame `from` on, from `LoopCommand::Capture`.
+    fn captured(&mut self, from: u64, audio: Box<[f32]>) {
+        let _ = from;
+        self.free(audio);
+    }
 }
 
 /// What the UI shows, written by `Looper::process` once per callback. Slots are -1 for none.
@@ -142,6 +180,10 @@ pub struct LoopState {
     pub metronome: AtomicBool,
     /// Bars recorded in each slot, 0 = empty.
     pub slot_bars: [AtomicU32; SLOTS],
+    /// Frames processed so far, for `LoopCommand::Capture` and `Place`.
+    pub frame: AtomicU64,
+    /// The part of the song that plays, -1 without a song.
+    pub song_part: AtomicI32,
 }
 
 /// A plain copy of `LoopState`.
@@ -161,6 +203,8 @@ pub struct LoopSnapshot {
     pub beats_per_bar: u32,
     pub metronome: bool,
     pub slot_bars: [u32; SLOTS],
+    pub frame: u64,
+    pub song_part: Option<usize>,
 }
 
 impl Default for LoopState {
@@ -180,6 +224,8 @@ impl Default for LoopState {
             beats_per_bar: AtomicU32::new(4),
             metronome: AtomicBool::new(false),
             slot_bars: std::array::from_fn(|_| AtomicU32::new(0)),
+            frame: AtomicU64::new(0),
+            song_part: AtomicI32::new(-1),
         }
     }
 }
@@ -202,6 +248,8 @@ impl LoopState {
             beats_per_bar: self.beats_per_bar.load(Relaxed),
             metronome: self.metronome.load(Relaxed),
             slot_bars: std::array::from_fn(|i| self.slot_bars[i].load(Relaxed)),
+            frame: self.frame.load(Relaxed),
+            song_part: slot(&self.song_part),
         }
     }
 }
@@ -218,7 +266,8 @@ fn capacity_frames(clock: &BarClock) -> u64 {
     bars * bar + seam_frames(clock.rate)
 }
 
-fn seam_frames(rate: f32) -> u64 {
+/// Input a slot keeps past its loop, for the crossfade into its start.
+pub fn seam_frames(rate: f32) -> u64 {
     (SEAM_S * rate) as u64
 }
 
@@ -258,6 +307,24 @@ struct Export {
     done: u64,
 }
 
+/// A span of the ring on its way out: `done` frames of it copied into `into`.
+struct Capture {
+    from: u64,
+    into: Box<[f32]>,
+    done: u64,
+}
+
+#[derive(Clone, Copy)]
+struct SongPlay {
+    parts: [(usize, u32); SONG_PARTS],
+    len: usize,
+    again: usize,
+    /// The part that plays; none before the first.
+    at: Option<usize>,
+    /// When the next part takes over.
+    next: u64,
+}
+
 #[derive(Clone, Copy)]
 struct Voice {
     slot: usize,
@@ -289,12 +356,18 @@ pub struct Looper {
     click: (u64, f32),
     offset: u64,
     speaker: bool,
+    /// Off: the input is recorded, but only the loops and clicks come out.
+    monitor: bool,
     export: Option<Export>,
+    capture: Option<Capture>,
+    song: Option<SongPlay>,
+    /// Slots to clear once their fade-out is through.
+    clearing: [bool; SLOTS],
     state: Arc<LoopState>,
 }
 
 impl Looper {
-    /// Allocates the ring: 30 s of stereo, 11.5 MB at 48 kHz.
+    /// Allocates the ring: 60 s of stereo, 23 MB at 48 kHz.
     pub fn new(rate: f32) -> Self {
         let ring_frames = (RING_S * rate) as usize;
         Self {
@@ -317,7 +390,11 @@ impl Looper {
             click: (0, 0.0),
             offset: 0,
             speaker: false,
+            monitor: true,
             export: None,
+            capture: None,
+            song: None,
+            clearing: [false; SLOTS],
             state: Arc::new(LoopState::default()),
         }
     }
@@ -334,6 +411,11 @@ impl Looper {
     /// Over the loudspeaker the microphone hears the loop: then nothing is recorded while one plays.
     pub fn set_speaker(&mut self, on: bool) {
         self.speaker = on;
+    }
+
+    /// Whether the input comes out too, besides being recorded.
+    pub fn set_monitor(&mut self, on: bool) {
+        self.monitor = on;
     }
 
     fn ring_frames(&self) -> u64 {
@@ -390,32 +472,52 @@ impl Looper {
                 if slot >= SLOTS {
                     return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Slot });
                 }
-                let busy = |v: Option<Voice>| v.is_some_and(|v| v.slot == slot);
-                if busy(self.voice) || self.taking(slot) {
+                if self.taking(slot) {
                     return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Busy });
-                }
-                if self.fading.is_some_and(|(v, _)| v.slot == slot) {
-                    self.fading = None;
                 }
                 if self.queued.is_some_and(|(s, _)| s == slot) {
                     self.queued = None;
                 }
-                if let Some(b) = std::mem::take(&mut self.slots[slot]).buffer {
-                    sink.free(b);
-                    sink.event(LoopEvent::Cleared { slot });
+                if self.voice.is_some_and(|v| v.slot == slot) {
+                    (self.song, self.queued) = (None, None);
+                    self.fade_out();
+                    // A take of another slot still needs the bar lines.
+                    if self.take.is_none() && self.finishing.is_none() {
+                        (self.origin, self.stop_at) = (None, None);
+                        sink.event(LoopEvent::Stopped);
+                    }
+                }
+                if self.fading.is_some_and(|(v, _)| v.slot == slot) {
+                    self.clearing[slot] = true;
+                } else {
+                    self.clear(slot, sink);
                 }
             }
             LoopCommand::Export { slot, into } => self.export(slot, into, sink),
-            LoopCommand::Load { slot, audio, bars } => self.load(slot, audio, bars, sink),
+            LoopCommand::Load { slot, audio, bars } => {
+                self.load(slot, audio, bars, sink);
+            }
             LoopCommand::Metronome(on) => self.metronome = on,
+            LoopCommand::Capture { from, into } => {
+                if self.capture.is_some() {
+                    sink.event(LoopEvent::Refused { slot: None, why: Refusal::Busy });
+                    return sink.free(into);
+                }
+                self.capture = Some(Capture { from, into, done: 0 });
+            }
+            LoopCommand::Place { slot, audio, bars, tempo, anchor } => {
+                self.place(slot, audio, bars, tempo, anchor, sink)
+            }
+            LoopCommand::Song { parts, len, again } => self.song(parts, len, again, sink),
             LoopCommand::Reset => {
                 if let Some(e) = self.export.take() {
                     sink.free(e.into);
                 }
                 self.origin = None;
+                self.song = None;
                 (self.take, self.finishing, self.voice, self.fading, self.queued, self.stop_at) =
                     (None, None, None, None, None, None);
-                self.count_in_until = 0;
+                (self.count_in_until, self.clearing) = (0, [false; SLOTS]);
                 for (slot, s) in self.slots.iter_mut().enumerate() {
                     if let Some(b) = std::mem::take(s).buffer {
                         sink.free(b);
@@ -427,6 +529,18 @@ impl Looper {
         }
     }
 
+    fn clear(&mut self, slot: usize, sink: &mut impl Sink) {
+        if let Some(b) = std::mem::take(&mut self.slots[slot]).buffer {
+            sink.free(b);
+            sink.event(LoopEvent::Cleared { slot });
+        }
+    }
+
+    /// Whether `slot` holds a loop that is not about to be cleared.
+    fn holds(&self, slot: usize) -> bool {
+        self.slots[slot].len > 0 && !self.clearing[slot]
+    }
+
     /// Whether `slot` is being recorded or copied out.
     fn taking(&self, slot: usize) -> bool {
         [self.take, self.finishing].iter().flatten().any(|t| t.slot == slot)
@@ -436,7 +550,7 @@ impl Looper {
     fn export(&mut self, slot: usize, into: Box<[f32]>, sink: &mut impl Sink) {
         let why = match self.slots.get(slot) {
             None => Some(Refusal::Slot),
-            Some(s) if s.len == 0 => Some(Refusal::Empty),
+            Some(s) if s.len == 0 || self.clearing[slot] => Some(Refusal::Empty),
             Some(_) if self.export.is_some() || self.taking(slot) => Some(Refusal::Busy),
             Some(s) if ((into.len() / 2) as u64) < s.len => Some(Refusal::Slot),
             Some(_) => None,
@@ -465,7 +579,8 @@ impl Looper {
         }
     }
 
-    fn load(&mut self, slot: usize, audio: Box<[f32]>, bars: u32, sink: &mut impl Sink) {
+    /// `true` once the loop is in.
+    fn load(&mut self, slot: usize, audio: Box<[f32]>, bars: u32, sink: &mut impl Sink) -> bool {
         let frames = bars as u64 * self.clock.samples_per_bar();
         let why = if slot >= SLOTS || bars == 0 || ((audio.len() / 2) as u64) < frames {
             Some(Refusal::Slot)
@@ -476,8 +591,10 @@ impl Looper {
         };
         if let Some(why) = why {
             sink.event(LoopEvent::Refused { slot: Some(slot), why });
-            return sink.free(audio);
+            sink.free(audio);
+            return false;
         }
+        self.clearing[slot] = false;
         let copied = (audio.len() / 2) as u64;
         if let Some(old) = self.slots[slot].buffer.replace(audio) {
             sink.free(old);
@@ -485,6 +602,7 @@ impl Looper {
         self.slots[slot].len = frames;
         self.slots[slot].copied = copied;
         sink.event(LoopEvent::Loaded { slot, bars });
+        true
     }
 
     /// Where a take ends that should end at `at`: on a bar line, at least one bar long, within its buffer.
@@ -500,6 +618,7 @@ impl Looper {
         if slot >= SLOTS {
             return refuse(sink, slot, Refusal::Slot, buffer);
         }
+        self.song = None;
         if let Some(t) = self.take.filter(|t| t.slot == slot) {
             if t.end.is_none() {
                 let end = self.end_of(&t, self.bar_line(late));
@@ -518,7 +637,10 @@ impl Looper {
         }
         let playing = self.voice.is_some_and(|v| v.slot == slot) || self.fading.is_some_and(|(v, _)| v.slot == slot);
         let exporting = self.export.as_ref().is_some_and(|e| e.slot == slot);
-        if playing || exporting || self.finishing.is_some_and(|t| t.slot == slot) || (self.speaker && self.voice.is_some())
+        if playing
+            || exporting
+            || self.finishing.is_some_and(|t| t.slot == slot)
+            || (self.speaker && self.voice.is_some())
         {
             return refuse(sink, slot, Refusal::Busy, buffer);
         }
@@ -586,9 +708,10 @@ impl Looper {
         if slot >= SLOTS {
             return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Slot });
         }
-        if self.slots[slot].len == 0 {
+        if !self.holds(slot) {
             return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Empty });
         }
+        self.song = None;
         if self.speaker && self.take.is_some() {
             return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Busy });
         }
@@ -618,6 +741,7 @@ impl Looper {
     }
 
     fn stop(&mut self, late: u64, sink: &mut impl Sink) {
+        self.song = None;
         if self.origin.is_none() {
             return;
         }
@@ -632,9 +756,14 @@ impl Looper {
             self.slots[t.slot] = Slot::default();
             return sink.event(LoopEvent::Stopped);
         }
+        let Some(t) = self.take else {
+            (self.origin, self.stop_at, self.queued) = (None, None, None);
+            self.fade_out();
+            return sink.event(LoopEvent::Stopped);
+        };
         let at = self.bar_line(late);
         self.stop_at = Some(at.max(self.now));
-        if let Some(t) = self.take {
+        {
             let t = Take { end: Some(self.end_of(&t, t.end().min(at))), ..t };
             self.stop_at = Some(t.end().max(self.now));
             self.take = Some(t);
@@ -655,8 +784,14 @@ impl Looper {
             let at = 2 * (self.now % ring_frames) as usize;
             self.ring[at] = *l;
             self.ring[at + 1] = *r;
+            if !self.monitor {
+                (*l, *r) = (0.0, 0.0);
+            }
             if self.origin.is_some() {
                 self.on_bar_line(sink);
+            }
+            if self.song.is_some_and(|s| s.next == self.now) {
+                self.next_part(sink);
             }
             let (mut pl, mut pr) = (0.0, 0.0);
             if let Some(v) = self.voice {
@@ -676,6 +811,12 @@ impl Looper {
             *r += pr + c;
             self.now += 1;
         }
+        for slot in 0..SLOTS {
+            if self.clearing[slot] && !self.fading.is_some_and(|(v, _)| v.slot == slot) {
+                self.clearing[slot] = false;
+                self.clear(slot, sink);
+            }
+        }
         if let Some(t) = self.finishing
             && self.copy(t, self.now)
         {
@@ -685,7 +826,130 @@ impl Looper {
             self.copy(t, self.now);
         }
         self.export_step(sink);
+        self.capture_step(sink);
         self.publish();
+    }
+
+    /// Copies the next piece of the capture, as far as it is played; hands it over once complete.
+    fn capture_step(&mut self, sink: &mut impl Sink) {
+        let ring_frames = self.ring_frames();
+        let Some(c) = &mut self.capture else { return };
+        let frames = (c.into.len() / 2) as u64;
+        let upto = frames.min(self.now.saturating_sub(c.from)).min(c.done + ((CAPTURE_S * self.rate) as u64).max(1));
+        while c.done < upto {
+            let src = c.from + c.done;
+            let k = 2 * c.done as usize;
+            if self.now - src <= ring_frames {
+                let r = 2 * (src % ring_frames) as usize;
+                c.into[k] = self.ring[r];
+                c.into[k + 1] = self.ring[r + 1];
+            } else {
+                (c.into[k], c.into[k + 1]) = (0.0, 0.0);
+            }
+            c.done += 1;
+        }
+        if c.done == frames
+            && let Some(c) = self.capture.take()
+        {
+            sink.captured(c.from, c.into);
+        }
+    }
+
+    fn place(
+        &mut self,
+        slot: usize,
+        audio: Box<[f32]>,
+        bars: u32,
+        tempo: Option<(f32, u32)>,
+        anchor: u64,
+        sink: &mut impl Sink,
+    ) {
+        let others = self.slots.iter().enumerate().any(|(i, s)| i != slot && s.len > 0);
+        let clock = tempo.map_or(self.clock, |(bpm, beats)| BarClock::new(self.rate, bpm, beats));
+        let short = ((audio.len() / 2) as u64) < bars as u64 * clock.samples_per_bar();
+        let why = if slot >= SLOTS || bars == 0 || short {
+            Some(Refusal::Slot)
+        } else if self.taking(slot) || (self.speaker && self.take.is_some()) {
+            Some(Refusal::Busy)
+        } else if tempo.is_some() && (others || self.take.is_some() || self.finishing.is_some()) {
+            Some(Refusal::Tempo)
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            sink.event(LoopEvent::Refused { slot: Some(slot), why });
+            return sink.free(audio);
+        }
+        if tempo.is_some() {
+            self.clock = clock;
+            sink.event(LoopEvent::Tempo { bpm: self.clock.bpm, beats_per_bar: self.clock.beats_per_bar });
+        }
+        if self.fading.is_some_and(|(v, _)| v.slot == slot) {
+            self.fading = None;
+        }
+        if self.voice.is_some_and(|v| v.slot == slot) {
+            self.voice = None;
+        }
+        (self.song, self.queued, self.stop_at) = (None, None, None);
+        if !self.load(slot, audio, bars, sink) {
+            return;
+        }
+        let anchor = anchor.min(self.now);
+        self.origin = Some(anchor);
+        self.count_in_until = 0;
+        let beat = self.clock.samples_per_beat();
+        self.click_beat = ((self.now - anchor) as f64 / beat).ceil() as u64;
+        self.next_click = anchor + self.clock.beat_at(self.click_beat);
+        self.switch_to(slot, anchor, sink);
+    }
+
+    fn song(&mut self, parts: [(usize, u32); SONG_PARTS], len: usize, again: usize, sink: &mut impl Sink) {
+        if self.speaker && self.take.is_some() {
+            return sink.event(LoopEvent::Refused { slot: None, why: Refusal::Busy });
+        }
+        let len = len.min(SONG_PARTS);
+        if len == 0 {
+            self.song = None;
+            return;
+        }
+        let next = match self.voice {
+            Some(v) if self.slots[v.slot].len > 0 => {
+                let l = self.slots[v.slot].len;
+                v.start + (self.now - v.start).div_ceil(l) * l
+            }
+            _ => {
+                if self.origin.is_none() {
+                    self.start_transport();
+                }
+                self.now
+            }
+        };
+        (self.queued, self.stop_at) = (None, None);
+        self.song = Some(SongPlay { parts, len, again: again.min(len - 1), at: None, next });
+    }
+
+    /// The next part of the song that holds a loop takes over now; without one, the song ends.
+    fn next_part(&mut self, sink: &mut impl Sink) {
+        let Some(mut s) = self.song else { return };
+        for _ in 0..s.len {
+            let i = match s.at {
+                None => 0,
+                Some(a) if a + 1 < s.len => a + 1,
+                Some(_) => s.again,
+            };
+            s.at = Some(i);
+            let (slot, times) = s.parts[i];
+            if slot < SLOTS && self.holds(slot) {
+                s.next = self.now + self.slots[slot].len * times.max(1) as u64;
+                self.song = Some(s);
+                // The same loop again plays on, without a fade.
+                if self.voice.is_some_and(|v| v.slot == slot) {
+                    return;
+                }
+                return self.switch_to(slot, self.now, sink);
+            }
+        }
+        self.song = None;
     }
 
     /// What happens on this frame: takes begin and end, slots take over, the transport stops.
@@ -706,7 +970,7 @@ impl Looper {
             && at == now
         {
             self.queued = None;
-            if self.slots[slot].len > 0 {
+            if self.holds(slot) {
                 self.switch_to(slot, now, sink);
             } else {
                 sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Empty });
@@ -826,6 +1090,8 @@ impl Looper {
         st.bpm.set(self.clock.bpm);
         st.beats_per_bar.store(self.clock.beats_per_bar, Relaxed);
         st.metronome.store(self.metronome, Relaxed);
+        st.frame.store(self.now, Relaxed);
+        st.song_part.store(slot(self.song.and_then(|s| s.at)), Relaxed);
         for (i, s) in self.slots.iter().enumerate() {
             st.slot_bars[i].store((s.len / bar) as u32, Relaxed);
         }
@@ -846,6 +1112,7 @@ mod tests {
         freed: usize,
         now: u64,
         exported: Option<(usize, Box<[f32]>, u64)>,
+        captured: Option<(u64, Box<[f32]>)>,
     }
 
     impl Sink for Collect {
@@ -858,6 +1125,68 @@ mod tests {
         fn exported(&mut self, slot: usize, audio: Box<[f32]>, frames: u64) {
             self.exported = Some((slot, audio, frames));
         }
+        fn captured(&mut self, from: u64, audio: Box<[f32]>) {
+            self.captured = Some((from, audio));
+        }
+    }
+
+    #[test]
+    fn a_capture_copies_the_ring_once_it_is_played() {
+        let (mut l, mut c) = looper();
+        run_in(&mut l, &mut c, 3000, 256, ramp);
+        l.command(LoopCommand::Capture { from: 1000, into: vec![0.0; 2 * 4000].into() }, &mut c);
+        run_in(&mut l, &mut c, 1000, 256, ramp);
+        assert!(c.captured.is_none(), "not all of it is played yet");
+        run_in(&mut l, &mut c, 2100, 256, ramp);
+        let (from, pcm) = c.captured.take().expect("the capture");
+        assert_eq!(from, 1000);
+        assert!(pcm.chunks(2).enumerate().all(|(i, f)| f[0] == ramp(1000 + i as u64) && f[1] == f[0]));
+    }
+
+    #[test]
+    fn a_placed_loop_plays_on_where_it_was_played() {
+        let mut l = Looper::new(RATE);
+        let mut c = Collect::default();
+        run_in(&mut l, &mut c, 3 * BAR, 256, |_| 0.0);
+        // 2 bars at 120 BPM that began 2.5 bars ago; with a 100 BPM bar of 19 200 frames the loop is 2 such bars.
+        let bar = 19_200;
+        let audio: Vec<f32> = (0..2 * (2 * bar + 40)).map(|k| ramp((k / 2) as u64)).collect();
+        let anchor = l.now - (5 * bar / 2) as u64;
+        l.command(LoopCommand::Place { slot: 3, audio: audio.into(), bars: 2, tempo: Some((100.0, 4)), anchor }, &mut c);
+        let out = run(&mut l, &mut c, 1000, |_| 0.0);
+        assert!(events(&c).contains(&LoopEvent::Tempo { bpm: 100.0, beats_per_bar: 4 }), "{:?}", events(&c));
+        assert!(events(&c).contains(&LoopEvent::Playing { slot: 3 }));
+        let entry = (ENTRY_S * RATE) as usize;
+        for (k, &v) in out.iter().enumerate().skip(entry) {
+            assert_eq!(v, ramp((bar / 2 + k) as u64), "frame {k}: half a bar into its second pass");
+        }
+        let st = l.state().snapshot();
+        assert_eq!((st.playing, st.bar, st.bars, st.slot_bars[3]), (Some(3), 0, 2, 2));
+        let other = vec![0.0; 2 * 2 * bar].into();
+        l.command(LoopCommand::Place { slot: 4, audio: other, bars: 1, tempo: Some((90.0, 4)), anchor: l.now }, &mut c);
+        assert_eq!(c.events.last().map(|e| e.1), Some(LoopEvent::Refused { slot: Some(4), why: Refusal::Tempo }));
+    }
+
+    #[test]
+    fn a_song_plays_its_parts_in_turn_and_again_from_the_chosen_one() {
+        let (mut l, mut c) = looper();
+        for (slot, bars, level) in [(0, 1, 0.1), (1, 2, 0.2), (2, 1, 0.3)] {
+            let audio = vec![level; 2 * (bars * BAR + 40)].into();
+            l.command(LoopCommand::Load { slot, audio, bars: bars as u32 }, &mut c);
+        }
+        let mut parts = [(0, 0); SONG_PARTS];
+        parts[..3].copy_from_slice(&[(0, 1), (1, 2), (2, 2)]);
+        l.command(LoopCommand::Song { parts, len: 3, again: 1 }, &mut c);
+        let out = run_in(&mut l, &mut c, 20 * BAR, 256, |_| 0.0);
+        let level_in_bar = |b: usize| (out[b * BAR + BAR / 2] * 10.0).round() as i32;
+        let bars: Vec<i32> = (0..20).map(level_in_bar).collect();
+        // Intro once, verse 2×2 bars, chorus 2×1, then verse and chorus again without the intro.
+        assert_eq!(bars, [1, 2, 2, 2, 2, 3, 3, 2, 2, 2, 2, 3, 3, 2, 2, 2, 2, 3, 3, 2]);
+        assert_eq!(l.state().snapshot().song_part, Some(1));
+        l.command(LoopCommand::Stop, &mut c);
+        assert_eq!(l.state().snapshot().song_part, Some(1), "published on the next callback");
+        run(&mut l, &mut c, 1, |_| 0.0);
+        assert_eq!(l.state().snapshot().song_part, None);
     }
 
     fn looper() -> (Looper, Collect) {
@@ -964,15 +1293,17 @@ mod tests {
     }
 
     #[test]
-    fn stop_waits_for_the_bar_line_and_count_in_stop_is_at_once() {
+    fn stop_is_at_once_and_fades_out() {
         let (mut l, mut c) = looper();
         record(&mut l, &mut c, 2, 2, |_| 0.5);
         run(&mut l, &mut c, BAR / 2, |_| 0.0);
+        let at = l.now;
         l.command(LoopCommand::Stop, &mut c);
-        run(&mut l, &mut c, BAR, |_| 0.0);
-        let stopped = c.events.iter().find(|e| e.1 == LoopEvent::Stopped).unwrap().0;
-        assert_eq!(stopped % BAR as u64, 0);
+        assert_eq!(c.events.last().map(|e| e.1), Some(LoopEvent::Stopped));
+        let out = run(&mut l, &mut c, BAR, |_| 0.0);
         assert!(!l.state().snapshot().running);
+        let seam = (SEAM_S * RATE) as usize;
+        assert!(out[2 * seam..].iter().all(|&v| v == 0.0), "{at}");
 
         let mut c = Collect::default();
         l.command(LoopCommand::Record { slot: 3, buffer: buffer() }, &mut c);
@@ -980,6 +1311,66 @@ mod tests {
         l.command(LoopCommand::Stop, &mut c);
         assert_eq!(events(&c), [LoopEvent::CountIn { slot: 3 }, LoopEvent::Stopped]);
         assert_eq!(c.freed, 1);
+    }
+
+    #[test]
+    fn clearing_the_playing_part_stops_and_frees_it_after_the_fade() {
+        let (mut l, mut c) = looper();
+        record(&mut l, &mut c, 1, 2, |_| 0.5);
+        run(&mut l, &mut c, BAR / 3, |_| 0.0);
+        l.command(LoopCommand::Clear { slot: 1 }, &mut c);
+        assert_eq!(events(&c).last(), Some(&LoopEvent::Stopped));
+        let out = run(&mut l, &mut c, BAR / 4, |_| 0.0);
+        assert_eq!(events(&c).last(), Some(&LoopEvent::Cleared { slot: 1 }));
+        assert_eq!(l.slots[1].len, 0);
+        let seam = (SEAM_S * RATE) as usize;
+        assert!(out[2 * seam..].iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn clearing_the_playing_part_lets_another_take_finish() {
+        let (mut l, mut c) = looper();
+        record(&mut l, &mut c, 0, 2, |_| 0.5);
+        l.command(LoopCommand::Record { slot: 1, buffer: buffer() }, &mut c);
+        run(&mut l, &mut c, BAR + 10, |_| 0.25);
+        l.command(LoopCommand::Clear { slot: 0 }, &mut c);
+        assert!(l.state().snapshot().running || l.origin.is_some());
+        l.command(LoopCommand::Record { slot: 1, buffer: buffer() }, &mut c);
+        run(&mut l, &mut c, 2 * BAR, |_| 0.0);
+        assert!(events(&c).contains(&LoopEvent::Recorded { slot: 1, bars: 1 }), "{:?}", events(&c));
+        assert_eq!(l.slots[0].len, 0);
+    }
+
+    #[test]
+    fn every_pending_clear_completes_and_its_slot_is_closed_meanwhile() {
+        let (mut l, mut c) = looper();
+        for slot in [0, 1] {
+            l.command(LoopCommand::Load { slot, audio: vec![0.5; 2 * (BAR + 40)].into(), bars: 1 }, &mut c);
+        }
+        l.command(LoopCommand::Play { slot: 0, switch: Switch::NextBar }, &mut c);
+        run(&mut l, &mut c, 100, |_| 0.0);
+        l.command(LoopCommand::Clear { slot: 0 }, &mut c);
+        l.command(LoopCommand::Play { slot: 0, switch: Switch::NextBar }, &mut c);
+        assert_eq!(events(&c).last(), Some(&LoopEvent::Refused { slot: Some(0), why: Refusal::Empty }));
+        l.command(LoopCommand::Export { slot: 0, into: buffer() }, &mut c);
+        assert_eq!(events(&c).last(), Some(&LoopEvent::Refused { slot: Some(0), why: Refusal::Empty }));
+        l.command(LoopCommand::Play { slot: 1, switch: Switch::NextBar }, &mut c);
+        l.command(LoopCommand::Clear { slot: 1 }, &mut c);
+        run(&mut l, &mut c, BAR / 4, |_| 0.0);
+        let ev = events(&c);
+        assert!(ev.contains(&LoopEvent::Cleared { slot: 0 }) && ev.contains(&LoopEvent::Cleared { slot: 1 }), "{ev:?}");
+    }
+
+    #[test]
+    fn a_short_placement_changes_nothing() {
+        let (mut l, mut c) = looper();
+        l.command(LoopCommand::Load { slot: 2, audio: vec![0.5; 2 * (BAR + 40)].into(), bars: 1 }, &mut c);
+        l.command(LoopCommand::Play { slot: 2, switch: Switch::NextBar }, &mut c);
+        run(&mut l, &mut c, 100, |_| 0.0);
+        let short = vec![0.0; 2 * BAR].into();
+        l.command(LoopCommand::Place { slot: 2, audio: short, bars: 2, tempo: None, anchor: l.now }, &mut c);
+        assert_eq!(events(&c).last(), Some(&LoopEvent::Refused { slot: Some(2), why: Refusal::Slot }));
+        assert_eq!((l.voice.map(|v| v.slot), l.slots[2].len), (Some(2), BAR as u64));
     }
 
     #[test]
@@ -1061,7 +1452,12 @@ mod tests {
         run(&mut l, &mut c, 100, |_| 0.0);
         l.command(LoopCommand::Export { slot: 0, into: buffer() }, &mut c);
         l.command(LoopCommand::Export { slot: 0, into: buffer() }, &mut c);
-        assert_eq!(events(&c).last(), Some(&LoopEvent::Refused { slot: Some(0), why: Refusal::Busy }), "{:?}", events(&c));
+        assert_eq!(
+            events(&c).last(),
+            Some(&LoopEvent::Refused { slot: Some(0), why: Refusal::Busy }),
+            "{:?}",
+            events(&c)
+        );
         run_in(&mut l, &mut c, 4 * BAR, 256, |_| 0.0);
         let (slot, audio, frames) = c.exported.take().unwrap_or_else(|| panic!("{:?}", events(&c)));
         let seam = (SEAM_S * RATE) as u64;

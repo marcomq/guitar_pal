@@ -1,8 +1,10 @@
-//! The whole signal path, run by the audio callback:
+//! The whole signal path, run by the audio callback in two stages, so that a looper between them records the
+//! clean signal and the effects stay adjustable afterwards:
 //!
 //! ```text
-//! mic ─ gain ─ high-pass ─ notches ─┬───────────── + ─┬────────────── dry ─┐
-//!                                   └─ echo · mix ─┘   └─ reverb ─── wet ──┴─ output gain · duck ─ limiter ─ L, R
+//!         front                          (looper)              back
+//! mic ─ gain ─ high-pass ─ notches ─ L, R ─ + loops ─┬───────────── + ─┬────────────── dry ─┐
+//!                                                    └─ echo · mix ─┘   └─ reverb ─── wet ──┴─ output gain · duck ─ limiter ─ L, R
 //! ```
 //!
 //! The echo is added to the signal, the reverb is cross-faded with it (equal power: mix 0 is the dry signal
@@ -60,16 +62,38 @@ impl Chain {
         &self.params
     }
 
-    /// `input` mono, `left` and `right` as long as it.
+    /// `input` mono, `left` and `right` as long as it: `front` then `back`.
     pub fn process(&mut self, input: &[f32], left: &mut [f32], right: &mut [f32]) {
+        self.front(input, left, right);
+        self.back(left, right);
+    }
+
+    /// The clean stage: mono `input` into `left` and `right` alike, both as long as it.
+    pub fn front(&mut self, input: &[f32], left: &mut [f32], right: &mut [f32]) {
         for ((x, l), r) in input.chunks(BLOCK).zip(left.chunks_mut(BLOCK)).zip(right.chunks_mut(BLOCK)) {
-            self.block(x, l, r);
+            self.front_block(x, l, r);
         }
     }
 
-    fn block(&mut self, input: &[f32], left: &mut [f32], right: &mut [f32]) {
+    /// The effects stage, in place on `left` and `right` (as long as each other).
+    pub fn back(&mut self, left: &mut [f32], right: &mut [f32]) {
+        for (l, r) in left.chunks_mut(BLOCK).zip(right.chunks_mut(BLOCK)) {
+            self.back_block(l, r);
+        }
+    }
+
+    fn front_block(&mut self, input: &[f32], left: &mut [f32], right: &mut [f32]) {
         let p = &*self.params;
         self.notches.update(&p.notches);
+        let input_gain = db_to_gain(p.input_gain_db.get());
+        for ((&x, l), r) in input.iter().zip(left.iter_mut()).zip(right.iter_mut()) {
+            let x = self.notches.process(self.highpass.process(x * self.input_gain.next(input_gain)));
+            (*l, *r) = (x, x);
+        }
+    }
+
+    fn back_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let p = &*self.params;
         self.echo.set_tone(p.echo_tone.get());
         self.reverb.set(Settings {
             room: p.room.get(),
@@ -78,16 +102,14 @@ impl Chain {
             predelay_ms: p.predelay_ms.get(),
             wood: p.wood.get(),
         });
-        let input_gain = db_to_gain(p.input_gain_db.get());
         let output_gain = db_to_gain(p.output_gain_db.get() + p.duck_db.get().min(0.0));
         let (echo_mix, echo_ms, feedback) = (p.echo_mix.get(), p.echo_ms.get(), p.echo_feedback.get());
         let reverb_mix = p.reverb_mix.get().clamp(0.0, 1.0);
 
-        for ((&x, l), r) in input.iter().zip(left.iter_mut()).zip(right.iter_mut()) {
-            let x = self.notches.process(self.highpass.process(x * self.input_gain.next(input_gain)));
-            let (el, er) = self.echo.process(x, echo_ms, feedback);
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let (el, er) = self.echo.process((*l + *r) * 0.5, echo_ms, feedback);
             let mix = self.echo_mix.next(echo_mix);
-            let (sl, sr) = (x + el * mix, x + er * mix);
+            let (sl, sr) = (*l + el * mix, *r + er * mix);
             let (wl, wr) = self.reverb.process((sl + sr) * 0.5);
             let m = self.reverb_mix.next(reverb_mix) * FRAC_PI_2;
             let (dry, wet) = (m.cos(), m.sin());

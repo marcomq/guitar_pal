@@ -11,15 +11,18 @@
 //! speech     the voice thread: VAD → Parakeet (mq-bridge-onnx) → voice → [fx.control], reports on [voice.status]
 //! vad        Silero VAD and the segmenter: where an utterance starts and ends
 //! downloader the voice models, fetched once and checked by sha256
+//! take       the record button: listen, find the loop (fx::repeat), cut it, play it on in time
 //! song       songs on disk: a folder with song.json and one WAV per loop
 //! music      the mq-bridge middleware `music`: audio chunks → notes, chords, beats on [music.events]
 //! ```
 //!
 //! The sound itself never goes through mq-bridge: microphone → ring → `fx::Chain` → loudspeaker, all inside
-//! the audio callbacks. The DSP is the crate `fx`; the Godot node is the crate `guitar_godot`.
+//! the audio callbacks. The DSP is the crate `fx`; the Godot node is the crate `guitar_godot`. Only the
+//! emulated device for tests (`audio::memory`) takes the microphone from a topic and plays onto one.
 
 pub mod audio;
 pub mod control;
+#[cfg(feature = "voice")]
 pub mod downloader;
 mod engine;
 mod guard;
@@ -28,18 +31,21 @@ pub mod looper;
 pub mod music;
 mod platform;
 pub mod song;
+#[cfg(feature = "voice")]
 mod speech;
+mod take;
+#[cfg(feature = "voice")]
 mod vad;
 pub mod voice;
 
 pub use audio::MicSource;
-pub use control::{Command, Status};
+pub use control::{Command, Status, VoiceStatus};
 pub use engine::{Guitar, Info};
 pub use fx::Params;
 pub use fx::params::KNOBS;
 pub use looper::{LoopAction, LoopStatus};
 pub use music::Music;
-pub use speech::VoiceStatus;
+pub use take::TakeSettings;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

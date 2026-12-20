@@ -53,6 +53,8 @@ pub struct Params {
     pub duck_db: Param,
     /// Shifts where a loop take is cut, to make up for the latency from output to input.
     pub loop_offset_ms: Param,
+    /// 1: the guitar itself is heard over the loudspeaker too; 0 (default): only the loops, against feedback.
+    pub monitor: Param,
     /// Set by the feedback guard: 1 while the sound may come out of a loudspeaker, 0 with headphones.
     pub speaker: Param,
     pub notches: [Notch; NOTCHES],
@@ -61,7 +63,7 @@ pub struct Params {
 /// Name, minimum, maximum and default of each knob the control side may set.
 /// The defaults are a usual start for an acoustic guitar: a small, warm room at 20-30 % mix with a decay of
 /// about 1.5 s and 15 ms pre-delay, and a soft echo with a few darker repeats.
-pub const KNOBS: [(&str, f32, f32, f32); 14] = [
+pub const KNOBS: [(&str, f32, f32, f32); 15] = [
     ("input_gain_db", -12.0, 24.0, 0.0),
     ("output_gain_db", -40.0, 6.0, -6.0),
     ("reverb_mix", 0.0, 1.0, 0.25),
@@ -76,6 +78,7 @@ pub const KNOBS: [(&str, f32, f32, f32); 14] = [
     ("echo_tone", 0.0, 1.0, 0.35),
     ("guard_strength", 0.0, 1.0, crate::howl::DEFAULT_STRENGTH),
     ("loop_offset_ms", 0.0, 250.0, 0.0),
+    ("monitor", 0.0, 1.0, 0.0),
 ];
 
 impl Default for Params {
@@ -97,6 +100,7 @@ impl Default for Params {
             guard_strength: Param::new(d("guard_strength")),
             duck_db: Param::new(0.0),
             loop_offset_ms: Param::new(d("loop_offset_ms")),
+            monitor: Param::new(d("monitor")),
             speaker: Param::new(1.0),
             notches: std::array::from_fn(|_| Notch { freq: Param::new(1000.0), depth_db: Param::new(0.0) }),
         }
@@ -120,6 +124,7 @@ impl Params {
             "echo_tone" => &self.echo_tone,
             "guard_strength" => &self.guard_strength,
             "loop_offset_ms" => &self.loop_offset_ms,
+            "monitor" => &self.monitor,
             _ => return None,
         })
     }

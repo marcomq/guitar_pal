@@ -8,20 +8,23 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use fx::Params;
-use fx::display::Display;
 use fx::clock::BarClock;
+use fx::display::Display;
 use fx::looper::{LoopSnapshot, SLOTS};
 
-use crate::song::{self, SavedLoop, Song};
-use crate::{Error, Result};
 use crate::audio::{Audio, AudioOptions, MicSource};
-use crate::control::{Command, Control, Status};
+use crate::control::{Command, Control, Status, VoiceStatus};
+#[cfg(feature = "voice")]
 use crate::downloader::Progress;
 use crate::guard::Guard;
 use crate::listen::Listen;
 use crate::looper::{Desk, LoopAction, LoopStatus, Reporter};
 use crate::music::Music;
-use crate::speech::{Ears, Voice, VoiceStatus};
+use crate::song::{self, SavedLoop, Song};
+#[cfg(feature = "voice")]
+use crate::speech::{Ears, Voice};
+use crate::take::Taker;
+use crate::{Error, Result};
 
 /// One second of microphone for the analysis: the guard and the listening thread read it every few ms, so it
 /// never fills up.
@@ -48,15 +51,19 @@ pub struct Guitar {
     audio: Audio,
     _guard: Guard,
     _listen: Listen,
+    _taker: Taker,
     _reporter: Reporter,
+    #[cfg(feature = "voice")]
     voice: Option<Voice>,
     control: Control,
     desk: Arc<Mutex<Desk>>,
     params: Arc<Params>,
     display_rx: rtrb::Consumer<f32>,
     display: Display,
+    #[cfg_attr(not(feature = "voice"), allow(dead_code))]
     speech_mic: Arc<Mutex<rtrb::Consumer<f32>>>,
     voice_wake: Arc<AtomicBool>,
+    #[cfg(feature = "voice")]
     voice_progress: Arc<Progress>,
 }
 
@@ -76,6 +83,7 @@ impl Guitar {
             desk.lock().unwrap_or_else(|e| e.into_inner()).attach(audio.sample_rate as f32, state);
         }
         let reporter = Reporter::start(loop_reports, control.loop_publisher());
+        let taker = Taker::start(desk.clone(), control.loop_publisher());
         let guard = Guard::start(audio.sample_rate, params.clone(), analysis, control.status_publisher());
         let (speech, speech_mic) = rtrb::RingBuffer::new(SPEECH_SAMPLES);
         let listen = Listen::start(audio.sample_rate, listening, speech);
@@ -84,7 +92,9 @@ impl Guitar {
             audio,
             _guard: guard,
             _listen: listen,
+            _taker: taker,
             _reporter: reporter,
+            #[cfg(feature = "voice")]
             voice: None,
             control,
             desk,
@@ -93,6 +103,7 @@ impl Guitar {
             display,
             speech_mic: Arc::new(Mutex::new(speech_mic)),
             voice_wake: Arc::default(),
+            #[cfg(feature = "voice")]
             voice_progress: Arc::default(),
         })
     }
@@ -228,6 +239,7 @@ impl Guitar {
 
     /// Listens for voice commands; the models are downloaded into `models` first if they are not there
     /// (about 700 MB, `[voice.status]` says `downloading`). Running already: nothing happens.
+    #[cfg(feature = "voice")]
     pub fn start_voice(&mut self, models: PathBuf) {
         if self.voice.is_some() {
             return;
@@ -244,9 +256,19 @@ impl Guitar {
         }));
     }
 
+    /// This build has no voice (feature `voice`): says so on `[voice.status]`.
+    #[cfg(not(feature = "voice"))]
+    pub fn start_voice(&mut self, _models: PathBuf) {
+        let failed = VoiceStatus::Failed { message: "this build has no voice".into() };
+        let _ = self.control.voice_publisher().blocking_send(failed.to_message());
+    }
+
     /// Stops listening, and a download that is running.
     pub fn stop_voice(&mut self) {
-        self.voice = None;
+        #[cfg(feature = "voice")]
+        {
+            self.voice = None;
+        }
     }
 
     /// With `on`, only words after "Pal" count.
@@ -256,8 +278,23 @@ impl Guitar {
 
     /// Bytes of the running download: (done, total), both 0 without one.
     pub fn voice_progress(&self) -> (u64, u64) {
-        let p = &self.voice_progress;
-        (p.done.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed))
+        #[cfg(feature = "voice")]
+        {
+            let p = &self.voice_progress;
+            (p.done.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed))
+        }
+        #[cfg(not(feature = "voice"))]
+        (0, 0)
+    }
+
+    /// Microphone samples that arrived clipped since the start: the phone's input is too hot.
+    pub fn input_clipped(&self) -> usize {
+        self.audio.stats.input_clipped.load(Ordering::Relaxed)
+    }
+
+    /// Whether this build understands voice commands (feature `voice`).
+    pub fn has_voice() -> bool {
+        cfg!(feature = "voice")
     }
 
     /// What the voice thread reported since the last call, from `[voice.status]`.

@@ -1,5 +1,7 @@
 //! Android: the same hooks as `desktop.rs`. cpal needs the JavaVM and a Context (via ndk-context); a
 //! GDExtension is loaded with dlopen, so nothing sets them and we fetch them ourselves (from llm_pal).
+//!
+//! Shared module: near the same as llm_pal `pal/src/platform/android.rs`, trippy-synth `synth-core/src/android.rs`; a change here belongs there too.
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::ffi::{CStr, c_char, c_int, c_void};

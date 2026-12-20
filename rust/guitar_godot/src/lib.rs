@@ -1,11 +1,13 @@
 //! The Godot node: `main.gd` calls `GuitarNode.start`, sets knobs, and gets the guard's reports and what was
 //! played (notes, chords, beats), the looper's and the voice's reports as signals.
 //! Kept apart from `guitar_pal` so that only this small crate compiles against Godot.
+#![allow(clippy::too_many_arguments, reason = "the signal take_event hands GDScript all of a take at once")]
 
 use godot::classes::{INode, Node};
 use godot::prelude::*;
 use guitar_pal::audio::AudioOptions;
-use guitar_pal::{Command, Guitar, KNOBS, LoopAction, LoopStatus, Music, Status, VoiceStatus};
+use guitar_pal::looper::PART_NAMES;
+use guitar_pal::{Command, Guitar, KNOBS, LoopAction, LoopStatus, Music, Status, TakeSettings, VoiceStatus};
 
 struct GuitarExtension;
 
@@ -98,6 +100,35 @@ impl INode for GuitarNode {
                     );
                     continue;
                 }
+                LoopStatus::Listening | LoopStatus::Cutting => {
+                    let kind = if e == LoopStatus::Listening { "listening" } else { "cutting" };
+                    s.take_event().emit(&GString::from(kind), -1, 0, 0.0, 0, &PackedInt32Array::new(), &GString::new());
+                    continue;
+                }
+                LoopStatus::Hearing { bars, passes, bpm } => {
+                    let none = PackedInt32Array::new();
+                    s.take_event().emit(
+                        &GString::from("hearing"),
+                        -1,
+                        bars as i64,
+                        bpm as f64,
+                        passes as i64,
+                        &none,
+                        &GString::new(),
+                    );
+                    continue;
+                }
+                LoopStatus::Took { slot, bars, bpm, passes, ref choices } => {
+                    let choices: PackedInt32Array = choices.iter().map(|&c| c as i32).collect();
+                    let (kind, slot) = (GString::from("took"), slot as i64);
+                    s.take_event().emit(&kind, slot, bars as i64, bpm as f64, passes as i64, &choices, &GString::new());
+                    continue;
+                }
+                LoopStatus::Missed { ref why } => {
+                    let none = PackedInt32Array::new();
+                    s.take_event().emit(&GString::from("missed"), -1, 0, 0.0, 0, &none, &GString::from(why));
+                    continue;
+                }
             };
             s.loop_event().emit(&GString::from(kind), slot, bars, &GString::from(why));
         }
@@ -138,6 +169,10 @@ impl GuitarNode {
     fn loop_event(kind: GString, slot: i64, bars: i64, why: GString);
     #[signal]
     fn tempo_changed(bpm: f64, beats_per_bar: i64);
+    /// The record button: listening, hearing (`bars`, `bpm`, `passes` so far), cutting, took (`slot`, `bars`,
+    /// `bpm`, `passes`, and the bar counts `take_length` may still pick) or missed (`why`: silence, full, busy).
+    #[signal]
+    fn take_event(kind: GString, slot: i64, bars: i64, bpm: f64, passes: i64, choices: PackedInt32Array, why: GString);
     /// The voice: downloading, ready, heard (`text`, and whether it held a command) or failed (`text` says why).
     #[signal]
     fn voice_event(kind: GString, text: GString, understood: bool);
@@ -222,6 +257,74 @@ impl GuitarNode {
         self.send(cmd);
     }
 
+    /// The record button: the first tap listens, the second cuts the loop out of what was played.
+    #[func]
+    fn take(&mut self) {
+        self.send(Command::Take);
+    }
+
+    /// Records the part in `slot` again: listens as `take` does; the new loop keeps the name.
+    #[func]
+    fn retake(&mut self, slot: i64) {
+        self.send(Command::Retake { slot: slot.max(0) as usize });
+    }
+
+    /// The other length the last take offered, in bars.
+    #[func]
+    fn take_length(&mut self, bars: i64) {
+        self.send(Command::TakeLength { bars: bars.max(1) as u32 });
+    }
+
+    /// quantize, repeats, beats_per_bar, min_bpm, max_bpm, fallback, bpm; missing keys keep their default.
+    #[func]
+    fn take_settings(&mut self, s: VarDictionary) {
+        let d = TakeSettings::default();
+        let get = |k: &str| s.get(k);
+        let settings = TakeSettings {
+            quantize: get("quantize").map_or(d.quantize, |v| v.to::<bool>()),
+            repeats: get("repeats").map_or(d.repeats, |v| v.to::<bool>()),
+            beats_per_bar: get("beats_per_bar").map_or(d.beats_per_bar, |v| v.to::<i64>().clamp(1, 16) as u32),
+            min_bpm: get("min_bpm").map_or(d.min_bpm, |v| v.to::<f64>() as f32),
+            max_bpm: get("max_bpm").map_or(d.max_bpm, |v| v.to::<f64>() as f32),
+            fallback: get("fallback").map_or(d.fallback, |v| v.to::<bool>()),
+            bpm: get("bpm").map_or(d.bpm, |v| v.to::<f64>() as f32),
+        };
+        self.send(Command::TakeSettings { settings });
+    }
+
+    /// The names offered for a part: Intro, Verse, Chorus, Bridge, Solo.
+    #[func]
+    fn part_names(&self) -> PackedStringArray {
+        PART_NAMES.iter().map(|n| GString::from(*n)).collect()
+    }
+
+    /// Names the part in `slot`; when another part has the name, "Verse 2", ...
+    #[func]
+    fn name_part(&mut self, slot: i64, name: GString) {
+        self.send(Command::NamePart { slot: slot.max(0) as usize, name: name.to_string() });
+    }
+
+    /// Plays the song: `parts` as slot, times, slot, times, ...; at the end again from the start, or `endless`
+    /// without the intro.
+    #[func]
+    fn song(&mut self, parts: PackedInt32Array, endless: bool) {
+        let parts =
+            parts.as_slice().as_chunks::<2>().0.iter().map(|&[s, n]| (s.max(0) as usize, n.max(1) as u32)).collect();
+        self.send(Command::Song { parts, endless });
+    }
+
+    /// Whether this build understands voice commands.
+    #[func]
+    fn has_voice(&self) -> bool {
+        Guitar::has_voice()
+    }
+
+    /// Microphone samples that arrived clipped since the start: the phone's input is too hot.
+    #[func]
+    fn input_clipped(&self) -> i64 {
+        self.guitar.as_ref().map_or(0, |g| g.input_clipped() as i64)
+    }
+
     #[func]
     fn metronome(&mut self, on: bool) {
         self.send(Command::Metronome { on });
@@ -265,6 +368,7 @@ impl GuitarNode {
             "beats_per_bar" => st.beats_per_bar as i64,
             "metronome" => st.metronome,
             "slot_bars" => &slot_bars,
+            "song_part" => slot(st.song_part),
         }
     }
 
