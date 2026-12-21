@@ -16,13 +16,10 @@
 //!
 //! Runs off the audio thread: it allocates.
 
-use crate::chord::Chromagram;
-use crate::rhythm::Onsets;
+pub(crate) mod features;
 
-const DECIMATE: usize = 4;
-const HOP: usize = 128;
-const FLUX_FRAME: usize = 512;
-const CHROMA_FRAME: usize = 2048;
+use features::{DECIMATE, Features, HOP, autocorr, chords_at, envelope, features, match_at, sample_of};
+
 /// The shortest pass: one bar of 4/4 at 160 BPM.
 const MIN_PASS_S: f32 = 1.5;
 /// The longest pass: 16 bars of 4/4 at 80 BPM.
@@ -147,18 +144,6 @@ fn align(env: &[f32], like: usize, near: usize, window: usize, reach: usize) -> 
         .map(|(at, _)| at)
 }
 
-/// The take's attacks at 12 kHz: the absolute value with a fast rise and a slow fall.
-fn envelope(take: &[f32]) -> Vec<f32> {
-    let mut e = 0.0f32;
-    take.chunks(DECIMATE)
-        .map(|c| {
-            let x = c.iter().map(|s| s.abs()).fold(0.0, f32::max);
-            e = if x > e { x } else { e * 0.995 };
-            e
-        })
-        .collect()
-}
-
 /// Settings of the search.
 #[derive(Clone, Copy, Debug)]
 pub struct Search {
@@ -173,102 +158,6 @@ impl Default for Search {
     fn default() -> Self {
         Self { beats_per_bar: 4, min_bpm: 80.0, max_bpm: 160.0, repeats: true }
     }
-}
-
-struct Features {
-    flux: Vec<f32>,
-    chroma: Vec<[f32; 12]>,
-    energy: Vec<f32>,
-    /// Smoothed absolute value at 12 kHz, for the fine alignment.
-    envelope: Vec<f32>,
-    /// Samples of the take per hop.
-    hop: f32,
-    /// Hops per minute.
-    hops_per_min: f32,
-}
-
-fn features(take: &[f32], rate: f32) -> Features {
-    // Half a frame of silence either side, so the first and last strums sit in the middle of a frame.
-    let pad = vec![0.0f32; CHROMA_FRAME / 2];
-    let low: Vec<f32> = pad
-        .iter()
-        .copied()
-        .chain(take.chunks(DECIMATE).map(|c| c.iter().sum::<f32>() / c.len() as f32))
-        .chain(pad.iter().copied())
-        .collect();
-    let mut onsets = Onsets::new(FLUX_FRAME);
-    let mut chromagram = Chromagram::new(rate / DECIMATE as f32, CHROMA_FRAME);
-    let hops = low.len().saturating_sub(CHROMA_FRAME) / HOP;
-    let mut flux = Vec::with_capacity(hops);
-    let mut chroma = Vec::with_capacity(hops);
-    let mut energy = Vec::with_capacity(hops);
-    let mut bass = [0.0; 12];
-    for h in 0..hops {
-        let at = h * HOP;
-        // The flux frame is centred in the chroma frame, so both describe the same moment.
-        let mid = at + (CHROMA_FRAME - FLUX_FRAME) / 2;
-        let (f, _) = onsets.push(&low[mid..mid + FLUX_FRAME]);
-        flux.push(f);
-        let mut c = [0.0; 12];
-        chromagram.compute(&low[at..at + CHROMA_FRAME], &mut c, &mut bass);
-        let norm = c.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm > 0.0 {
-            c.iter_mut().for_each(|x| *x /= norm);
-        }
-        chroma.push(c);
-        energy.push((low[mid..mid + FLUX_FRAME].iter().map(|s| s * s).sum::<f32>() / FLUX_FRAME as f32).sqrt());
-    }
-    Features {
-        flux,
-        chroma,
-        energy,
-        envelope: envelope(take),
-        hop: (HOP * DECIMATE) as f32,
-        hops_per_min: 60.0 * rate / (HOP * DECIMATE) as f32,
-    }
-}
-
-/// Sample of the take at the centre of hop `h`.
-fn sample_of(h: f32) -> f32 {
-    h * (HOP * DECIMATE) as f32
-}
-
-/// Normalized correlation of `x` with itself `lag` later, over `[from, to)`.
-fn autocorr(x: &[f32], lag: usize, from: usize, to: usize) -> f32 {
-    let to = to.min(x.len().saturating_sub(lag));
-    if to <= from {
-        return 0.0;
-    }
-    let (mut xy, mut xx, mut yy) = (0.0f32, 0.0f32, 0.0f32);
-    for t in from..to {
-        let (a, b) = (x[t], x[t + lag]);
-        xy += a * b;
-        xx += a * a;
-        yy += b * b;
-    }
-    if xx <= 0.0 || yy <= 0.0 { 0.0 } else { xy / (xx * yy).sqrt() }
-}
-
-/// How well what was played `lag` hops apart matches: chroma (which chords) and flux (which rhythm), 0-1.
-fn match_at(f: &Features, lag: usize, from: usize, to: usize) -> f32 {
-    let rhythm = autocorr(&f.flux, lag, from, to).max(0.0);
-    0.5 * chords_at(f, lag, from, to) + 0.5 * rhythm
-}
-
-/// How well the chords `lag` hops apart match, weighted by how loud both are, 0-1.
-fn chords_at(f: &Features, lag: usize, from: usize, to: usize) -> f32 {
-    let to = to.min(f.chroma.len().saturating_sub(lag));
-    if to <= from {
-        return 0.0;
-    }
-    let (mut sim, mut weight) = (0.0f32, 0.0f32);
-    for t in from..to {
-        let w = f.energy[t].min(f.energy[t + lag]);
-        let c: f32 = f.chroma[t].iter().zip(&f.chroma[t + lag]).map(|(a, b)| a * b).sum();
-        sim += w * c;
-        weight += w;
-    }
-    if weight > 0.0 { sim / weight } else { 0.0 }
 }
 
 /// The first hop with a strum: its flux is a good part of the loudest, and it stands out of the noise floor.
@@ -405,102 +294,117 @@ fn on_the_beat(
 pub fn analyse(take: &[f32], rate: f32, end: usize, s: &Search) -> Option<Analysis> {
     let f = features(take, rate);
     let first = first_strum(&f)?;
-    let hops = f.flux.len();
-    let hop_s = f.hop / rate;
     let start = sample_of(first as f32).round().max(0.0) as usize;
     let start = snap_to_attack(take, start, rate);
-    let played = hops - first;
-    let to_hops = |sec: f32| (sec / hop_s) as usize;
-    let rate_hops = f.hops_per_min;
     let end = end.min(take.len()).max(start);
+    if s.repeats
+        && let Some(found) = by_repetition(&f, rate, first, start, end, s)
+    {
+        return Some(found);
+    }
+    Some(by_beat(&f, first, start, end, s).unwrap_or_else(|| by_length(rate, start, end, s)))
+}
 
-    if s.repeats {
-        let (lo, hi) = (to_hops(MIN_PASS_S), to_hops(MAX_PASS_S).min(played / 2));
-        if hi > lo {
-            let scores: Vec<f32> = (lo..=hi).map(|lag| match_at(&f, lag, first, hops)).collect();
-            let (best_i, best) =
-                scores.iter().enumerate().fold((0, f32::MIN), |m, (i, &v)| if v > m.1 { (i, v) } else { m });
-            if best >= MIN_MATCH {
-                let best_lag = on_the_beat(&f, &scores, lo, best, s, first, hops).unwrap_or(lo + best_i);
-                // The shortest divisor of the best lag that matches nearly as well: one pass, not two.
-                let mut lag = best_lag;
-                for d in (2..=16).rev() {
-                    let cand = best_lag as f32 / d as f32;
-                    let c = cand.round() as usize;
-                    if c < lo {
-                        continue;
-                    }
-                    let local = (c.saturating_sub(2)..=c + 2)
-                        .filter(|&l| l >= lo && l <= hi)
-                        .map(|l| (l, scores[l - lo]))
-                        .fold((c, f32::MIN), |m, x| if x.1 > m.1 { x } else { m });
-                    // The rhythm repeats every bar anyway: the chords must repeat as well as over the whole lag.
-                    let chords =
-                        chords_at(&f, local.0, first, hops) >= chords_at(&f, best_lag, first, hops) * CHORDS_MULTIPLE;
-                    if local.1 >= best * MULTIPLE && chords {
-                        lag = local.0;
-                        break;
-                    }
-                }
-                // The rhythm alone repeats every bar, and different chords share notes: a repetition repeats them.
-                if chords_at(&f, lag, first, hops) >= MIN_CHORDS {
-                    let score = |l: usize| if l >= lo && l <= hi { scores[l - lo] } else { 0.0 };
-                    let pass_hops = parabolic(&score, lag);
-                    let len = refine(&f, start, pass_hops * f.hop);
-                    let (bars, _) = bars_of(&f, len as f32 / f.hop, s, first, hops);
-                    let bpm = rate_hops / (len as f32 / f.hop / (bars * s.beats_per_bar) as f32);
-                    let passes = count_passes(&f, first, lag, hops);
-                    return Some(Analysis { start, end, choices: vec![Choice { len, bars, bpm }], passes });
-                }
-            }
+/// The loop is what was played more than once: its length is the distance after which the take matches itself.
+fn by_repetition(f: &Features, rate: f32, first: usize, start: usize, end: usize, s: &Search) -> Option<Analysis> {
+    let hops = f.flux.len();
+    let to_hops = |sec: f32| (sec / (f.hop / rate)) as usize;
+    let (lo, hi) = (to_hops(MIN_PASS_S), to_hops(MAX_PASS_S).min((hops - first) / 2));
+    if hi <= lo {
+        return None;
+    }
+    let scores: Vec<f32> = (lo..=hi).map(|lag| match_at(f, lag, first, hops)).collect();
+    let (best_i, best) = scores.iter().enumerate().fold((0, f32::MIN), |m, (i, &v)| if v > m.1 { (i, v) } else { m });
+    if best < MIN_MATCH {
+        return None;
+    }
+    let best_lag = on_the_beat(f, &scores, lo, best, s, first, hops).unwrap_or(lo + best_i);
+    let lag = single_pass(f, &scores, lo, best, best_lag, first);
+    // The rhythm alone repeats every bar, and different chords share notes: a repetition repeats them.
+    if chords_at(f, lag, first, hops) < MIN_CHORDS {
+        return None;
+    }
+    let score = |l: usize| if l >= lo && l <= hi { scores[l - lo] } else { 0.0 };
+    let pass_hops = parabolic(&score, lag);
+    let len = refine(f, start, pass_hops * f.hop);
+    let (bars, _) = bars_of(f, len as f32 / f.hop, s, first, hops);
+    let bpm = f.hops_per_min / (len as f32 / f.hop / (bars * s.beats_per_bar) as f32);
+    let passes = count_passes(f, first, lag, hops);
+    Some(Analysis { start, end, choices: vec![Choice { len, bars, bpm }], passes })
+}
+
+/// The shortest divisor of `best_lag` that matches nearly as well: one pass, not two. `scores` begin at lag `lo`.
+fn single_pass(f: &Features, scores: &[f32], lo: usize, best: f32, best_lag: usize, first: usize) -> usize {
+    let hops = f.flux.len();
+    let hi = lo + scores.len() - 1;
+    for d in (2..=16).rev() {
+        let near = (best_lag as f32 / d as f32).round() as usize;
+        if near < lo {
+            continue;
+        }
+        let (lag, score) = (near.saturating_sub(2)..=near + 2)
+            .filter(|&l| l >= lo && l <= hi)
+            .map(|l| (l, scores[l - lo]))
+            .fold((near, f32::MIN), |m, x| if x.1 > m.1 { x } else { m });
+        // The rhythm repeats every bar anyway: the chords must repeat as well as over the whole lag.
+        let chords = chords_at(f, lag, first, hops) >= chords_at(f, best_lag, first, hops) * CHORDS_MULTIPLE;
+        if score >= best * MULTIPLE && chords {
+            return lag;
         }
     }
+    best_lag
+}
 
-    if let Some(beat) = beat_of(&f, s, first, hops) {
-        // The rhythm repeats every bar: the bar, over all of them, gives the tempo more precisely than a beat.
-        let guess = beat * s.beats_per_bar as f32;
-        let flux_at = |lag: usize| autocorr(&f.flux, lag, first, hops);
-        let bar = ((guess * 0.9) as usize..=(guess * 1.1) as usize).max_by(|&a, &b| flux_at(a).total_cmp(&flux_at(b)));
-        let bar = bar.map_or(guess, |b| parabolic(&flux_at, b));
-        let bar_len = refine(&f, start, bar * f.hop) as f32;
-        let bpm = rate_hops * f.hop * s.beats_per_bar as f32 / bar_len;
-        // A final strum normally owns the rest of its beat. Use the tap for short gaps,
-        // but do not count extra beats spent reaching for Done.
-        let last = (end as f32 / f.hop) as usize;
-        let energy = &f.energy[first..last.min(hops).max(first)];
-        let peak = energy.iter().copied().fold(0.0, f32::max);
-        let end = energy.iter().rposition(|&e| e > peak * 0.02).map_or(end, |i| {
-            let last_sound = sample_of((first + i) as f32);
-            if end as f32 - last_sound > beat * f.hop * 1.25 {
-                let beats = ((last_sound - start as f32) / (bar_len / s.beats_per_bar as f32)).ceil();
-                (start + (beats * bar_len / s.beats_per_bar as f32).round() as usize).min(end)
-            } else {
-                end
-            }
-        });
-        let bars = end.saturating_sub(start) as f32 / bar_len;
-        let near = bars.round().max(1.0);
-        let choice = |n: f32| Choice { len: (n * bar_len).round() as usize, bars: n as u32, bpm };
-        let choices = if (bars - near).abs() <= SNAP_BARS {
-            vec![choice(near)]
-        } else {
-            let (pad, cut) = (bars.ceil(), bars.floor().max(1.0));
-            if bars - cut <= pad - bars { vec![choice(cut), choice(pad)] } else { vec![choice(pad), choice(cut)] }
-        };
-        return Some(Analysis { start, end, choices, passes: 1 });
+/// Played once, with a steady beat: whole bars at that tempo, two choices when the end is between bar lines.
+fn by_beat(f: &Features, first: usize, start: usize, end: usize, s: &Search) -> Option<Analysis> {
+    let hops = f.flux.len();
+    let beat = beat_of(f, s, first, hops)?;
+    // The rhythm repeats every bar: the bar, over all of them, gives the tempo more precisely than a beat.
+    let guess = beat * s.beats_per_bar as f32;
+    let flux_at = |lag: usize| autocorr(&f.flux, lag, first, hops);
+    let bar = ((guess * 0.9) as usize..=(guess * 1.1) as usize).max_by(|&a, &b| flux_at(a).total_cmp(&flux_at(b)));
+    let bar = bar.map_or(guess, |b| parabolic(&flux_at, b));
+    let bar_len = refine(f, start, bar * f.hop) as f32;
+    let bpm = f.hops_per_min * f.hop * s.beats_per_bar as f32 / bar_len;
+    let end = end_of_playing(f, first, start, end, beat, bar_len, s);
+    let bars = end.saturating_sub(start) as f32 / bar_len;
+    let near = bars.round().max(1.0);
+    let choice = |n: f32| Choice { len: (n * bar_len).round() as usize, bars: n as u32, bpm };
+    let choices = if (bars - near).abs() <= SNAP_BARS {
+        vec![choice(near)]
+    } else {
+        let (pad, cut) = (bars.ceil(), bars.floor().max(1.0));
+        if bars - cut <= pad - bars { vec![choice(cut), choice(pad)] } else { vec![choice(pad), choice(cut)] }
+    };
+    Some(Analysis { start, end, choices, passes: 1 })
+}
+
+/// A final strum normally owns the rest of its beat: `end`, the tap, counts after a short gap, but beats spent
+/// reaching for Done don't.
+fn end_of_playing(f: &Features, first: usize, start: usize, end: usize, beat: f32, bar_len: f32, s: &Search) -> usize {
+    let tap = (end as f32 / f.hop) as usize;
+    let energy = &f.energy[first..tap.min(f.flux.len()).max(first)];
+    let peak = energy.iter().copied().fold(0.0, f32::max);
+    let Some(last) = energy.iter().rposition(|&e| e > peak * 0.02) else { return end };
+    let last_sound = sample_of((first + last) as f32);
+    if end as f32 - last_sound <= beat * f.hop * 1.25 {
+        return end;
     }
+    let beats = ((last_sound - start as f32) / (bar_len / s.beats_per_bar as f32)).ceil();
+    (start + (beats * bar_len / s.beats_per_bar as f32).round() as usize).min(end)
+}
+
+/// Neither repeats nor a beat: everything played, as the number of bars with the most likely tempo.
+fn by_length(rate: f32, start: usize, end: usize, s: &Search) -> Analysis {
     let len = end.saturating_sub(start);
     let seconds = len as f32 / rate;
+    let bpm = |bars: u32| 60.0 * (bars * s.beats_per_bar) as f32 / seconds;
     let bars = BAR_COUNTS
         .iter()
         .copied()
-        .max_by(|&a, &b| {
-            let bpm = |n: u32| 60.0 * (n * s.beats_per_bar) as f32 / seconds;
-            prior(bpm(a), s).total_cmp(&prior(bpm(b), s)).then(b.cmp(&a))
-        })
+        .max_by(|&a, &b| prior(bpm(a), s).total_cmp(&prior(bpm(b), s)).then(b.cmp(&a)))
         .unwrap_or(1);
-    let bpm = 60.0 * (bars * s.beats_per_bar) as f32 / seconds;
-    Some(Analysis { start, end, choices: vec![Choice { len, bars, bpm }], passes: 1 })
+    Analysis { start, end, choices: vec![Choice { len, bars, bpm: bpm(bars) }], passes: 1 }
 }
 
 /// How many passes of `lag` hops follow each other alike, from `first`.

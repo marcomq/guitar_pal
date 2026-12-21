@@ -1,5 +1,7 @@
 extends GridContainer
+## One button per recorded part.
 
+const Ui = preload("res://ui.gd")
 const SLOT_COLORS := [
 	Color(0.55, 0.75, 0.95), Color(0.4, 0.8, 0.45), Color(0.95, 0.75, 0.3), Color(0.8, 0.5, 0.9),
 	Color(0.95, 0.45, 0.35), Color(0.4, 0.85, 0.85), Color(0.85, 0.85, 0.5), Color(0.75, 0.6, 0.5),
@@ -25,7 +27,7 @@ func _init() -> void:
 		_part_buttons.append(b)
 
 ## A part's button: shown once it holds a loop; bright while it plays, blinking while it comes next.
-func refresh(state: Dictionary, names: PackedStringArray, blink: float, paint: Callable, cream: Color) -> void:
+func refresh(state: Dictionary, names: PackedStringArray, blink: float) -> void:
 	for i in _part_buttons.size():
 		var b := _part_buttons[i]
 		var bars: PackedInt32Array = state.get("slot_bars", PackedInt32Array())
@@ -43,7 +45,7 @@ func refresh(state: Dictionary, names: PackedStringArray, blink: float, paint: C
 			b.text = "%s   %d bars" % [names[i], n]
 		if state.get("queued", -1) == i and blink < 0.5:
 			bg = c.lightened(0.3)
-		paint.call(b, bg, c)
-		var font := Color(0.05, 0.05, 0.05) if playing else cream
+		Ui.paint(b, bg, c)
+		var font := Color(0.05, 0.05, 0.05) if playing else Ui.CREAM
 		for key in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color"]:
 			b.add_theme_color_override(key, font)

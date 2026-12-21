@@ -3,12 +3,17 @@
 //! Kept apart from `guitar_pal` so that only this small crate compiles against Godot.
 #![allow(clippy::too_many_arguments, reason = "the signal take_event hands GDScript all of a take at once")]
 
+mod import;
+mod reports;
+
+use std::sync::mpsc::{Receiver, TryRecvError};
+
 use godot::classes::{INode, Node};
 use godot::prelude::*;
 use guitar_pal::audio::AudioOptions;
 use guitar_pal::looper::PART_NAMES;
 use guitar_pal::remote::{self, Remote};
-use guitar_pal::{Command, Guitar, KNOBS, LoopAction, LoopStatus, Music, Status, TakeSettings, VoiceStatus};
+use guitar_pal::{Command, Export, Guitar, KNOBS, LoopAction, LoopStatus, TakeSettings};
 
 struct GuitarExtension;
 
@@ -29,13 +34,24 @@ pub struct GuitarNode {
     /// The models' folder while the voice is on; it comes back when the audio is opened again.
     voice: Option<std::path::PathBuf>,
     wake: bool,
+    /// The WAV file being written, until its result comes.
+    exporting: Option<Receiver<guitar_pal::Result<()>>>,
+    imports: import::Imports,
     base: Base<Node>,
 }
 
 #[godot_api]
 impl INode for GuitarNode {
     fn init(base: Base<Node>) -> Self {
-        Self { remote: None, guitar: None, voice: None, wake: false, base }
+        Self {
+            remote: None,
+            guitar: None,
+            voice: None,
+            wake: false,
+            exporting: None,
+            imports: Default::default(),
+            base,
+        }
     }
 
     fn process(&mut self, _delta: f64) {
@@ -44,121 +60,25 @@ impl INode for GuitarNode {
             let params = self.guitar.take().map(|g| g.params());
             self.open(params);
         }
+        self.report_export();
+        self.report_import();
         let Some(guitar) = &self.guitar else { return };
         let (statuses, heard, looped, voiced) =
             (guitar.status(), guitar.music(), guitar.loop_events(), guitar.voice_events());
         for v in voiced {
-            let (kind, text, understood) = match v {
-                VoiceStatus::Downloading => ("downloading", String::new(), false),
-                VoiceStatus::Ready => ("ready", String::new(), false),
-                VoiceStatus::Heard { text, understood } => ("heard", text, understood),
-                VoiceStatus::Failed { message } => ("failed", message, false),
-            };
-            self.signals().voice_event().emit(&GString::from(kind), &GString::from(&text), understood);
+            self.emit_voice(v);
         }
         for status in statuses {
-            let mut s = self.signals();
-            match status {
-                Status::Guard { on } => s.guard().emit(on),
-                Status::Notch { freq, depth_db } => s.notch().emit(freq as f64, depth_db as f64),
-                Status::Released { freq } => s.released().emit(freq as f64),
-                Status::Duck { db } => s.duck().emit(db as f64),
-            }
+            self.emit_status(status);
         }
         for music in heard {
-            let mut s = self.signals();
-            match music {
-                Music::Note { midi, name, cents, .. } => {
-                    s.note().emit(&GString::from(&name), midi as i64, cents as f64)
-                }
-                Music::NoteOff { midi, .. } => s.note_off().emit(midi as i64),
-                Music::Chord { name, .. } => s.chord().emit(&GString::from(&name.unwrap_or_default())),
-                Music::Beat { bpm, .. } => s.beat().emit(bpm as f64),
-                Music::BeatOff { .. } => s.beat_off().emit(),
-                Music::Onset { .. } | Music::Frame { .. } => {}
-            }
+            self.emit_music(music);
         }
-        for e in looped {
+        for event in looped {
             if let Some(remote) = &self.remote {
-                remote.event(&e);
+                remote.event(&event);
             }
-            let mut s = self.signals();
-            let (kind, slot, bars, why) = match e {
-                LoopStatus::CountIn { slot } => ("count_in", slot as i64, 0, ""),
-                LoopStatus::Recording { slot } => ("recording", slot as i64, 0, ""),
-                LoopStatus::Recorded { slot, bars } => ("recorded", slot as i64, bars as i64, ""),
-                LoopStatus::Playing { slot } => ("playing", slot as i64, 0, ""),
-                LoopStatus::Queued { slot } => ("queued", slot as i64, 0, ""),
-                LoopStatus::Stopped => ("stopped", -1, 0, ""),
-                LoopStatus::Cleared { slot } => ("cleared", slot as i64, 0, ""),
-                LoopStatus::Deleted { .. } => continue,
-                LoopStatus::Loaded { slot, bars } => ("loaded", slot as i64, bars as i64, ""),
-                LoopStatus::Tempo { bpm, beats_per_bar } => {
-                    s.tempo_changed().emit(bpm as f64, beats_per_bar as i64);
-                    continue;
-                }
-                LoopStatus::Refused { slot, ref why } => {
-                    s.loop_event().emit(
-                        &GString::from("refused"),
-                        slot.map_or(-1, |s| s as i64),
-                        0,
-                        &GString::from(why),
-                    );
-                    continue;
-                }
-                LoopStatus::Listening | LoopStatus::Cutting => {
-                    let kind = if e == LoopStatus::Listening { "listening" } else { "cutting" };
-                    s.take_event().emit(
-                        &GString::from(kind),
-                        -1,
-                        0,
-                        0.0,
-                        0,
-                        &PackedInt32Array::new(),
-                        &GString::new(),
-                        0,
-                        0,
-                    );
-                    continue;
-                }
-                LoopStatus::Hearing { bars, passes, bpm } => {
-                    let none = PackedInt32Array::new();
-                    s.take_event().emit(
-                        &GString::from("hearing"),
-                        -1,
-                        bars as i64,
-                        bpm as f64,
-                        passes as i64,
-                        &none,
-                        &GString::new(),
-                        0,
-                        0,
-                    );
-                    continue;
-                }
-                LoopStatus::Took { slot, bars, bpm, passes, ref choices, start, available } => {
-                    let choices: PackedInt32Array = choices.iter().map(|&c| c as i32).collect();
-                    let (kind, slot) = (GString::from("took"), slot as i64);
-                    s.take_event().emit(
-                        &kind,
-                        slot,
-                        bars as i64,
-                        bpm as f64,
-                        passes as i64,
-                        &choices,
-                        &GString::new(),
-                        start as i64,
-                        available as i64,
-                    );
-                    continue;
-                }
-                LoopStatus::Missed { ref why } => {
-                    let none = PackedInt32Array::new();
-                    s.take_event().emit(&GString::from("missed"), -1, 0, 0.0, 0, &none, &GString::from(why), 0, 0);
-                    continue;
-                }
-            };
-            s.loop_event().emit(&GString::from(kind), slot, bars, &GString::from(why));
+            self.emit_loop_status(event);
         }
     }
 }
@@ -247,8 +167,8 @@ impl GuitarNode {
     /// No beat any more: nothing struck for 4 s.
     #[signal]
     fn beat_off();
-    /// The looper: count_in, recording, recorded (with `bars`), playing, queued, stopped, cleared or refused
-    /// (with `why`: empty, busy, tempo, slot); `slot` is an index into `slot_names`, -1 for none.
+    /// The looper: count_in, recording, recorded (with `bars`), playing, queued, stopped, cleared, restored
+    /// (by `undo`, with `bars`) or refused (with `why`: empty, busy, tempo, slot); `slot` is an index into `slot_names`, -1 for none.
     #[signal]
     fn loop_event(kind: GString, slot: i64, bars: i64, why: GString);
     #[signal]
@@ -270,6 +190,15 @@ impl GuitarNode {
     /// The voice: downloading, ready, heard (`text`, and whether it held a command) or failed (`text` says why).
     #[signal]
     fn voice_event(kind: GString, text: GString, understood: bool);
+
+    /// The WAV file of `export_part` or `export_song` is written, or `error` says why not.
+    #[signal]
+    fn exported(error: GString);
+
+    /// The song of `import_open` or `import_reopen` is open: `song` holds bpm (0: no beat found), seconds and
+    /// sections, each with name, group, start and end (s) and bars; or `error` says why not.
+    #[signal]
+    fn imported(song: VarDictionary, error: GString);
 
     /// Starts microphone and output; `started` or `failed` follows.
     #[func]
@@ -364,6 +293,13 @@ impl GuitarNode {
         self.send(Command::Retake { slot: slot.max(0) as usize });
     }
 
+    /// Takes back the last deleted part, retake or trim, as long as `loop_state().undo` names a slot; again, and
+    /// the newer loop returns.
+    #[func]
+    fn undo(&mut self) {
+        self.send(Command::Undo);
+    }
+
     /// The other length the last take offered, in bars.
     #[func]
     fn take_length(&mut self, bars: i64) {
@@ -417,9 +353,19 @@ impl GuitarNode {
     /// without the intro.
     #[func]
     fn song(&mut self, parts: PackedInt32Array, endless: bool) {
-        let parts =
-            parts.as_slice().as_chunks::<2>().0.iter().map(|&[s, n]| (s.max(0) as usize, n.max(1) as u32)).collect();
-        self.send(Command::Song { parts, endless });
+        self.send(Command::Song { parts: song_parts(&parts), endless });
+    }
+
+    /// The volume of the part in `slot`: 1 as recorded, at most 2; `loop_state().slot_gain` has it.
+    #[func]
+    fn part_volume(&mut self, slot: i64, gain: f64) {
+        self.send(Command::PartVolume { slot: slot.max(0) as usize, gain: gain as f32 });
+    }
+
+    /// A playing loop fades out over `seconds` on stop; 0 stops at once.
+    #[func]
+    fn stop_fade(&mut self, seconds: f64) {
+        self.send(Command::StopFade { seconds: seconds as f32 });
     }
 
     /// Whether this build understands voice commands.
@@ -456,12 +402,14 @@ impl GuitarNode {
     }
 
     /// running, counting_in, recording / playing / queued (slot or -1), bar, bars, beat, beat_phase,
-    /// switch_in_beats (-1 for none), bpm, beats_per_bar, metronome, slot_bars (bars per slot, 0 = empty).
+    /// switch_in_beats (-1 for none), bpm, beats_per_bar, metronome, slot_bars (bars per slot, 0 = empty),
+    /// slot_gain (volume per slot).
     #[func]
     fn loop_state(&self) -> VarDictionary {
         let st = self.guitar.as_ref().map(Guitar::loop_state).unwrap_or_default();
         let slot = |s: Option<usize>| s.map_or(-1, |s| s as i64);
         let slot_bars: PackedInt32Array = st.slot_bars.iter().map(|&b| b as i32).collect();
+        let slot_gain = PackedFloat32Array::from(st.slot_gain);
         vdict! {
             "running" => st.running,
             "counting_in" => st.counting_in,
@@ -477,7 +425,9 @@ impl GuitarNode {
             "beats_per_bar" => st.beats_per_bar as i64,
             "metronome" => st.metronome,
             "slot_bars" => &slot_bars,
+            "slot_gain" => &slot_gain,
             "song_part" => slot(st.song_part),
+            "undo" => slot(st.undo),
         }
     }
 
@@ -533,6 +483,18 @@ impl GuitarNode {
         self.song_result(self.guitar.as_ref().map(|g| g.load_song(&dir, &name.to_string())))
     }
 
+    /// Writes the part in `slot` to `path` as WAV, dry and exactly its bars; `exported` follows.
+    #[func]
+    fn export_part(&mut self, slot: i64, path: GString) {
+        self.export(Export::Part(slot.max(0) as usize), path);
+    }
+
+    /// Writes `parts` (slot, times, slot, times, ...) with the effects to `path` as WAV; `exported` follows.
+    #[func]
+    fn export_song(&mut self, parts: PackedInt32Array, path: GString) {
+        self.export(Export::Song(song_parts(&parts)), path);
+    }
+
     /// The delay the app adds between microphone and output, in ms (the devices add their own).
     #[func]
     fn buffer_ms(&self) -> f64 {
@@ -540,7 +502,41 @@ impl GuitarNode {
     }
 }
 
+/// What the thread behind `pending` came to, once; an error when it ended without a word.
+pub(crate) fn take_result<T>(pending: &mut Option<Receiver<guitar_pal::Result<T>>>) -> Option<guitar_pal::Result<T>> {
+    let result = match pending.as_ref()?.try_recv() {
+        Err(TryRecvError::Empty) => return None,
+        Err(TryRecvError::Disconnected) => Err(guitar_pal::Error::Song("something went wrong with this file".into())),
+        Ok(result) => result,
+    };
+    *pending = None;
+    Some(result)
+}
+
+/// (slot, times) of slot, times, slot, times, ...
+fn song_parts(flat: &PackedInt32Array) -> Vec<(usize, u32)> {
+    flat.as_slice().as_chunks::<2>().0.iter().map(|&[s, n]| (s.max(0) as usize, n.max(1) as u32)).collect()
+}
+
 impl GuitarNode {
+    fn export(&mut self, what: Export, path: GString) {
+        let error = match &self.guitar {
+            None => "the audio is not running",
+            Some(_) if self.exporting.is_some() => "another file is still being written",
+            Some(g) => {
+                self.exporting = Some(g.export_wav(what, path.to_string().into()));
+                return;
+            }
+        };
+        self.signals().exported().emit(&GString::from(error));
+    }
+
+    fn report_export(&mut self) {
+        let Some(result) = take_result(&mut self.exporting) else { return };
+        let error = result.err().map(|e| GString::from(&e.to_string())).unwrap_or_default();
+        self.signals().exported().emit(&error);
+    }
+
     fn send(&self, cmd: Command) {
         self.report(self.guitar.as_ref().map(|g| g.send(&cmd)));
     }

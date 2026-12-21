@@ -4,18 +4,21 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use fx::Params;
+use fx::backing::{BackingCommand, BackingSnapshot};
 use fx::clock::BarClock;
 use fx::display::Display;
 use fx::looper::{LoopSnapshot, SLOTS};
 
 use crate::audio::{Audio, AudioOptions, MicSource};
+use crate::backing::BackingDesk;
 use crate::control::{Command, Control, Status, VoiceStatus};
 #[cfg(feature = "voice")]
 use crate::downloader::Progress;
+use crate::export::{Export, LoopCopy, Recording};
 use crate::guard::Guard;
 use crate::listen::Listen;
 use crate::looper::{Desk, LoopAction, LoopStatus, Reporter};
@@ -60,6 +63,7 @@ pub struct Guitar {
     voice: Option<Voice>,
     control: Control,
     pub(crate) desk: Arc<Mutex<Desk>>,
+    backing: Mutex<BackingDesk>,
     params: Arc<Params>,
     display_rx: rtrb::Consumer<f32>,
     mic_display: Display,
@@ -85,7 +89,16 @@ impl Guitar {
         let (tap, analysis) = rtrb::RingBuffer::new(opts.sample_rate as usize * TAP_SECONDS);
         let (listen_tap, listening) = rtrb::RingBuffer::new(opts.sample_rate as usize * TAP_SECONDS);
         let (display_tx, display_rx) = rtrb::RingBuffer::new(2 * (opts.sample_rate as f32 * DISPLAY_SECONDS) as usize);
-        let audio = Audio::start_with_looper(opts, params.clone(), tap, listen_tap, display_tx, Some(loop_audio))?;
+        let (backing, backing_audio) = BackingDesk::new();
+        let audio = Audio::start_with_backing(
+            opts,
+            params.clone(),
+            tap,
+            listen_tap,
+            display_tx,
+            Some(loop_audio),
+            Some(backing_audio),
+        )?;
         if let Some(state) = audio.loop_state.clone() {
             desk.lock().unwrap_or_else(|e| e.into_inner()).attach(audio.sample_rate as f32, state);
         }
@@ -105,6 +118,7 @@ impl Guitar {
             voice: None,
             control,
             desk,
+            backing: Mutex::new(backing),
             params,
             display_rx,
             mic_display: Display::new(rate),
@@ -194,7 +208,8 @@ impl Guitar {
         for slot in full {
             let (pcm, frames, _) = Self::export(&self.desk, slot)?;
             audio.push((pcm, frames as usize));
-            loops.push(SavedLoop { slot, bars: st.slot_bars[slot], file: song::file_name(slot, &names[slot]) });
+            let file = song::file_name(slot, &names[slot]);
+            loops.push(SavedLoop { slot, bars: st.slot_bars[slot], file, gain: st.slot_gain[slot] });
         }
         let song = Song {
             bpm: st.bpm,
@@ -222,7 +237,7 @@ impl Guitar {
                 pcm = song::resample(&pcm, from, rate);
             }
             pcm.resize(pcm.len().max(2 * l.bars as usize * bar), 0.0);
-            loops.push((l.slot, pcm.into_boxed_slice(), l.bars));
+            loops.push((l.slot, pcm.into_boxed_slice(), l.bars, l.gain));
         }
         let mut desk = self.desk();
         if !desk.set_names(names) {
@@ -230,10 +245,51 @@ impl Guitar {
         }
         desk.act(LoopAction::Reset, None).map_err(Error::Song)?;
         desk.tempo(song.bpm, song.beats_per_bar).map_err(Error::Song)?;
-        for (slot, audio, bars) in loops {
+        for (slot, audio, bars, gain) in loops {
             desk.load(slot, audio, bars).map_err(Error::Song)?;
+            desk.volume(slot, gain).map_err(Error::Song)?;
         }
         Ok(())
+    }
+
+    /// Writes a part or the song to `path` as WAV, on a thread of its own: the result comes when it is done.
+    pub fn export_wav(&self, what: Export, path: PathBuf) -> mpsc::Receiver<Result<()>> {
+        let (done, result) = mpsc::channel();
+        let (desk, params, rate) = (self.desk.clone(), self.params(), self.audio.sample_rate);
+        let state = self.audio.loop_state.clone().unwrap_or_default();
+        let revisions: [u64; SLOTS] = std::array::from_fn(|s| state.slot_revision[s].load(Ordering::Relaxed));
+        let st = state.snapshot();
+        std::thread::spawn(move || {
+            let copy = |slot: usize| {
+                let bars = st.slot_bars.get(slot).copied().unwrap_or(0);
+                if bars == 0 {
+                    return Err(Error::Song(format!("slot {} is empty", slot + 1)));
+                }
+                let (pcm, frames, revision) = Self::export(&desk, slot)?;
+                let now = state.snapshot();
+                let same_grid = (now.bpm, now.beats_per_bar) == (st.bpm, st.beats_per_bar);
+                if revision != revisions[slot] || now.slot_bars[slot] != bars || !same_grid {
+                    return Err(Error::Song("a part changed meanwhile, please export again".into()));
+                }
+                Ok(LoopCopy { slot, audio: pcm[..2 * frames as usize].into(), bars, gain: st.slot_gain[slot] })
+            };
+            let loops: Result<Vec<LoopCopy>> = what.slots().into_iter().map(copy).collect();
+            let written = loops.and_then(|loops| {
+                Recording { rate, bpm: st.bpm, beats_per_bar: st.beats_per_bar, loops }.write(&what, &params, &path)
+            });
+            let _ = done.send(written);
+        });
+        result
+    }
+
+    /// Plays a finished song beside the loops, see `fx::backing`.
+    pub fn backing(&self, command: BackingCommand) -> Result<()> {
+        self.backing.lock().unwrap_or_else(|e| e.into_inner()).send(command)
+    }
+
+    /// Where that song is now, for every UI frame.
+    pub fn backing_state(&self) -> BackingSnapshot {
+        self.backing.lock().unwrap_or_else(|e| e.into_inner()).state()
     }
 
     /// A copy of the loop, its frame count, and the slot revision of the copied audio.

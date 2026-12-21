@@ -164,6 +164,11 @@ impl Smoothed {
         self.value += (target - self.value) * self.coef;
         self.value
     }
+
+    /// Goes to `value` at once.
+    pub fn reset(&mut self, value: f32) {
+        self.value = value;
+    }
 }
 
 pub(crate) fn db_to_gain(db: f32) -> f32 {

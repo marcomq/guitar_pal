@@ -13,6 +13,9 @@
 //! downloader the voice models, fetched once and checked by sha256
 //! take       the record button: listen, find the loop (fx::repeat), cut it, play it on in time
 //! song       songs on disk: a folder with song.json and one WAV per loop
+//! export     a part or the whole song as a WAV file, rendered faster than it plays
+//! import     a finished song from a WAV or MP3 file: its sections, kept whole or turned into parts
+//! backing    plays such a song beside the loops: commands to the audio thread, old songs back
 //! music      the mq-bridge middleware `music`: audio chunks → notes, chords, beats on [music.events]
 //! ```
 //!
@@ -21,12 +24,15 @@
 //! emulated device for tests (`audio::memory`) takes the microphone from a topic and plays onto one.
 
 pub mod audio;
+mod backing;
 pub mod control;
 pub mod daw;
 #[cfg(feature = "voice")]
 pub mod downloader;
 mod engine;
+mod export;
 mod guard;
+pub mod import;
 mod listen;
 pub mod looper;
 pub mod music;
@@ -43,8 +49,11 @@ pub mod voice;
 pub use audio::MicSource;
 pub use control::{Command, Status, VoiceStatus};
 pub use engine::{Guitar, Info};
+pub use export::Export;
 pub use fx::Params;
+pub use fx::backing::{BackingCommand, BackingSnapshot};
 pub use fx::params::KNOBS;
+pub use import::{Import, Part, Sheet};
 pub use looper::{LoopAction, LoopStatus};
 pub use music::Music;
 pub use take::TakeSettings;

@@ -196,64 +196,13 @@ impl Shared {
             Operation::Data(offset) => {
                 self.incoming.lock().unwrap().as_mut().ok_or_else(|| anyhow!("No transfer"))?.append(offset, bytes)?
             }
-            Operation::Commit => {
-                let incoming = self.incoming.lock().unwrap().take().ok_or_else(|| anyhow!("No transfer"))?;
-                let previous = {
-                    let received = self.received.lock().unwrap();
-                    ensure!(peer_epoch == Some(received.0), "Pairing changed during transfer");
-                    received.1[incoming.source()].clone()
-                };
-                let part = incoming.finish(&*self.desk()?, previous.as_ref())?;
-                let destination = part.destination;
-                let source = part.source;
-                let mut received = self.received.lock().unwrap();
-                ensure!(peer_epoch == Some(received.0), "Pairing changed during transfer");
-                received.1[source] = Some(part);
-                return Ok(serde_json::to_vec(&destination)?);
+            Operation::Commit => return self.commit(peer_epoch),
+            Operation::DeletePhonePart(slot) => self.delete_phone_part(slot, peer_epoch)?,
+            Operation::Play(slot) => self.play_slot(slot)?,
+            Operation::PlayPhonePart(slot) => {
+                return Ok(serde_json::to_vec(&self.play_phone_part(slot, peer_epoch)?)?);
             }
-            Operation::DeletePhonePart(slot) => {
-                let desk = self.desk()?;
-                let mut desk = desk.lock().unwrap();
-                let mut received = self.received.lock().unwrap();
-                ensure!(slot < SLOTS, "Invalid phone slot");
-                ensure!(peer_epoch == Some(received.0), "Pairing changed");
-                if let Some(part) = received.1[slot].as_ref().filter(|part| part.matches(&desk)) {
-                    desk.command(LoopCommand::ClearReceived { slot: part.destination, revision: part.revision() })
-                        .map_err(anyhow::Error::msg)?;
-                }
-                received.1[slot] = None;
-            }
-            Operation::Play(slot) => {
-                let d = self.desk()?;
-                let mut d = d.lock().unwrap();
-                ensure!(slot < SLOTS, "Invalid slot");
-                let (_, state) = d.attached().ok_or_else(|| anyhow!("Start the Mac looper first"))?;
-                ensure!(state.snapshot().slot_bars[slot] > 0, "Mac slot {} is empty", slot + 1);
-                let name = d.slots().names()[slot].clone();
-                d.act(LoopAction::Play, Some(&name)).map_err(anyhow::Error::msg)?;
-            }
-            Operation::PlayPhonePart(slot) | Operation::RenamePhonePart { slot, .. } => {
-                let desk = self.desk()?;
-                let mut desk = desk.lock().unwrap();
-                let mut received = self.received.lock().unwrap();
-                ensure!(slot < SLOTS, "Invalid phone slot");
-                ensure!(peer_epoch == Some(received.0), "Pairing changed");
-                let bars = desk.attached().ok_or_else(|| anyhow!("Audio stopped"))?.1.snapshot().slot_bars;
-                let part = received.1[slot].as_mut().filter(|part| bars[part.destination] > 0 && part.matches(&desk));
-                let Some(part) = part else {
-                    if matches!(op, Operation::PlayPhonePart(_)) {
-                        return Ok(serde_json::to_vec(&false)?);
-                    }
-                    return Ok(vec![]);
-                };
-                if let Operation::RenamePhonePart { name, .. } = op {
-                    ensure!(name.len() <= 256, "Part name is too long");
-                    part.name = desk.name_part(part.destination, &name, &bars).map_err(anyhow::Error::msg)?;
-                } else {
-                    desk.act(LoopAction::Play, Some(&part.name)).map_err(anyhow::Error::msg)?;
-                    return Ok(serde_json::to_vec(&true)?);
-                }
-            }
+            Operation::RenamePhonePart { slot, name } => self.rename_phone_part(slot, &name, peer_epoch)?,
             Operation::Stop => {
                 // A late Commit must not start playback again after a stop.
                 self.incoming.lock().unwrap().take();
@@ -261,6 +210,77 @@ impl Shared {
             }
         }
         Ok(vec![])
+    }
+    /// The whole part is here: hands it to the looper; the reply is the slot it went to.
+    fn commit(&self, peer_epoch: Option<u64>) -> Result<Vec<u8>> {
+        let incoming = self.incoming.lock().unwrap().take().ok_or_else(|| anyhow!("No transfer"))?;
+        let previous = {
+            let received = self.received.lock().unwrap();
+            ensure!(peer_epoch == Some(received.0), "Pairing changed during transfer");
+            received.1[incoming.source()].clone()
+        };
+        let part = incoming.finish(&*self.desk()?, previous.as_ref())?;
+        let (source, destination) = (part.source, part.destination);
+        let mut received = self.received.lock().unwrap();
+        ensure!(peer_epoch == Some(received.0), "Pairing changed during transfer");
+        received.1[source] = Some(part);
+        Ok(serde_json::to_vec(&destination)?)
+    }
+    fn play_slot(&self, slot: usize) -> Result<()> {
+        let desk = self.desk()?;
+        let mut desk = desk.lock().unwrap();
+        ensure!(slot < SLOTS, "Invalid slot");
+        let (_, state) = desk.attached().ok_or_else(|| anyhow!("Start the Mac looper first"))?;
+        ensure!(state.snapshot().slot_bars[slot] > 0, "Mac slot {} is empty", slot + 1);
+        let name = desk.slots().names()[slot].clone();
+        desk.act(LoopAction::Play, Some(&name)).map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
+    fn delete_phone_part(&self, slot: usize, peer_epoch: Option<u64>) -> Result<()> {
+        let desk = self.desk()?;
+        let mut desk = desk.lock().unwrap();
+        let mut received = self.received.lock().unwrap();
+        ensure!(slot < SLOTS, "Invalid phone slot");
+        ensure!(peer_epoch == Some(received.0), "Pairing changed");
+        if let Some(part) = received.1[slot].as_ref().filter(|part| part.matches(&desk)) {
+            desk.command(LoopCommand::ClearReceived { slot: part.destination, revision: part.revision() })
+                .map_err(anyhow::Error::msg)?;
+        }
+        received.1[slot] = None;
+        Ok(())
+    }
+    /// `false` when the phone's part is no longer in the looper as it was sent.
+    fn play_phone_part(&self, slot: usize, peer_epoch: Option<u64>) -> Result<bool> {
+        self.with_phone_part(slot, peer_epoch, |desk, part, _| {
+            desk.act(LoopAction::Play, Some(&part.name)).map_err(anyhow::Error::msg)?;
+            Ok(())
+        })
+    }
+    fn rename_phone_part(&self, slot: usize, name: &str, peer_epoch: Option<u64>) -> Result<()> {
+        self.with_phone_part(slot, peer_epoch, |desk, part, bars| {
+            ensure!(name.len() <= 256, "Part name is too long");
+            part.name = desk.name_part(part.destination, name, bars).map_err(anyhow::Error::msg)?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+    /// Runs `f` on the part the phone sent from its `slot`; `false` when it is gone or changed since.
+    fn with_phone_part(
+        &self,
+        slot: usize,
+        peer_epoch: Option<u64>,
+        f: impl FnOnce(&mut Desk, &mut Received, &[u32; SLOTS]) -> Result<()>,
+    ) -> Result<bool> {
+        let desk = self.desk()?;
+        let mut desk = desk.lock().unwrap();
+        let mut received = self.received.lock().unwrap();
+        ensure!(slot < SLOTS, "Invalid phone slot");
+        ensure!(peer_epoch == Some(received.0), "Pairing changed");
+        let bars = desk.attached().ok_or_else(|| anyhow!("Audio stopped"))?.1.snapshot().slot_bars;
+        let part = received.1[slot].as_mut().filter(|part| bars[part.destination] > 0 && part.matches(&desk));
+        let Some(part) = part else { return Ok(false) };
+        f(&mut desk, part, &bars)?;
+        Ok(true)
     }
     fn align(&self, status: &Snapshot, rtt: Duration) {
         let Some((bpm, meter, beat)) = status.grid else {

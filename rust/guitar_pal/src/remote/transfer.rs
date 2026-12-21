@@ -3,7 +3,7 @@ use crate::{Guitar, looper::Desk, song};
 use anyhow::{Result, anyhow, ensure};
 use fx::{
     clock::BarClock,
-    looper::{LoopCommand, LoopState, MAX_BARS, MAX_SLOT_S, SLOTS, seam_frames},
+    looper::{LoopCommand, LoopState, MAX_BARS, MAX_GAIN, MAX_SLOT_S, SLOTS, seam_frames},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, Weak, atomic::Ordering::Relaxed};
@@ -20,6 +20,9 @@ pub(super) struct Header {
     pub bpm: f32,
     pub meter: u32,
     pub bytes: usize,
+    /// The part's volume; older versions send none.
+    #[serde(default = "song::as_recorded")]
+    pub gain: f32,
 }
 
 #[derive(Clone)]
@@ -76,6 +79,7 @@ impl Header {
                 && (8000..=192000).contains(&self.rate)
                 && (1..=16).contains(&self.meter)
                 && (30.0..=300.0).contains(&self.bpm)
+                && (0.0..=MAX_GAIN).contains(&self.gain)
                 && (1..=MAX_BARS).contains(&(self.bars as u64))
                 && !self.name.trim().is_empty()
                 && self.name.len() <= 256,
@@ -126,6 +130,7 @@ pub(super) fn export(desk: &Mutex<Desk>, slot: usize) -> Result<(Header, Vec<u8>
         bpm: state.bpm,
         meter: state.beats_per_bar,
         bytes: frames as usize * 8,
+        gain: state.slot_gain[slot],
     };
     header.validate()?;
     let data = pcm[..frames as usize * 2].iter().flat_map(|f| f.to_le_bytes()).collect();
@@ -208,6 +213,7 @@ impl Incoming {
                 && version.matches(&d, destination)
             {
                 let name = d.name_part(destination, &h.name, &bars).map_err(anyhow::Error::msg)?;
+                d.volume(destination, h.gain).map_err(anyhow::Error::msg)?;
                 return Ok(Received { source: h.slot, destination, name, version });
             }
         }
@@ -240,6 +246,7 @@ fn transfer_resamples_checks_chunks_and_preserves_existing_loops() -> Result<()>
         meter: 4,
         bars: 1,
         bytes: bytes.len(),
+        gain: 0.5,
     };
     let mut broken = Incoming::new(header.clone())?;
     assert!(broken.append(8, &bytes[..8]).is_err());
@@ -259,14 +266,17 @@ fn transfer_resamples_checks_chunks_and_preserves_existing_loops() -> Result<()>
                     let mut l = [0.; 2048];
                     looper.process(&mut l, &mut [0.; 2048], &mut io);
                     assert!(l.iter().any(|s| s.abs() > 0.1));
-                    return;
+                    // The volume comes last.
+                    if looper.state().snapshot().slot_gain[0] == 0.5 {
+                        return;
+                    }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         });
         receive()
     })?;
-    assert_eq!(state.snapshot().playing, Some(0));
+    assert_eq!((state.snapshot().playing, state.snapshot().slot_gain[0]), (Some(0), 0.5));
     assert_eq!(desk.lock().unwrap().slots().find("Verse"), Some(0));
     Ok(())
 }
@@ -290,6 +300,7 @@ fn a_replacement_song_keeps_its_names_when_the_transfer_finishes() -> Result<()>
         bpm: 120.,
         meter: 1,
         bytes: frames * 8,
+        gain: 1.0,
     })?;
     incoming.append(0, &vec![0; frames * 8])?;
     std::thread::scope(|scope| -> Result<()> {

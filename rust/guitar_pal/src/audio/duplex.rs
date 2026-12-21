@@ -17,6 +17,7 @@ use fx::looper::LoopState;
 use super::devices::{self, MicSource};
 use super::memory::Emulated;
 use super::process::{MAX_FRAMES, Process};
+use crate::backing::BackingAudio;
 use crate::looper::LoopAudio;
 use crate::{Error, Result};
 
@@ -116,14 +117,27 @@ impl Audio {
     pub fn start_with_looper(
         opts: AudioOptions,
         params: Arc<Params>,
+        tap: rtrb::Producer<f32>,
+        listen: rtrb::Producer<f32>,
+        display: rtrb::Producer<f32>,
+        looper: Option<LoopAudio>,
+    ) -> Result<Self> {
+        Self::start_with_backing(opts, params, tap, listen, display, looper, None)
+    }
+
+    /// As `start_with_looper`, with a finished song to play along with on top of everything.
+    pub fn start_with_backing(
+        opts: AudioOptions,
+        params: Arc<Params>,
         mut tap: rtrb::Producer<f32>,
         mut listen: rtrb::Producer<f32>,
         display: rtrb::Producer<f32>,
         looper: Option<LoopAudio>,
+        backing: Option<BackingAudio>,
     ) -> Result<Self> {
         if opts.emulated {
             let stats = Arc::new(Stats::default());
-            let process = Process::new(opts.sample_rate, params, display, looper);
+            let process = Process::new(opts.sample_rate, params, display, looper, backing);
             let loop_state = process.loop_state();
             let emulated = Emulated::start(process, tap, listen, stats.clone());
             return Ok(Self {
@@ -177,7 +191,7 @@ impl Audio {
         let mic_name = desc.map_or_else(|| "?".into(), |d| d.name().to_string());
 
         let out_ch = 2usize;
-        let mut process = Process::new(rate, params, display, looper);
+        let mut process = Process::new(rate, params, display, looper, backing);
         let loop_state = process.loop_state();
         let mut mic = vec![0.0f32; MAX_FRAMES];
         let mut mic_last = 0.0f32;

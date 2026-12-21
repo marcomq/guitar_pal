@@ -16,6 +16,10 @@ const DEFAULTS := {
 	"monitor": false,
 	"endless": false,
 	"metronome": false,
+	"fade_out": false,
+	"pedal_record": KEY_PAGEDOWN,
+	"pedal_play": KEY_PAGEUP,
+	"pedal_next": KEY_RIGHT,
 }
 
 static func restore(settings: Dictionary, knobs: Dictionary) -> void:

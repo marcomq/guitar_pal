@@ -54,6 +54,73 @@ fn uploaded_part(s: &Shared, peer: &str, slot: usize) -> bool {
         && uploaded.1.get(slot).and_then(Option::as_ref).is_some_and(|version| version.matches(&desk, slot))
 }
 
+/// Notes which version of `slot` the Mac has now, unless another one was paired meanwhile.
+fn set_uploaded(s: &Shared, peer: &str, slot: usize, version: Option<PartVersion>) {
+    let mut uploaded = s.uploaded.lock().unwrap();
+    if uploaded.0.as_deref() == Some(peer) {
+        uploaded.1[slot] = version;
+    }
+}
+
+async fn sync_session(s: &Shared, client: &Client) -> Result<()> {
+    let (can_sync, slots) = {
+        let view = s.view.lock().unwrap();
+        (view.status.session_sync, view.status.slots)
+    };
+    anyhow::ensure!(can_sync, "Update Guitar Pal on the Mac to enable session sync");
+    s.message("Syncing current sessions…");
+    if let Err(error) = super::sync::exchange(s, client, slots).await {
+        let _ = client.call(Operation::SyncCancel, &[]).await;
+        return Err(error.context("Session sync incomplete"));
+    }
+    s.message("Session copies are available under Songs");
+    Ok(())
+}
+
+/// Uploads the part in `slot`; the Mac plays it as soon as it is there.
+async fn send_part(
+    s: &Shared,
+    client: &Client,
+    peer: &str,
+    slot: usize,
+    generation: u64,
+    stopped: &AtomicU64,
+) -> Result<()> {
+    if let Some(version) = upload(s, client, slot, generation, stopped).await? {
+        set_uploaded(s, peer, slot, Some(version));
+    }
+    Ok(())
+}
+
+/// Plays the Mac's copy of the part; uploads it first when that one is missing or older.
+async fn play_part(
+    s: &Shared,
+    client: &Client,
+    peer: &str,
+    slot: usize,
+    generation: u64,
+    stopped: &AtomicU64,
+) -> Result<()> {
+    if uploaded_part(s, peer, slot) {
+        let reply = client.call(Operation::PlayPhonePart(slot), &[]).await?;
+        anyhow::ensure!(!reply.is_empty(), "Restart the Mac with the updated Guitar Pal to play this phone part");
+        if serde_json::from_slice::<bool>(&reply)? {
+            return Ok(());
+        }
+    }
+    send_part(s, client, peer, slot, generation, stopped).await
+}
+
+async fn delete_part(s: &Shared, client: &Client, peer: &str, slot: usize) -> Result<()> {
+    anyhow::ensure!(
+        s.view.lock().unwrap().status.delete_phone_part,
+        "Update Guitar Pal on the Mac to sync deleted parts"
+    );
+    client.call(Operation::DeletePhonePart(slot), &[]).await?;
+    set_uploaded(s, peer, slot, None);
+    Ok(())
+}
+
 async fn session(s: &Shared, client: &Client, rx: &mut mpsc::Receiver<Action>, peer: &str) -> Result<()> {
     let (tx, mut uploads) = mpsc::channel(SLOTS);
     let stopped = AtomicU64::new(0);
@@ -110,63 +177,17 @@ async fn session(s: &Shared, client: &Client, rx: &mut mpsc::Receiver<Action>, p
     let transfers = async {
         while let Some((action, generation)) = uploads.recv().await {
             let result = match action {
-                Action::SyncSession => {
-                    if s.view.lock().unwrap().status.session_sync {
-                        s.message("Syncing current sessions…");
-                        let slots = s.view.lock().unwrap().status.slots;
-                        match super::sync::exchange(s, client, slots).await {
-                            Ok(()) => {
-                                s.message("Session copies are available under Songs");
-                                Ok(())
-                            }
-                            Err(error) => {
-                                let _ = client.call(Operation::SyncCancel, &[]).await;
-                                Err(error.context("Session sync incomplete"))
-                            }
-                        }
-                    } else {
-                        Err(anyhow::anyhow!("Update Guitar Pal on the Mac to enable session sync"))
-                    }
+                Action::SyncSession => sync_session(s, client).await,
+                Action::Send(slot) if generation == stopped.load(Relaxed) => {
+                    send_part(s, client, peer, slot, generation, &stopped).await
                 }
-                Action::Send(slot) | Action::PlayPhonePart(slot) if generation == stopped.load(Relaxed) => {
-                    async {
-                        if matches!(action, Action::PlayPhonePart(_)) && uploaded_part(s, peer, slot) {
-                            let reply = client.call(Operation::PlayPhonePart(slot), &[]).await?;
-                            if reply.is_empty() {
-                                anyhow::bail!("Restart the Mac with the updated Guitar Pal to play this phone part");
-                            }
-                            if serde_json::from_slice::<bool>(&reply)? {
-                                return Ok(());
-                            }
-                        }
-                        if let Some(version) = upload(s, client, slot, generation, &stopped).await? {
-                            let mut uploaded = s.uploaded.lock().unwrap();
-                            if uploaded.0.as_deref() == Some(peer) {
-                                uploaded.1[slot] = Some(version);
-                            }
-                        }
-                        Ok(())
-                    }
-                    .await
+                Action::PlayPhonePart(slot) if generation == stopped.load(Relaxed) => {
+                    play_part(s, client, peer, slot, generation, &stopped).await
                 }
                 Action::Rename { slot, name } if uploaded_part(s, peer, slot) => {
                     client.call(Operation::RenamePhonePart { slot, name }, &[]).await.map(|_| ())
                 }
-                Action::Delete(slot) => {
-                    async {
-                        anyhow::ensure!(
-                            s.view.lock().unwrap().status.delete_phone_part,
-                            "Update Guitar Pal on the Mac to sync deleted parts"
-                        );
-                        client.call(Operation::DeletePhonePart(slot), &[]).await?;
-                        let mut uploaded = s.uploaded.lock().unwrap();
-                        if uploaded.0.as_deref() == Some(peer) {
-                            uploaded.1[slot] = None;
-                        }
-                        Ok(())
-                    }
-                    .await
-                }
+                Action::Delete(slot) => delete_part(s, client, peer, slot).await,
                 _ => continue,
             };
             if let Err(e) = result {

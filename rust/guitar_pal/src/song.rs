@@ -32,6 +32,13 @@ pub struct SavedLoop {
     pub slot: usize,
     pub bars: u32,
     pub file: String,
+    /// The part's volume, 1 as recorded; songs saved before 2026-12-21 have none.
+    #[serde(default = "as_recorded")]
+    pub gain: f32,
+}
+
+pub(crate) fn as_recorded() -> f32 {
+    1.0
 }
 
 /// The songs saved in `dir`, sorted by name.
@@ -123,15 +130,15 @@ pub fn resample(stereo: &[f32], from: u32, to: u32) -> Vec<f32> {
     v
 }
 
-fn err(message: impl Into<String>) -> Error {
+pub(crate) fn err(message: impl Into<String>) -> Error {
     Error::Song(message.into())
 }
 
-fn io(e: std::io::Error) -> Error {
+pub(crate) fn io(e: std::io::Error) -> Error {
     err(e.to_string())
 }
 
-fn wav(e: hound::Error) -> Error {
+pub(crate) fn wav(e: hound::Error) -> Error {
     err(e.to_string())
 }
 
@@ -160,6 +167,12 @@ mod tests {
     }
 
     #[test]
+    fn a_song_from_before_volumes_plays_as_recorded() {
+        let old: SavedLoop = serde_json::from_str(r#"{"slot":1,"bars":2,"file":"2 Verse.wav"}"#).unwrap();
+        assert_eq!(old.gain, 1.0);
+    }
+
+    #[test]
     fn a_song_is_written_and_read_back() {
         let dir = std::env::temp_dir().join(format!("guitar_pal_songs_{}", std::process::id()));
         let song = Song {
@@ -167,7 +180,7 @@ mod tests {
             beats_per_bar: 3,
             rate: 8_000,
             names: crate::looper::DEFAULT_NAMES.map(String::from).to_vec(),
-            loops: vec![SavedLoop { slot: 1, bars: 2, file: file_name(1, "Verse") }],
+            loops: vec![SavedLoop { slot: 1, bars: 2, file: file_name(1, "Verse"), gain: 0.5 }],
         };
         let pcm: Vec<f32> = (0..200).map(|i| i as f32 / 200.0).collect();
         let at = folder(&dir, "Test").unwrap();

@@ -136,7 +136,7 @@ impl Copy {
         let file = song::file_name(header.slot, &header.name);
         song::write_wav(&self.staging.join(&file), header.rate, &pcm)?;
         song.names[header.slot] = header.name;
-        song.loops.push(SavedLoop { slot: header.slot, bars: header.bars, file });
+        song.loops.push(SavedLoop { slot: header.slot, bars: header.bars, file, gain: header.gain });
         Ok(())
     }
 

@@ -14,12 +14,15 @@
 //! rhythm    onsets (spectral flux), tempo and beat phase
 //! clock     the bar grid: sample position ↔ bar, beat and phase at a set tempo and meter
 //! repeat    finds the loop in a take: period, start, bars and tempo, or whole bars of one pass
+//! structure the sections of a finished song: beats, bars, and which part is verse, chorus or bridge
+//! backing   a finished song to play along with: from any section, or one section over and over
 //! looper    named loops on the bar grid: count-in, record, play, switch on a bar line or at the loop end
 //! ```
 //!
 //! `Chain::process` and `Looper::process` run on the audio thread: it never allocates, locks or blocks. `howl` and `listen` run beside
 //! it, on threads of their own, `display` on the UI thread.
 
+pub mod backing;
 pub mod chain;
 pub mod chord;
 pub mod clock;
@@ -36,6 +39,7 @@ pub mod pitch;
 pub mod repeat;
 pub mod reverb;
 pub mod rhythm;
+pub mod structure;
 
 pub use chain::Chain;
 pub use params::Params;

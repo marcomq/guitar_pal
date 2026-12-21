@@ -1,7 +1,7 @@
 extends Control
 ## A block just above the pedal, beside the flower and never over it: the song as a chain of parts, the note,
 ## chord and tempo with the beats of the bar, and on the right a small circle of fifths (the note sounding, the
-## chord's tones) ringed by the progress of the part playing. main.gd fills the fields every frame.
+## chord's tones) ringed by the progress of the part playing. What is played comes from `listen`, the rest from main.gd every frame.
 
 const FIFTHS := ["C", "G", "D", "A", "E", "B", "F♯", "D♭", "A♭", "E♭", "B♭", "F"]
 const LETTERS := ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
@@ -26,6 +26,8 @@ var note_text := ""
 var cents := 0.0
 var chord := ""
 var bpm := 0.0
+## 1 on a beat heard, falling to 0 until the next.
+var pulse := 0.0
 var loop: Dictionary = {}
 ## The song as [name, colour]; `song_at` the part playing, -1 for none.
 var song: Array = []
@@ -36,7 +38,26 @@ var _chord_root := -1
 var _last_note := ""
 
 
-func set_chord(name: String) -> void:
+func listen(guitar: Node) -> void:
+	guitar.note.connect(func(name: String, midi: int, off: float) -> void:
+		note_text = name
+		note_pc = midi % 12
+		cents = off)
+	guitar.note_off.connect(func(_midi: int) -> void:
+		note_text = ""
+		note_pc = -1)
+	guitar.chord.connect(_set_chord)
+	guitar.beat.connect(func(tempo: float) -> void:
+		bpm = tempo
+		pulse = 1.0)
+	guitar.beat_off.connect(func() -> void: bpm = 0.0)
+
+
+func _process(delta: float) -> void:
+	pulse = lerpf(pulse, 0.0, 1.0 - exp(-delta * 6.0))
+
+
+func _set_chord(name: String) -> void:
 	chord = name
 	_chord_pcs = []
 	_chord_root = -1

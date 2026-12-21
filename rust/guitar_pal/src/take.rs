@@ -186,9 +186,8 @@ impl Worker {
                 self.record_fallback(&st, into)
             }
             None => {
-                if st.playing.is_some() || st.running {
-                    let _ = lock(&self.desk).command(LoopCommand::Stop);
-                }
+                // Also when nothing plays: a loop may still be fading out, and the microphone would hear it.
+                let _ = lock(&self.desk).command(LoopCommand::Stop);
                 self.kept = None;
                 let generation = lock(&self.desk).generation();
                 self.armed = Some(Armed::Listening { from: st.frame, heard_at: Instant::now(), into, generation });
@@ -325,7 +324,7 @@ impl Worker {
             generation,
             edits,
         });
-        self.place_choice(rate, 0);
+        self.place_choice(rate, 0, false);
     }
 
     /// What the take may become: for the first loop the analysis decides the tempo, later ones are whole bars.
@@ -355,14 +354,14 @@ impl Worker {
     fn choose(&mut self, bars: u32) {
         let Some((rate, _)) = self.state() else { return };
         let Some(i) = self.kept.as_ref().and_then(|k| k.choices.iter().position(|c| c.bars == bars)) else { return };
-        self.place_choice(rate, i);
+        self.place_choice(rate, i, true);
     }
 
-    fn place_choice(&mut self, rate: f32, i: usize) {
+    fn place_choice(&mut self, rate: f32, i: usize, adjust: bool) {
         let Some(k) = &self.kept else { return };
         let c = k.choices[i];
         let (start, len) = k.analysis.cut(&k.mono, rate, &c, k.end);
-        self.place(rate, c, start, len);
+        self.place(rate, c, start, len, adjust);
     }
 
     fn trim(&mut self, slot: usize, start: u32, end: u32) {
@@ -383,11 +382,11 @@ impl Worker {
         let bars = end - start;
         let len = bars as usize * bar;
         let start = k.analysis.start + start as usize * bar;
-        self.place(rate, Choice { len, bars, bpm }, start, len.min(k.end.saturating_sub(start)));
+        self.place(rate, Choice { len, bars, bpm }, start, len.min(k.end.saturating_sub(start)), true);
     }
 
-    /// Plays the selected range while keeping the original audio for further adjustments.
-    fn place(&mut self, rate: f32, c: Choice, start: usize, len: usize) {
+    /// Plays the selected range while keeping the original audio for further adjustments; `adjust` for those.
+    fn place(&mut self, rate: f32, c: Choice, start: usize, len: usize, adjust: bool) {
         let Some(k) = &mut self.kept else { return };
         let bpm = c.bpm;
         let bar = BarClock::new(rate, bpm, k.beats_per_bar).samples_per_bar() as usize;
@@ -399,18 +398,15 @@ impl Worker {
         let body = len.min(frames);
         let seam = seam_frames(rate) as usize;
         let mut audio = vec![0.0; 2 * (frames + seam)];
-        let mut copy = |to: usize, from: usize, n: usize| {
-            let n = (k.stereo.len() / 2).saturating_sub(from).min(n);
-            audio[2 * to..2 * (to + n)].copy_from_slice(&k.stereo[2 * from..2 * (from + n)]);
-        };
-        copy(0, start, body);
-        copy(frames, start + body, seam);
+        copy_frames(&mut audio[..2 * body], &k.stereo, start);
+        copy_frames(&mut audio[2 * frames..], &k.stereo, start + body);
         let place = LoopCommand::Place {
             slot: k.slot,
             audio: audio.into(),
             bars: c.bars,
             tempo: k.first.then_some((bpm, k.beats_per_bar)),
             anchor: k.from + start as u64,
+            adjust,
         };
         let (slot, passes, generation) = (k.slot, k.analysis.passes, k.generation);
         let choices = k.choices.iter().map(|c| c.bars).collect();
@@ -436,6 +432,13 @@ impl Worker {
     }
 }
 
+/// Fills `into` with `stereo` from frame `from` on; past its end `into` stays as it is.
+fn copy_frames(into: &mut [f32], stereo: &[f32], from: usize) {
+    let rest = stereo.get(2 * from..).unwrap_or_default();
+    let n = rest.len().min(into.len());
+    into[..n].copy_from_slice(&rest[..n]);
+}
+
 fn mono(stereo: &[f32]) -> Vec<f32> {
     stereo.as_chunks::<2>().0.iter().map(|[l, r]| 0.5 * (l + r)).collect()
 }
@@ -447,4 +450,20 @@ fn alone(st: &LoopSnapshot, into: Option<usize>) -> bool {
 
 fn free_slot(st: &LoopSnapshot) -> Option<usize> {
     (0..SLOTS).find(|&s| st.slot_bars[s] == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A loop may end after the last captured frame: its seam then starts past the end.
+    #[test]
+    fn copying_past_the_end_of_the_take_leaves_silence() {
+        let stereo = [1.0, 2.0, 3.0, 4.0];
+        for (from, want) in [(1, [3.0, 4.0, 0.0, 0.0]), (2, [0.0; 4]), (3, [0.0; 4])] {
+            let mut into = [0.0; 4];
+            copy_frames(&mut into, &stereo, from);
+            assert_eq!(into, want, "from {from}");
+        }
+    }
 }

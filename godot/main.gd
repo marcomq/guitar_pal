@@ -6,48 +6,22 @@ extends Control
 ## The record button listens: tap, play, tap again whenever; the app finds the loop and plays it on in time.
 
 const RECORD_AUDIO := "android.permission.RECORD_AUDIO"
-const PEDAL := Color(0.08, 0.42, 0.36)
-const ALARM := Color(0.85, 0.15, 0.1)
-const GOLD := Color(0.95, 0.75, 0.3)
-const CREAM := Color(0.95, 0.93, 0.85)
 const HEADER_BUTTON_SIZE := Vector2(104, 104)
-const CONTROL_HEIGHT := 76
 ## The flower's colour: idle, while recording, and while the howl guard holds a howl down.
 const IDLE := Color(0.1, 0.55, 0.45)
 const RECORDING := Color(0.9, 0.15, 0.1)
 const HOWL := Color(0.9, 0.2, 0.75)
-## Groups of [knob, label, unit]; unit "" shows 0..10.
-const GROUPS := [
-	["HALL", [
-		["reverb_mix", "Mix", ""],
-		["room", "Room", ""],
-		["decay_s", "Length", "s"],
-		["tone", "Tone", ""],
-		["wood", "Wood", ""],
-	]],
-	["ECHO", [
-		["echo_mix", "Mix", ""],
-		["echo_ms", "Time", "ms"],
-		["echo_feedback", "Repeat", ""],
-	]],
-	["", [
-		["guard_strength", "Guard", ""],
-		["output_gain_db", "Volume", "dB"],
-		["loop_offset_ms", "Sync", "ms"],
-	]],
-]
+const Ui = preload("res://ui.gd")
+const Settings = preload("res://settings.gd")
+const Song = preload("res://song.gd")
+const Library = preload("res://library.gd")
 const Parts = preload("res://parts.gd")
 const SLOT_COLORS = Parts.SLOT_COLORS
-const METERS := [2, 3, 4, 5, 6, 7]
-const HOLD_S := 0.6
-const Settings = preload("res://settings.gd")
-## The loops as the app was left: restored at the next start.
-const SESSION := "Last session"
-## The name sessions were saved under before 2026-12-20.
-const LEGACY_SESSION := "Zuletzt"
+## How long a loop fades out with "Fade out on Stop".
+const FADE_OUT_S := 4.0
 @onready var guitar: Node = $Guitar
 @onready var visual: ColorRect = $Visual
-var _settings := {}
+var _settings := Settings.DEFAULTS.duplicate()
 var _knobs := {}
 var _dirty := false
 var _save_in := 0.0
@@ -55,27 +29,15 @@ var _save_in := 0.0
 var _session_in := -1.0
 var _info: Label
 var _audio_hint: Label
-var _status: Label
-var _dial: Control
+var _guard := preload("res://guard_status.gd").new()
+var _dial := preload("res://dial.gd").new()
 var _tint := IDLE
-var _note := ""
-var _midi := -1
-var _cents := 0.0
-var _chord := ""
-var _bpm := 0.0
-var _pulse := 0.0
 var _lamp: Panel
-var _faders := {}
-var _notches := {}
-var _ducked := false
 var _analyzer := preload("res://analyzer.gd").new()
-## Seconds the flower stays pink after the guard last struck or deepened a notch; resting notches stay quiet.
-var _howl_left := 0.0
 var _loop := {}
 var _slot_names := PackedStringArray()
 var _names_in := 0.0
 var _parts := Parts.new()
-var _held_since := 0.0
 var _rec: Button
 var _song_button: Button
 var _take := ""
@@ -83,35 +45,29 @@ var _blink := 0.0
 var _msg: Label
 var _choices: HBoxContainer
 var _trim_slot := -1
-## Slots in the order they were recorded: the song when it was not arranged.
-var _order: Array[int] = []
-## [slot, times] pairs; empty: the recording order, once each.
-var _song: Array = []
+var _song := Song.new()
+var _library: Library
 var _song_label: Label
-var _part_menu: AcceptDialog
-var _part_edit: LineEdit
-var _part_slot := -1
-var _song_menu: AcceptDialog
+var _part_menu := preload("res://part_menu.gd").new()
+var _song_menu := preload("res://song_menu.gd").new()
+var _songs_menu := preload("res://songs_menu.gd").new()
+var _settings_menu := preload("res://settings_menu.gd").new()
+var _exporter := preload("res://exporter.gd").new()
+var _importer := preload("res://importer.gd").new()
+var _backing := preload("res://backing_bar.gd").new()
+var _pedal := preload("res://pedal.gd").new()
+var _effects := preload("res://effects.gd").new()
 var _actions: HBoxContainer
 var _rename_button: Button
+var _undo_button: Button
 var _retake_button: Button
 var _delete_button: Button
 var _confirm: ConfirmationDialog
 var _confirmed := Callable()
-var _songs_menu: AcceptDialog
-var _songs_list: VBoxContainer
-var _songs_edit: LineEdit
-var _song_name := ""
-## The arrangement of a song being loaded, applied once its loops are in.
-var _restoring := {}
-var _song_entries: HFlowContainer
-var _song_add: HFlowContainer
-var _settings_menu: AcceptDialog
-var _setting_controls := {}
+## What to say while the loops of an opened song come in; empty once something new is recorded.
+var _opened := ""
 var _clipped := 0
 var _clip_check := 0.0
-var _voice_msg: Label
-var _downloading := false
 ## The pedal scrolls once its content is taller than the screen (all parts, effects open).
 var _pedal_scroll: ScrollContainer
 var _pedal_body: VBoxContainer
@@ -119,28 +75,15 @@ var _pedal_body: VBoxContainer
 
 func _ready() -> void:
 	_fit_window()
-	_load_settings()
+	Settings.restore(_settings, _knobs)
+	_library = Library.new(guitar, _song)
 	_build_ui()
 	guitar.started.connect(_on_started)
 	guitar.failed.connect(func(msg: String) -> void:
 		printerr("guitar_pal: ", msg)
 		_info.text = "Error: " + msg)
-	guitar.guard.connect(_on_guard)
-	guitar.notch.connect(_on_notch)
-	guitar.released.connect(_on_released)
-	guitar.duck.connect(func(db: float) -> void:
-		_ducked = db < 0.0
-		_show_status())
-	guitar.note.connect(_on_note)
-	guitar.note_off.connect(_on_note_off)
-	guitar.chord.connect(_on_chord)
-	guitar.beat.connect(_on_beat)
-	guitar.beat_off.connect(func() -> void:
-		_bpm = 0.0
-		_show_music())
 	guitar.loop_event.connect(_on_loop_event)
 	guitar.take_event.connect(_on_take_event)
-	guitar.voice_event.connect(_on_voice_event)
 	if OS.get_name() == "Android":
 		get_tree().on_request_permissions_result.connect(_on_permission_result)
 		if OS.request_permission(RECORD_AUDIO):
@@ -150,17 +93,10 @@ func _ready() -> void:
 
 
 func _process(delta: float) -> void:
-	if _downloading:
-		var p: Dictionary = guitar.voice_progress()
-		if p.total > 0:
-			_voice_msg.text = "Loading the voice models: %d / %d MB" % [p.done >> 20, p.total >> 20]
-	_howl_left = maxf(0.0, _howl_left - delta)
-	var howling := 1.0 if _ducked or _howl_left > 0.0 else 0.0
 	var mat := visual.material as ShaderMaterial
-	var alarm := _analyzer.update(guitar, mat, delta, howling)
+	var alarm := _analyzer.update(guitar, mat, delta, 1.0 if _guard.howling() else 0.0)
 	var on := Color(0.35, 1.0, 0.55) if guitar.is_running() else Color(0.2, 0.2, 0.2)
 	(_lamp.get_theme_stylebox("panel") as StyleBoxFlat).bg_color = on.lerp(HOWL, alarm)
-	_pulse = lerpf(_pulse, 0.0, 1.0 - exp(-delta * 6.0))
 	_loop = guitar.loop_state()
 	_show_dial(mat, delta)
 	_blink = fmod(_blink + delta * 2.0, 1.0)
@@ -182,11 +118,11 @@ func _process(delta: float) -> void:
 	if _session_in >= 0.0:
 		_session_in -= delta
 		if _session_in < 0.0:
-			if _take != "" or not _restoring.is_empty() or _loop.get("recording", -1) >= 0:
+			if _take != "" or _song.is_loading() or _loop.get("recording", -1) >= 0:
 				_session_in = 1.0
 			else:
 				_save_session()
-	_parts.refresh(_loop, _slot_names, _blink, _paint, CREAM)
+	_parts.refresh(_loop, _slot_names, _blink)
 	_show_buttons()
 	_fit_pedal()
 
@@ -201,17 +137,9 @@ func _on_permission_result(permission: String, granted: bool) -> void:
 
 # --- Settings ---------------------------------------------------------------------------------------------
 
-func _load_settings() -> void:
-	_settings = Settings.DEFAULTS.duplicate()
-	Settings.restore(_settings, _knobs)
-
-
 func _save_settings() -> void:
 	_dirty = false
-	var values := {}
-	for knob in _faders:
-		values[knob] = (_faders[knob] as Slider).value
-	Settings.save(_settings, values)
+	Settings.save(_settings, _effects.values())
 
 
 func _changed() -> void:
@@ -238,15 +166,13 @@ func _apply_settings() -> void:
 	guitar.take_settings(take)
 	guitar.set_knob("monitor", 1.0 if _settings.monitor else 0.0)
 	guitar.metronome(_settings.metronome)
+	guitar.stop_fade(FADE_OUT_S if _settings.fade_out else 0.0)
 
 
 func _restore_defaults() -> void:
-	_settings = Settings.DEFAULTS.duplicate()
-	for knob in _faders:
-		var r: PackedFloat32Array = guitar.knob_range(knob)
-		if r.size() == 3:
-			(_faders[knob] as Slider).value = r[2]
-	_show_settings()
+	_settings.merge(Settings.DEFAULTS, true)
+	_effects.restore_defaults()
+	_settings_menu.refresh()
 	_apply_settings()
 	_save_settings()
 
@@ -254,173 +180,206 @@ func _restore_defaults() -> void:
 # --- Building the screen ----------------------------------------------------------------------------------
 
 func _build_ui() -> void:
-	var top := VBoxContainer.new()
+	_build_top()
+	var body := _build_pedal()
+	var remote := preload("res://remote.gd").new()
+	add_child(remote)
+	_build_header(body, remote)
+	_backing.setup(guitar)
+	_backing.started.connect(_stop_loops)
+	body.add_child(_backing)
+	_build_looper(body)
+	_build_transfer_status(body, remote)
+	_build_effects(body)
+	_guard.setup(guitar)
+	body.add_child(_guard)
+	_build_menus()
+	_build_confirm()
+
+
+func _build_menus() -> void:
+	_part_menu.setup(guitar)
+	_part_menu.name_changed.connect(_name_part)
+	_part_menu.volume.connect(func(slot: int, gain: float) -> void:
+		guitar.part_volume(slot, gain)
+		_session_changed())
+	_part_menu.retake.connect(_retake)
+	_part_menu.delete.connect(_delete)
+	_part_menu.export.connect(func(slot: int) -> void: _exporter.export_part(slot, _name(slot)))
+	add_child(_part_menu)
+
+	_song_menu.setup(_song, _name)
+	_song_menu.changed.connect(func() -> void:
+		_session_changed()
+		_show_song())
+	_song_menu.endless_toggled.connect(func(on: bool) -> void: _put("endless", on))
+	add_child(_song_menu)
+
+	_settings_menu.setup(guitar, _settings)
+	_settings_menu.changed.connect(_put)
+	_settings_menu.delete_all.connect(func() -> void: _ask("Delete all parts?", "Delete all", _delete_all))
+	_settings_menu.restore_defaults.connect(_restore_defaults)
+	add_child(_settings_menu)
+
+	_songs_menu.save_requested.connect(_save_as)
+	_songs_menu.open_requested.connect(_open)
+	_songs_menu.export_requested.connect(func() -> void: _exporter.export_song(_song.to_flat(), _song.name))
+	add_child(_songs_menu)
+
+	_songs_menu.import_requested.connect(_importer.choose)
+	_songs_menu.play_along_requested.connect(_importer.reopen)
+
+	_importer.setup(guitar, _library, _settings)
+	_importer.message.connect(func(text: String) -> void: _msg.text = text)
+	_importer.opening.connect(_backing.close)
+	_importer.opened.connect(_backing.open)
+	_importer.parts_saved.connect(_open)
+	_importer.listening.connect(_stop_loops)
+	add_child(_importer)
+
+	_pedal.setup(_settings)
+	_pedal.pressed.connect(_on_pedal)
+	add_child(_pedal)
+
+	_exporter.setup(guitar)
+	_exporter.message.connect(func(text: String) -> void: _msg.text = text)
+	add_child(_exporter)
+
+
+## The device info at the top, and the dial behind everything.
+func _build_top() -> void:
+	var top := Ui.column(self, 5)
 	top.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE, Control.PRESET_MODE_MINSIZE, 24)
-	add_child(top)
-	_dial = preload("res://dial.gd").new()
+	_dial.listen(guitar)
 	_dial.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_dial.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_dial.top = top
 	add_child(_dial)
 	move_child(_dial, top.get_index())
-	top.add_theme_constant_override("separation", 5)
-	_info = _label(top, "Starting audio…")
+	_info = Ui.label(top, "Starting audio…")
 	_info.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_info.add_theme_color_override("font_color", CREAM)
-	_audio_hint = _label(top, "", 20)
+	_info.add_theme_color_override("font_color", Ui.CREAM)
+	_audio_hint = Ui.label(top, "", 20)
 	_audio_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_audio_hint.add_theme_color_override("font_color", Color(0.78, 0.87, 0.83))
 	_audio_hint.hide()
 
+
+## The green box at the bottom; returns the scrolling column that holds all controls.
+func _build_pedal() -> VBoxContainer:
 	var pedal := PanelContainer.new()
 	pedal.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE, Control.PRESET_MODE_MINSIZE, 28)
 	pedal.grow_vertical = Control.GROW_DIRECTION_BEGIN
-	pedal.add_theme_stylebox_override("panel", _box(Color(PEDAL, 0.92), 40, PEDAL.darkened(0.5), 6, 28))
+	pedal.add_theme_stylebox_override("panel", Ui.box(Color(Ui.PEDAL, 0.92), 40, Ui.PEDAL.darkened(0.5), 6, 28))
 	add_child(pedal)
 	_dial.pedal = pedal
 	_pedal_scroll = ScrollContainer.new()
 	_pedal_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	pedal.add_child(_pedal_scroll)
-	var body := VBoxContainer.new()
-	body.add_theme_constant_override("separation", 18)
-	body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_pedal_scroll.add_child(body)
-	_pedal_body = body
+	_pedal_body = Ui.column(_pedal_scroll, 18)
+	_pedal_body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	return _pedal_body
 
-	var head := HBoxContainer.new()
-	head.add_theme_constant_override("separation", 12)
-	body.add_child(head)
+
+## Lamp, title, and the buttons for the remote and the settings.
+func _build_header(parent: Node, remote: Window) -> void:
+	var head := Ui.row(parent)
 	_lamp = Panel.new()
 	_lamp.custom_minimum_size = Vector2(28, 28)
 	_lamp.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	_lamp.add_theme_stylebox_override("panel", _box(Color(0.2, 0.2, 0.2), 14, Color(0, 0, 0, 0.6), 3, 0))
+	_lamp.add_theme_stylebox_override("panel", Ui.box(Color(0.2, 0.2, 0.2), 14, Color(0, 0, 0, 0.6), 3, 0))
 	head.add_child(_lamp)
-	var title := _label(head, "GUITAR PAL", 32)
-	title.add_theme_color_override("font_color", CREAM)
+	var title := Ui.label(head, "GUITAR PAL", 32)
+	title.add_theme_color_override("font_color", Ui.CREAM)
 	title.autowrap_mode = TextServer.AUTOWRAP_OFF
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var remote := preload("res://remote.gd").new()
-	add_child(remote)
-	var badge := _big(head, "DAW", PEDAL.darkened(0.35), func() -> void:
+	var badge := _header_button(head, "DAW", 20, "Looper & Ableton", Ui.PEDAL.darkened(0.35), func() -> void:
 		remote.popup_centered_clamped(Vector2i(640, 1050), 0.96))
-	badge.custom_minimum_size = HEADER_BUTTON_SIZE
-	badge.size_flags_horizontal = Control.SIZE_SHRINK_END
-	badge.add_theme_font_size_override("font_size", 20)
-	badge.tooltip_text = "Looper & Ableton"
 	remote.setup(guitar, badge)
-	var gear := _big(head, "⚙", Color(0.15, 0.2, 0.2), func() -> void:
-		_show_settings()
-		_settings_menu.popup_centered(Vector2i(640, 1000)))
-	gear.custom_minimum_size = HEADER_BUTTON_SIZE
-	gear.size_flags_horizontal = Control.SIZE_SHRINK_END
-	gear.add_theme_font_size_override("font_size", 32)
-	gear.tooltip_text = "Settings"
+	_header_button(head, "⚙", 32, "Settings", Color(0.15, 0.2, 0.2), _settings_menu.open)
 
-	_build_looper(body)
-	var transfer_status := _label(body, "")
+
+func _header_button(parent: Node, text: String, font_size: int, tooltip: String, color: Color,
+		on_press: Callable) -> Button:
+	var b := Ui.big(parent, text, color, on_press)
+	b.custom_minimum_size = HEADER_BUTTON_SIZE
+	b.size_flags_horizontal = Control.SIZE_SHRINK_END
+	b.add_theme_font_size_override("font_size", font_size)
+	b.tooltip_text = tooltip
+	return b
+
+
+## What the remote says about loops on their way to or from the Mac; hidden while there is nothing to say.
+func _build_transfer_status(parent: Node, remote: Window) -> void:
+	var transfer_status := Ui.label(parent, "")
 	transfer_status.hide()
 	remote.transfer_status.connect(func(message: String) -> void:
 		if transfer_status.text != message:
 			transfer_status.text = message
 			transfer_status.visible = not message.is_empty())
 
-	var effects := VBoxContainer.new()
-	effects.add_theme_constant_override("separation", 18)
-	effects.visible = false
+
+## The faders, folded away under "EFFECTS".
+func _build_effects(parent: Node) -> void:
 	var fold := Button.new()
+	parent.add_child(fold)
+	_effects.setup(guitar, _knobs)
+	_effects.changed.connect(_changed)
+	_effects.hide()
+	parent.add_child(_effects)
 	fold.flat = true
 	fold.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	fold.text = "EFFECTS  ▸"
-	fold.custom_minimum_size.y = CONTROL_HEIGHT
+	fold.custom_minimum_size.y = Ui.CONTROL_HEIGHT
 	for state in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color"]:
-		fold.add_theme_color_override(state, GOLD)
+		fold.add_theme_color_override(state, Ui.GOLD)
 	fold.pressed.connect(func() -> void:
-		effects.visible = not effects.visible
-		fold.text = "EFFECTS  ▾" if effects.visible else "EFFECTS  ▸")
-	body.add_child(fold)
-	body.add_child(effects)
-	var hall := _group(effects, GROUPS[0])
-	hall.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var lower := HBoxContainer.new()
-	lower.add_theme_constant_override("separation", 20)
-	effects.add_child(lower)
-	for g in GROUPS.slice(1):
-		_group(lower, g).size_flags_horizontal = Control.SIZE_EXPAND_FILL
-
-	_status = _label(body, "")
-	_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_build_part_menu()
-	_build_song_menu()
-	_build_settings_menu()
-	_build_songs_menu()
-	_build_confirm()
+		_effects.visible = not _effects.visible
+		fold.text = "EFFECTS  ▾" if _effects.visible else "EFFECTS  ▸")
 
 
 func _build_looper(parent: Node) -> void:
-	var box := VBoxContainer.new()
-	box.add_theme_constant_override("separation", 12)
-	parent.add_child(box)
+	var box := Ui.column(parent, 12)
 
-	_msg = _label(box, "Tap ● and just play.")
+	_msg = Ui.label(box, "Tap ● and just play.")
 	_msg.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_msg.custom_minimum_size = Vector2(0, 72)
 
-	_choices = HBoxContainer.new()
-	_choices.add_theme_constant_override("separation", 12)
+	_choices = Ui.row(box)
 	_choices.visible = false
-	box.add_child(_choices)
 
 	box.add_child(_parts)
 	_parts.selected.connect(_on_part_released)
-	_rename_button = _big(box, "Rename part", PEDAL.darkened(0.35), func() -> void:
+	var edit_row := Ui.row(box)
+	_rename_button = Ui.big(edit_row, "Rename part", Ui.PEDAL.darkened(0.35), func() -> void:
 		var current: int = _loop.get("playing", -1)
-		if current < 0 and not _order.is_empty():
-			current = _order.back()
+		if current < 0 and not _song.order.is_empty():
+			current = _song.order.back()
 		if current >= 0:
 			_open_part_menu(current))
-	_rename_button.custom_minimum_size.y = 68
+	_undo_button = Ui.big(edit_row, "↶ Undo", Ui.PEDAL.darkened(0.35), func() -> void: guitar.undo())
+	for b in [_rename_button, _undo_button]:
+		b.custom_minimum_size.y = 68
 
-	_actions = HBoxContainer.new()
-	_actions.add_theme_constant_override("separation", 12)
+	_actions = Ui.row(box)
 	_actions.visible = false
-	box.add_child(_actions)
-	_retake_button = _big(_actions, "", PEDAL.darkened(0.35), func() -> void: _retake(_loop.get("playing", -1)))
-	_delete_button = _big(_actions, "", PEDAL.darkened(0.35), func() -> void: _delete(_loop.get("playing", -1)))
+	_retake_button = Ui.big(_actions, "", Ui.PEDAL.darkened(0.35), func() -> void: _retake(_loop.get("playing", -1)))
+	_delete_button = Ui.big(_actions, "", Ui.PEDAL.darkened(0.35), func() -> void: _delete(_loop.get("playing", -1)))
 	for b in [_retake_button, _delete_button]:
 		b.custom_minimum_size = Vector2(0, 76)
 
-	var main := HBoxContainer.new()
-	main.add_theme_constant_override("separation", 12)
-	box.add_child(main)
-	_rec = _big(main, "● Record", ALARM.darkened(0.2), func() -> void:
-		_choices.hide()
-		guitar.take())
+	var main := Ui.row(box)
+	_rec = Ui.big(main, "● Record", Ui.ALARM.darkened(0.2), _record)
 	_rec.add_theme_font_size_override("font_size", 30)
 	_rec.size_flags_stretch_ratio = 1.6
-	_song_button = _big(main, "▶ Song", PEDAL.lightened(0.25), func() -> void:
-		if _loop.get("playing", -1) >= 0:
-			guitar.loop_command("stop", "")
-		else:
-			_play_song())
+	_song_button = Ui.big(main, "▶ Song", Ui.PEDAL.lightened(0.25), _play_or_stop)
 	_song_button.add_theme_font_size_override("font_size", 30)
 
-	var song_row := HBoxContainer.new()
-	song_row.add_theme_constant_override("separation", 12)
-	box.add_child(song_row)
-	_song_label = _label(song_row, "", 20)
+	var song_row := Ui.row(box)
+	_song_label = Ui.label(song_row, "", 20)
 	_song_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var songs := Button.new()
-	songs.text = "Songs"
-	songs.custom_minimum_size.y = CONTROL_HEIGHT
-	songs.pressed.connect(_show_songs_menu)
-	song_row.add_child(songs)
-	var edit := Button.new()
-	edit.text = "Order ✎"
-	edit.custom_minimum_size.y = CONTROL_HEIGHT
-	edit.pressed.connect(func() -> void:
-		_show_song_menu()
-		_song_menu.popup_centered(Vector2i(640, 700)))
-	song_row.add_child(edit)
+	Ui.button(song_row, "Songs", func() -> void: _songs_menu.open(_song.name, _song.order.is_empty(), _library.names(), _importer.names()))
+	Ui.button(song_row, "Order ✎", func() -> void: _song_menu.open(_settings.endless))
 	_show_song()
 
 
@@ -432,250 +391,14 @@ func _fit_pedal() -> void:
 		_pedal_scroll.custom_minimum_size.y = want
 
 
-## A big, plainly coloured button.
-func _big(parent: Node, text: String, color: Color, on_press: Callable) -> Button:
-	var b := Button.new()
-	b.text = text
-	b.custom_minimum_size = Vector2(0, 110)
-	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_paint(b, color)
-	b.pressed.connect(on_press)
-	parent.add_child(b)
-	return b
-
-
-func _paint(b: Button, color: Color, border := Color(0, 0, 0, 0.5)) -> void:
-	var style := _box(color, 18, border, 3, 10)
-	for state in ["normal", "hover", "pressed", "focus"]:
-		b.add_theme_stylebox_override(state, style)
-	b.add_theme_stylebox_override("disabled", _box(color.darkened(0.6), 18, border, 3, 10))
-	for state in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color"]:
-		b.add_theme_color_override(state, CREAM)
-	b.add_theme_color_override("font_disabled_color", Color(CREAM, 0.35))
-
-
-func _build_part_menu() -> void:
-	_part_menu = AcceptDialog.new()
-	_part_menu.title = "Part"
-	_part_menu.ok_button_text = "Close"
-	var box := VBoxContainer.new()
-	box.add_theme_constant_override("separation", 12)
-	_part_menu.add_child(box)
-	var names := GridContainer.new()
-	names.columns = 3
-	box.add_child(names)
-	for n in guitar.part_names():
-		var b := Button.new()
-		b.text = n
-		b.custom_minimum_size = Vector2(180, 80)
-		b.pressed.connect(func() -> void: _name_part(n))
-		names.add_child(b)
-	var own := HBoxContainer.new()
-	box.add_child(own)
-	_part_edit = LineEdit.new()
-	_part_edit.placeholder_text = "Own name"
-	_part_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_part_edit.text_submitted.connect(func(t: String) -> void: _name_part(t))
-	own.add_child(_part_edit)
-	var ok := Button.new()
-	ok.text = "OK"
-	ok.custom_minimum_size.y = CONTROL_HEIGHT
-	ok.pressed.connect(func() -> void: _name_part(_part_edit.text))
-	own.add_child(ok)
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 12)
-	box.add_child(row)
-	for action in [["↻ Record again", _retake], ["✕ Delete", _delete]]:
-		var b := Button.new()
-		b.text = action[0]
-		b.custom_minimum_size = Vector2(0, 80)
-		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		var run: Callable = action[1]
-		b.pressed.connect(func() -> void: run.call(_part_slot))
-		row.add_child(b)
-	add_child(_part_menu)
-
-
-func _name_part(name: String) -> void:
-	if _part_slot >= 0 and name.strip_edges() != "":
-		var error: String = guitar.name_part(_part_slot, name.strip_edges())
-		if error != "":
-			_msg.text = error
-		else:
-			_slot_names = guitar.slot_names()
-			_show_song()
-			_session_changed()
-	_part_menu.hide()
-
-
-func _build_song_menu() -> void:
-	_song_menu = AcceptDialog.new()
-	_song_menu.title = "Song order"
-	_song_menu.ok_button_text = "Done"
-	var box := VBoxContainer.new()
-	box.add_theme_constant_override("separation", 14)
-	_song_menu.add_child(box)
-	_label(box, "Tap: more often (×1 … ×4).  Hold: remove.", 20)
-	_song_entries = HFlowContainer.new()
-	box.add_child(_song_entries)
-	_label(box, "Add:", 20)
-	_song_add = HFlowContainer.new()
-	box.add_child(_song_add)
-	var reset := Button.new()
-	reset.text = "As recorded"
-	reset.custom_minimum_size.y = CONTROL_HEIGHT
-	reset.pressed.connect(func() -> void:
-		_song.clear()
-		_show_song_menu())
-	box.add_child(reset)
-	var endless := CheckButton.new()
-	endless.text = "Endless (intro only the first time)"
-	endless.custom_minimum_size.y = CONTROL_HEIGHT
-	endless.toggled.connect(func(on: bool) -> void: _put("endless", on))
-	box.add_child(endless)
-	_setting_controls["endless_song"] = endless
-	_song_menu.confirmed.connect(_show_song)
-	add_child(_song_menu)
-
-
-func _show_song_menu() -> void:
-	_session_changed()
-	(_setting_controls["endless_song"] as CheckButton).set_pressed_no_signal(_settings.endless)
-	for c in _song_entries.get_children():
-		c.queue_free()
-	for c in _song_add.get_children():
-		c.queue_free()
-	var arranged := _arrangement()
-	for k in arranged.size():
-		var entry: Array = arranged[k]
-		var b := Button.new()
-		b.text = "%s ×%d" % [_name(entry[0]), entry[1]]
-		b.custom_minimum_size = Vector2(0, 70)
-		_paint(b, SLOT_COLORS[entry[0]].darkened(0.4))
-		b.button_down.connect(func() -> void: _held_since = Time.get_ticks_msec() / 1000.0)
-		b.button_up.connect(func() -> void:
-			_song = _arrangement()
-			if Time.get_ticks_msec() / 1000.0 - _held_since >= HOLD_S:
-				_song.remove_at(k)
-			else:
-				_song[k] = [entry[0], entry[1] % 4 + 1]
-			_show_song_menu())
-		_song_entries.add_child(b)
-	for s in _order:
-		var b := Button.new()
-		b.text = "+ " + _name(s)
-		b.custom_minimum_size = Vector2(0, 70)
-		b.pressed.connect(func() -> void:
-			_song = _arrangement()
-			_song.append([s, 1])
-			_show_song_menu())
-		_song_add.add_child(b)
+func _name_part(slot: int, name: String) -> void:
+	var error: String = guitar.name_part(slot, name)
+	if error != "":
+		_msg.text = error
+		return
+	_slot_names = guitar.slot_names()
 	_show_song()
-
-
-func _build_settings_menu() -> void:
-	_settings_menu = AcceptDialog.new()
-	_settings_menu.title = "Settings"
-	_settings_menu.ok_button_text = "Done"
-	var scroll := ScrollContainer.new()
-	scroll.custom_minimum_size = Vector2(600, 900)
-	_settings_menu.add_child(scroll)
-	var box := VBoxContainer.new()
-	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	box.add_theme_constant_override("separation", 14)
-	scroll.add_child(box)
-	_check(box, "quantize", "Round to whole bars (auto-quantize)")
-	_check(box, "repeats", "Detect repeats")
-	_check(box, "endless", "Endless song (intro only the first time)")
-	_check(box, "metronome", "Click (metronome)")
-	_check(box, "monitor", "Hear the guitar through the speaker (may howl)")
-
-	var meter_row := HBoxContainer.new()
-	box.add_child(meter_row)
-	_row_label(meter_row, "Time signature").size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var meter := OptionButton.new()
-	meter.custom_minimum_size.y = CONTROL_HEIGHT
-	for m in METERS:
-		meter.add_item("%d/4" % m)
-	meter.item_selected.connect(func(i: int) -> void: _put("beats_per_bar", METERS[i]))
-	meter_row.add_child(meter)
-	_setting_controls["beats_per_bar"] = meter
-
-	var range_row := HBoxContainer.new()
-	box.add_child(range_row)
-	_row_label(range_row, "Tempo from").size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_spin(range_row, "min_bpm", 40, 200)
-	_row_label(range_row, "to")
-	_spin(range_row, "max_bpm", 60, 300)
-
-	_check(box, "fallback", "Fallback: count-in, then whole bars")
-	var bpm_row := HBoxContainer.new()
-	box.add_child(bpm_row)
-	_row_label(bpm_row, "Fallback tempo").size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_spin(bpm_row, "bpm", 40, 240)
-
-	if guitar.has_voice():
-		_build_voice(box)
-
-	var clear := Button.new()
-	clear.text = "Delete all parts"
-	clear.custom_minimum_size = Vector2(0, 72)
-	clear.pressed.connect(func() -> void:
-		_settings_menu.hide()
-		_ask("Delete all parts?", "Delete all", func() -> void:
-			guitar.loop_command("reset", "")
-			_order.clear()
-			_song.clear()
-			_song_name = ""
-			_session_changed()
-			_show_song()))
-	box.add_child(clear)
-	var reset := Button.new()
-	reset.text = "Restore defaults"
-	reset.custom_minimum_size = Vector2(0, 80)
-	reset.pressed.connect(_restore_defaults)
-	box.add_child(reset)
-	add_child(_settings_menu)
-
-
-func _check(parent: Node, key: String, text: String) -> void:
-	var c := CheckButton.new()
-	c.text = text
-	c.custom_minimum_size.y = CONTROL_HEIGHT
-	c.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	c.toggled.connect(func(on: bool) -> void: _put(key, on))
-	parent.add_child(c)
-	_setting_controls[key] = c
-
-
-func _row_label(parent: Node, text: String) -> Label:
-	var l := _label(parent, text)
-	l.autowrap_mode = TextServer.AUTOWRAP_OFF
-	return l
-
-
-func _spin(parent: Node, key: String, lo: float, hi: float) -> void:
-	var s := SpinBox.new()
-	s.min_value = lo
-	s.max_value = hi
-	s.suffix = "BPM"
-	s.custom_minimum_size = Vector2(170, CONTROL_HEIGHT)
-	s.value_changed.connect(func(v: float) -> void: _put(key, v))
-	parent.add_child(s)
-	_setting_controls[key] = s
-
-
-## The controls under ⚙ show the settings, without sending them again.
-func _show_settings() -> void:
-	for key in _setting_controls:
-		var c: Control = _setting_controls[key]
-		var v = _settings.get("endless" if key == "endless_song" else key)
-		if c is CheckButton:
-			(c as CheckButton).set_pressed_no_signal(v)
-		elif c is SpinBox:
-			(c as SpinBox).set_value_no_signal(v)
-		elif c is OptionButton:
-			(c as OptionButton).select(maxi(METERS.find(v), 0))
+	_session_changed()
 
 
 ## Asks `question`; on `yes_text` runs `on_yes`. Close other dialogs first: only one is shown at a time.
@@ -696,145 +419,58 @@ func _build_confirm() -> void:
 
 
 func _retake(slot: int) -> void:
-	if _bars(slot) == 0:
-		return
-	_part_menu.hide()
-	_ask("Record %s again?\nThe old one stays until the new one is done." % _name(slot), "Record again",
-		func() -> void:
-			_choices.hide()
-			guitar.retake(slot))
+	if _bars(slot) > 0:
+		_choices.hide()
+		guitar.retake(slot)
 
 
 func _delete(slot: int) -> void:
-	if _bars(slot) == 0:
-		return
-	_part_menu.hide()
-	var name := _name(slot)
-	_ask("Delete %s?" % name, "Delete", func() -> void: guitar.loop_command("clear", name))
+	if _bars(slot) > 0:
+		guitar.loop_command("clear", _name(slot))
+
+
+func _delete_all() -> void:
+	guitar.loop_command("reset", "")
+	_song.clear()
+	_song.name = ""
+	_session_changed()
+	_show_song()
 
 
 # --- Songs on disk ----------------------------------------------------------------------------------------
 
-func _build_songs_menu() -> void:
-	_songs_menu = AcceptDialog.new()
-	_songs_menu.title = "Songs"
-	_songs_menu.ok_button_text = "Close"
-	var box := VBoxContainer.new()
-	box.add_theme_constant_override("separation", 14)
-	_songs_menu.add_child(box)
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 12)
-	box.add_child(row)
-	_songs_edit = LineEdit.new()
-	_songs_edit.placeholder_text = "Song name"
-	_songs_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_songs_edit.text_submitted.connect(func(t: String) -> void: _save_as(t))
-	row.add_child(_songs_edit)
-	var save := Button.new()
-	save.text = "Save"
-	save.custom_minimum_size = Vector2(0, 72)
-	save.pressed.connect(func() -> void: _save_as(_songs_edit.text))
-	row.add_child(save)
-	_label(box, "Open:")
-	var scroll := ScrollContainer.new()
-	scroll.custom_minimum_size = Vector2(0, 520)
-	box.add_child(scroll)
-	_songs_list = VBoxContainer.new()
-	_songs_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_songs_list.add_theme_constant_override("separation", 10)
-	scroll.add_child(_songs_list)
-	add_child(_songs_menu)
-
-
-func _show_songs_menu() -> void:
-	_songs_edit.text = _song_name
-	for c in _songs_list.get_children():
-		c.queue_free()
-	var names: PackedStringArray = guitar.songs(_songs_dir())
-	for name in names:
-		var b := Button.new()
-		b.text = name
-		b.custom_minimum_size = Vector2(0, 76)
-		b.pressed.connect(func() -> void: _open(name))
-		_songs_list.add_child(b)
-	if names.is_empty():
-		_label(_songs_list, "No songs saved yet.")
-	_songs_menu.popup_centered(Vector2i(640, 820))
-
-
-func _songs_dir() -> String:
-	return OS.get_user_data_dir().path_join("songs")
-
-
-func _session_dir() -> String:
-	return OS.get_user_data_dir().path_join("session")
-
-
 func _save_as(name: String) -> void:
-	name = name.strip_edges()
-	if name == "":
-		return
-	_songs_menu.hide()
-	if name != _song_name and name in guitar.songs(_songs_dir()):
+	if name != _song.name and name in _library.names():
 		_ask("\"%s\" already exists. Replace it?" % name, "Replace", func() -> void: _save_song(name))
 	else:
 		_save_song(name)
 
 
 func _save_song(name: String) -> void:
-	var error: String = guitar.save_song(_songs_dir(), name)
-	if error != "":
-		_msg.text = "Not saved: " + error
-		return
-	_song_name = name
-	_store_arrangement("songs", name)
-	_msg.text = "Saved: \"%s\"" % name
+	var error := _library.save_song(name)
+	_msg.text = "Saved: \"%s\"" % name if error == "" else "Not saved: " + error
 
 
 func _open(name: String) -> void:
-	_songs_menu.hide()
-	if _order.is_empty():
-		_load_song("songs", name)
+	if _song.order.is_empty():
+		_open_song(name)
 	else:
-		_ask("Open \"%s\"?\nThe parts in the looper are replaced." % name, "Open", func() -> void:
-			_load_song("songs", name))
+		_ask("Open \"%s\"?\nThe parts in the looper are replaced." % name, "Open", func() -> void: _open_song(name))
 
 
-## `section` "songs": a saved song; "session": the loops as the app was left.
-func _load_song(section: String, name: String, quiet := false) -> bool:
-	var dir := _songs_dir() if section == "songs" else _session_dir()
-	_restoring = Settings.arrangements().get_value(section, name, {})
-	var error: String = guitar.load_song(dir, name)
+func _open_song(name: String) -> void:
+	var error := _library.open_song(name)
 	if error != "":
-		_restoring = {}
-		if not quiet:
-			_msg.text = "Not opened: " + error
-		return false
-	_order.clear()
-	_song.clear()
-	_song_name = name if section == "songs" else _restoring.get("name", "")
+		_msg.text = "Not opened: " + error
+	else:
+		_on_song_loading()
+
+
+## The loops of a song or the session are on their way in.
+func _on_song_loading() -> void:
+	_opened = "Opened: %s. ▶ plays the song." % _song.name if _song.name != "" else "Carry on where you left off."
 	_slot_names = guitar.slot_names()
 	_show_song()
-	return true
-
-
-## Once the loops of a loaded song are in: its recording order and arrangement.
-func _restore_arrangement() -> void:
-	if _restoring.is_empty():
-		return
-	var order: Array = _restoring.get("order", [])
-	for slot in order:
-		if not slot in _order:
-			return
-	_order.assign(order)
-	_song = _restoring.get("song", [])
-	_restoring = {}
-
-
-func _store_arrangement(section: String, name: String) -> void:
-	var cfg := Settings.arrangements()
-	cfg.set_value(section, name, {"order": _order, "song": _song, "name": _song_name})
-	cfg.save(Settings.ARRANGEMENTS_PATH)
 
 
 ## Leaving the app keeps the loops: they come back at the next start.
@@ -843,27 +479,12 @@ func _notification(what: int) -> void:
 		_save_session()
 
 
-## The loops as the app was left; a missing or broken session just starts empty.
-func _restore_session() -> void:
-	for name in [SESSION, LEGACY_SESSION]:
-		if _load_song("session", name, true):
-			return
-	var cfg := Settings.arrangements()
-	cfg.set_value("session", "kept", false)
-	cfg.save(Settings.ARRANGEMENTS_PATH)
-
-
 func _save_session() -> void:
 	if _dirty:
 		_save_settings()
-	if guitar == null or not guitar.is_running() or _take != "":
-		return
-	var cfg := Settings.arrangements()
-	var kept: bool = not _order.is_empty() and guitar.save_song(_session_dir(), SESSION) == ""
-	cfg.set_value("session", "kept", kept)
-	cfg.save(Settings.ARRANGEMENTS_PATH)
-	if kept:
-		_store_arrangement("session", SESSION)
+	# While a song comes in, the session on disk is still the complete one.
+	if _library != null and guitar.is_running() and _take == "" and not _song.is_loading():
+		_library.save_session()
 
 
 # --- The looper on screen ---------------------------------------------------------------------------------
@@ -877,31 +498,61 @@ func _bars(slot: int) -> int:
 	return bars[slot] if slot >= 0 and slot < bars.size() else 0
 
 
-## The song as [slot, times]: as arranged, else the recording order once each; only parts that hold a loop.
-func _arrangement() -> Array:
-	var out := []
-	if _song.is_empty():
-		for s in _order:
-			out.append([s, 1])
-	else:
-		for e in _song:
-			if e[0] in _order:
-				out.append(e)
-	return out
+## The volume of the part in `slot`: 1 as recorded.
+func _gain(slot: int) -> float:
+	var gains: PackedFloat32Array = _loop.get("slot_gain", PackedFloat32Array())
+	return gains[slot] if slot >= 0 and slot < gains.size() else 1.0
 
 
 func _show_song() -> void:
 	var parts: PackedStringArray = []
-	for e in _arrangement():
+	for e in _song.entries():
 		parts.append(_name(e[0]) + ("" if e[1] == 1 else " ×%d" % e[1]))
 	_song_label.text = ("Song: " + " → ".join(parts)) if not parts.is_empty() else "Song: no parts yet"
 
 
+func _record() -> void:
+	_choices.hide()
+	guitar.take()
+
+
+func _stop_loops() -> void:
+	if _loop.get("playing", -1) >= 0:
+		guitar.loop_command("stop", "")
+
+
+func _play_or_stop() -> void:
+	if _loop.get("playing", -1) >= 0:
+		guitar.loop_command("stop", "")
+	else:
+		_play_song()
+
+
+func _on_pedal(action: String) -> void:
+	match action:
+		"pedal_record":
+			if not _rec.disabled:
+				_record()
+		"pedal_play":
+			if _backing.is_playing():
+				_backing.stop()
+			else:
+				_play_or_stop()
+		"pedal_next":
+			_play_next()
+
+
+## The part after the one playing, or after the one waiting to play.
+func _play_next() -> void:
+	var queued: int = _loop.get("queued", -1)
+	var slot := queued if queued >= 0 else int(_loop.get("playing", -1))
+	var next := _song.next_after(slot, _loop.get("song_part", -1))
+	if next >= 0:
+		guitar.loop_command("play", _name(next))
+
+
 func _play_song() -> void:
-	var flat := PackedInt32Array()
-	for e in _arrangement():
-		flat.append(e[0])
-		flat.append(e[1])
+	var flat := _song.to_flat()
 	if flat.is_empty():
 		_msg.text = "Record a part first: tap ●."
 		return
@@ -909,7 +560,7 @@ func _play_song() -> void:
 
 
 func _on_part_released(i: int, held: float) -> void:
-	if held >= HOLD_S:
+	if held >= Ui.HOLD_S:
 		_open_part_menu(i)
 	elif _loop.get("playing", -1) != i:
 		guitar.loop_command("play", _name(i))
@@ -918,10 +569,7 @@ func _on_part_released(i: int, held: float) -> void:
 
 
 func _open_part_menu(slot: int) -> void:
-	_part_slot = slot
-	_part_edit.text = _name(slot)
-	_part_menu.title = "Rename " + _name(slot)
-	_part_menu.popup_centered_clamped(Vector2i(600, 420), 0.95)
+	_part_menu.open(slot, _name(slot), _gain(slot))
 
 
 func _show_buttons() -> void:
@@ -930,23 +578,24 @@ func _show_buttons() -> void:
 	match _take:
 		"listening":
 			_rec.text = "■ Done"
-			_paint(_rec, ALARM if _blink < 0.5 else ALARM.darkened(0.4))
+			Ui.paint(_rec, Ui.ALARM if _blink < 0.5 else Ui.ALARM.darkened(0.4))
 		"cutting":
 			_rec.text = "… cutting"
-			_paint(_rec, ALARM.darkened(0.5))
+			Ui.paint(_rec, Ui.ALARM.darkened(0.5))
 		_:
 			_rec.text = "■ Done" if recording else "● Record"
-			_paint(_rec, ALARM if recording and _blink < 0.5 else ALARM.darkened(0.2))
+			Ui.paint(_rec, Ui.ALARM if recording and _blink < 0.5 else Ui.ALARM.darkened(0.2))
 	var playing: bool = _loop.get("playing", -1) >= 0
-	_rename_button.visible = (playing or not _order.is_empty()) and _take == ""
+	_rename_button.visible = (playing or not _song.order.is_empty()) and _take == ""
+	_undo_button.visible = _loop.get("undo", -1) >= 0 and _take == ""
 	_actions.visible = playing and _take == ""
 	if _actions.visible:
 		var name := _name(_loop.get("playing", -1))
 		_retake_button.text = "↻ %s again" % name
 		_delete_button.text = "✕ Delete %s" % name
-	_song_button.disabled = not playing and _arrangement().is_empty()
+	_song_button.disabled = not playing and _song.entries().is_empty()
 	_song_button.text = "■ Stop" if playing else "▶ Song"
-	_paint(_song_button, Color(0.2, 0.22, 0.22) if playing else PEDAL.lightened(0.25))
+	Ui.paint(_song_button, Color(0.2, 0.22, 0.22) if playing else Ui.PEDAL.lightened(0.25))
 
 
 func _on_take_event(kind: String, slot: int, bars: int, bpm: float, passes: int, choices: PackedInt32Array,
@@ -957,6 +606,8 @@ func _on_take_event(kind: String, slot: int, bars: int, bpm: float, passes: int,
 		_take = kind if kind in ["listening", "cutting"] else ""
 	match kind:
 		"listening":
+			_quiet_for_take()
+			_opened = ""
 			_choices.visible = false
 			_msg.text = "Listening: just play.\nTap ■ Done whenever you like."
 		"hearing":
@@ -965,8 +616,7 @@ func _on_take_event(kind: String, slot: int, bars: int, bpm: float, passes: int,
 		"cutting":
 			_msg.text = "Cutting the loop …"
 		"took":
-			if not slot in _order:
-				_order.append(slot)
+			_song.add(slot)
 			_names_in = 0.0
 			_slot_names = guitar.slot_names()
 			_session_changed()
@@ -985,6 +635,12 @@ func _on_take_event(kind: String, slot: int, bars: int, bpm: float, passes: int,
 			_msg.text = reasons.get(why, why)
 
 
+## Through the loudspeaker, the song to play along with would be in the recording.
+func _quiet_for_take() -> void:
+	if guitar.get_knob("speaker") > 0.5:
+		_backing.stop()
+
+
 func _show_choices(choices: PackedInt32Array, start: int, bars: int, available: int, grid: bool) -> void:
 	for c in _choices.get_children():
 		_choices.remove_child(c)
@@ -992,47 +648,15 @@ func _show_choices(choices: PackedInt32Array, start: int, bars: int, available: 
 	_choices.visible = available > 1 or choices.size() > 1
 	if choices.size() > 1:
 		for suggestion in choices:
-			_big(_choices, "%d bars" % suggestion, GOLD.darkened(0.6),
+			Ui.big(_choices, "%d bars" % suggestion, Ui.GOLD.darkened(0.6),
 				func() -> void: guitar.take_length(suggestion))
-	_big(_choices, "Trim…", PEDAL.darkened(0.35),
-		func() -> void: _trim_take(start, bars, available, choices[0], grid))
+	Ui.big(_choices, "Trim…", Ui.PEDAL.darkened(0.35),
+		func() -> void: _open_trim(start, bars, available, choices[0], grid))
 
 
-func _trim_take(start: int, bars: int, available: int, suggested: int, grid: bool) -> void:
-	var slot := _trim_slot
-	var dialog := ConfirmationDialog.new()
-	dialog.title = "Trim " + _name(_trim_slot)
-	dialog.ok_button_text = "Apply and play"
-	var box := VBoxContainer.new()
-	dialog.add_child(box)
-	var first := SpinBox.new()
-	first.prefix = "First bar"
-	first.min_value = 1
-	first.max_value = available
-	first.value = mini(start + 1, available)
-	box.add_child(first)
-	var last := SpinBox.new()
-	last.prefix = "Last bar"
-	last.min_value = 1
-	last.max_value = available
-	last.value = mini(start + bars, available)
-	box.add_child(last)
-	first.value_changed.connect(func(value: float) -> void:
-		if value > last.value:
-			last.value = value)
-	last.value_changed.connect(func(value: float) -> void:
-		if value < first.value:
-			first.value = value)
-	_big(box, "Use suggested %d bars" % suggested, PEDAL.darkened(0.35), func() -> void:
-		if grid:
-			guitar.trim_take(slot, 0, suggested)
-		else:
-			guitar.take_length(suggested)
-		dialog.queue_free())
-	dialog.confirmed.connect(func() -> void:
-		guitar.trim_take(slot, int(first.value) - 1, int(last.value))
-		dialog.queue_free())
-	dialog.canceled.connect(dialog.queue_free)
+func _open_trim(start: int, bars: int, available: int, suggested: int, grid: bool) -> void:
+	var dialog := preload("res://trim_dialog.gd").new()
+	dialog.setup(guitar, _trim_slot, _name(_trim_slot), start, bars, available, suggested, grid)
 	add_child(dialog)
 	dialog.popup_centered_clamped(Vector2i(640, 350), 0.95)
 
@@ -1041,22 +665,24 @@ func _on_loop_event(kind: String, slot: int, bars: int, why: String) -> void:
 	match kind:
 		"count_in":
 			_choices.hide()
+			_quiet_for_take()
 			_msg.text = "Counting in …"
 		"recording":
 			_choices.hide()
+			_quiet_for_take()
 			_msg.text = "Recording %s: tap ■ Done at the end" % _name(slot)
 		"recorded":
-			if not slot in _order:
-				_order.append(slot)
+			_song.add(slot)
 			_session_changed()
 			_msg.text = "%s: %d bars" % [_name(slot), bars]
 			_show_song()
 		"loaded":
-			if not slot in _order:
-				_order.append(slot)
-			_restore_arrangement()
-			_msg.text = "Opened: %s. ▶ plays the song." % _song_name if _song_name != "" else "Carry on where you left off."
+			_song.loaded(slot)
+			if _opened != "":
+				_msg.text = _opened
 			_show_song()
+		"playing":
+			_backing.stop()
 		"queued":
 			_msg.text = "%s comes at the loop end" % _name(slot)
 		"stopped":
@@ -1065,14 +691,17 @@ func _on_loop_event(kind: String, slot: int, bars: int, why: String) -> void:
 		"cleared":
 			if slot == _trim_slot:
 				_choices.hide()
-			_order.erase(slot)
+			_song.remove(slot)
 			_session_changed()
-			var kept := []
-			for e in _song:
-				if e[0] != slot:
-					kept.append(e)
-			_song = kept
 			_msg.text = "%s deleted" % _name(slot)
+			_show_song()
+		"restored":
+			_choices.hide()
+			_song.restore(slot)
+			_names_in = 0.0
+			_slot_names = guitar.slot_names()
+			_session_changed()
+			_msg.text = "%s is back: %d bars" % [_name(slot), bars]
 			_show_song()
 		"refused":
 			var reasons := {
@@ -1096,203 +725,23 @@ func _fit_window() -> void:
 	window.position = free.position + (free.size - size) / 2
 
 
-func _build_voice(parent: Node) -> void:
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 8)
-	parent.add_child(row)
-	var voice := CheckButton.new()
-	voice.text = "Voice"
-	voice.tooltip_text = "Record and play parts by voice (700 MB download the first time)."
-	voice.toggled.connect(func(on: bool) -> void:
-		if on:
-			_voice_msg.text = "Starting voice …"
-			guitar.start_voice(OS.get_user_data_dir().path_join("models"))
-		else:
-			_downloading = false
-			_voice_msg.text = ""
-			guitar.stop_voice())
-	row.add_child(voice)
-	var wake := CheckButton.new()
-	wake.text = "Only after \"Pal\""
-	wake.toggled.connect(func(on: bool) -> void: guitar.voice_wake(on))
-	row.add_child(wake)
-	_voice_msg = _label(parent, "", 20)
-
-
-func _on_voice_event(kind: String, text: String, understood: bool) -> void:
-	_downloading = kind == "downloading"
-	if _voice_msg == null:
-		return
-	match kind:
-		"downloading":
-			_voice_msg.text = "Loading the voice models …"
-		"ready":
-			_voice_msg.text = "Listening"
-		"heard":
-			_voice_msg.text = ("Heard: %s" if understood else "Heard, no command: %s") % text
-		"failed":
-			_voice_msg.text = "Voice: " + text
-			printerr("guitar_pal: voice: ", text)
-
-
-func _group(parent: Node, group: Array) -> Control:
-	var box := VBoxContainer.new()
-	parent.add_child(box)
-	var caption := _label(box, group[0])
-	caption.add_theme_color_override("font_color", GOLD)
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 4)
-	box.add_child(row)
-	for f in group[1]:
-		row.add_child(_fader(f[0], f[1], f[2]))
-	return box
-
-
-func _fader(knob: String, text: String, unit: String) -> Control:
-	var r: PackedFloat32Array = guitar.knob_range(knob)
-	var col := VBoxContainer.new()
-	col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	col.add_theme_constant_override("separation", 6)
-	var shown := _label(col, "")
-	shown.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	var slider := VSlider.new()
-	slider.min_value = r[0]
-	slider.max_value = r[1]
-	slider.step = (r[1] - r[0]) / 200.0
-	slider.value = _knobs.get(knob, r[2])
-	slider.custom_minimum_size = Vector2(80, 230)
-	slider.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-	slider.add_theme_stylebox_override("slider", _box(Color(0.04, 0.05, 0.05), 6, Color(0, 0, 0, 0), 0, 0, 5))
-	var fill := _box(GOLD, 6, Color(0, 0, 0, 0), 0, 0, 5)
-	slider.add_theme_stylebox_override("grabber_area", fill)
-	slider.add_theme_stylebox_override("grabber_area_highlight", fill)
-	var cap := _cap()
-	slider.add_theme_icon_override("grabber", cap)
-	slider.add_theme_icon_override("grabber_highlight", cap)
-	col.add_child(slider)
-	var caption := _label(col, text, 20)
-	caption.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	var show := func(v: float) -> void: shown.text = _fmt(v, unit, r)
-	show.call(slider.value)
-	slider.value_changed.connect(func(v: float) -> void:
-		show.call(v)
-		guitar.set_knob(knob, v)
-		_changed())
-	_faders[knob] = slider
-	return col
-
-
-func _fmt(v: float, unit: String, r: PackedFloat32Array) -> String:
-	match unit:
-		"ms":
-			return "%d" % roundi(v)
-		"s":
-			return "%.1f" % v
-		"dB":
-			return "%+d" % roundi(v)
-	return "%.1f" % (10.0 * (v - r[0]) / (r[1] - r[0]))
-
-
-## A fader cap: a light block with a dark line across.
-func _cap() -> Texture2D:
-	var img := Image.create(64, 32, false, Image.FORMAT_RGBA8)
-	img.fill(Color(0.88, 0.88, 0.84))
-	img.fill_rect(Rect2i(0, 0, 64, 3), Color(1, 1, 1))
-	img.fill_rect(Rect2i(0, 29, 64, 3), Color(0.45, 0.45, 0.42))
-	img.fill_rect(Rect2i(5, 14, 54, 4), Color(0.1, 0.1, 0.1))
-	return ImageTexture.create_from_image(img)
-
-
-func _box(bg: Color, radius: int, border: Color, border_w: int, pad: int, thickness := 0) -> StyleBoxFlat:
-	var b := StyleBoxFlat.new()
-	b.bg_color = bg
-	b.set_corner_radius_all(radius)
-	b.border_color = border
-	b.set_border_width_all(border_w)
-	b.set_content_margin_all(pad)
-	if thickness > 0:
-		b.content_margin_left = thickness
-		b.content_margin_right = thickness
-	return b
-
-
-func _label(parent: Node, text: String, size := 0) -> Label:
-	var l := Label.new()
-	l.text = text
-	if size > 0:
-		l.add_theme_font_size_override("font_size", size)
-	l.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.7))
-	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	parent.add_child(l)
-	return l
-
-
 func _on_started(mic: String, sample_rate: int, bluetooth: bool) -> void:
 	print("guitar_pal: started, Microphone: %s, %d Hz" % [mic, sample_rate])
 	_info.text = "Bluetooth audio" if bluetooth else "Microphone ready"
 	_audio_hint.text = "Loop playback works over Bluetooth. Live monitoring has a delay." if bluetooth else ""
 	_audio_hint.visible = bluetooth
-	for knob in _faders:
-		guitar.set_knob(knob, _faders[knob].value)
+	_effects.send()
 	_apply_settings()
 	_slot_names = guitar.slot_names()
-	_order.clear()
 	_song.clear()
 	_show_song()
-	if Settings.arrangements().get_value("session", "kept", false):
-		_restore_session()
-
-
-func _on_guard(on: bool) -> void:
-	_notches.clear()
-	_ducked = false
-	_status.text = "Speaker: howl guard on" if on else "Headphones"
-
-
-func _on_notch(freq: float, depth_db: float) -> void:
-	_notches[int(freq)] = depth_db
-	_howl_left = 1.5
-	_show_status()
-
-
-func _on_released(freq: float) -> void:
-	_notches.erase(int(freq))
-	_show_status()
-
-
-func _show_status() -> void:
-	if _ducked:
-		_status.text = "Howling! Turned down: move the phone away from the guitar."
-	elif _notches.is_empty():
-		_status.text = "Speaker: howl guard on"
+	if _library.restore_session():
+		_on_song_loading()
+	# The audio was opened again: the song to play along with has to go in again too.
+	if _backing.visible:
+		_importer.reopen(_backing.song_name)
 	else:
-		var parts: PackedStringArray = []
-		for f in _notches:
-			parts.append("%.1f kHz" % (f / 1000.0) if f >= 1000 else "%d Hz" % f)
-		_status.text = "Howl damped: " + ", ".join(parts)
-
-
-func _on_note(note_name: String, midi: int, cents: float) -> void:
-	_note = note_name
-	_midi = midi
-	_cents = cents
-	_show_music()
-
-
-func _on_note_off(_off: int) -> void:
-	_note = ""
-	_show_music()
-
-
-func _on_chord(chord_name: String) -> void:
-	_chord = chord_name
-	_show_music()
-
-
-func _on_beat(bpm: float) -> void:
-	_bpm = bpm
-	_pulse = 1.0
-	_show_music()
+		_importer.on_audio_restarted()
 
 
 ## The flower takes the colour of the part playing (red while recording, its rim pulsing on the beat).
@@ -1307,25 +756,16 @@ func _show_dial(mat: ShaderMaterial, delta: float) -> void:
 		want = SLOT_COLORS[playing].darkened(0.2)
 	_tint = _tint.lerp(want, 1.0 - exp(-delta * 3.0))
 	mat.set_shader_parameter("tint", _tint)
-	var beat := _pulse
+	var beat := _dial.pulse
 	if _loop.get("running", false):
 		beat = pow(1.0 - float(_loop.get("beat_phase", 0.0)), 3.0)
 	mat.set_shader_parameter("rim_glow", 1.0 + (2.5 * beat if recording else 0.0))
 
 	var song := []
-	for e in _arrangement():
+	for e in _song.entries():
 		song.append([_name(e[0]) + ("" if e[1] == 1 else " ×%d" % e[1]), SLOT_COLORS[e[0] % SLOT_COLORS.size()]])
 	_dial.song = song
 	_dial.song_at = _loop.get("song_part", -1)
 	_dial.loop = _loop
 	_dial.tint = _tint
 	_dial.queue_redraw()
-
-
-func _show_music() -> void:
-	_dial.note_text = _note
-	_dial.note_pc = _midi % 12 if _note != "" else -1
-	_dial.cents = _cents
-	if _dial.chord != _chord:
-		_dial.set_chord(_chord)
-	_dial.bpm = _bpm

@@ -17,10 +17,15 @@
 //! must be heard exactly. In a short utterance, a word one sound off a single slot's name stands for it:
 //! Parakeet hears "Chorus" as "cause" and "Verse" as "first" when there is no sentence around them.
 
+mod numbers;
+mod sound;
+
 use fx::looper::LoopSnapshot;
 
 use crate::control::Command;
 use crate::looper::{LoopAction, SYNONYMS, Slots};
+use numbers::{meter, number_ending_at, number_starting_at};
+use sound::{cologne, edits, sounds_like};
 
 /// Words that wake the grammar when `Grammar::wake` is set; Parakeet tends to write "Pal" as "Paul".
 const WAKE: [&str; 3] = ["pal", "paul", "pell"];
@@ -197,78 +202,6 @@ fn nearest_slot(words: &[String], slots: &Slots) -> Option<String> {
     best.filter(|_| !tie).map(|(_, n)| n.to_string())
 }
 
-/// `word` as heard is `target`: the same, or alike as described at the top.
-fn sounds_like(word: &str, target: &str) -> bool {
-    if word == target {
-        return true;
-    }
-    let (w, t) = (word.chars().count(), target.chars().count());
-    if w < 4 || t < 4 || !word.chars().all(char::is_alphabetic) || !target.chars().all(char::is_alphabetic) {
-        return false;
-    }
-    let code = cologne(word);
-    (code.len() >= 2 && code == cologne(target)) || (w >= 6 && t >= 6 && edits(word, target) <= 1)
-}
-
-/// The Kölner Phonetik code of a lower-case word: letters that sound alike in German get the same digit.
-fn cologne(word: &str) -> String {
-    let c: Vec<char> = word.chars().collect();
-    let mut raw = String::new();
-    for (i, &ch) in c.iter().enumerate() {
-        let prev = i.checked_sub(1).map(|j| c[j]);
-        let next = c.get(i + 1).copied();
-        let code = match ch {
-            'a' | 'e' | 'i' | 'j' | 'o' | 'u' | 'y' | 'ä' | 'ö' | 'ü' => "0",
-            'b' => "1",
-            'p' if next == Some('h') => "3",
-            'p' => "1",
-            'd' | 't' if matches!(next, Some('c' | 's' | 'z' | 'ß')) => "8",
-            'd' | 't' => "2",
-            'f' | 'v' | 'w' => "3",
-            'g' | 'k' | 'q' => "4",
-            'c' if i == 0 && matches!(next, Some('a' | 'h' | 'k' | 'l' | 'o' | 'q' | 'r' | 'u' | 'x')) => "4",
-            'c' if i > 0
-                && matches!(next, Some('a' | 'h' | 'k' | 'o' | 'q' | 'u' | 'x'))
-                && !matches!(prev, Some('s' | 'z')) =>
-            {
-                "4"
-            }
-            'c' | 's' | 'z' | 'ß' => "8",
-            'x' if matches!(prev, Some('c' | 'k' | 'q')) => "8",
-            'x' => "48",
-            'l' => "5",
-            'm' | 'n' => "6",
-            'r' => "7",
-            _ => "",
-        };
-        raw.push_str(code);
-    }
-    let mut out = String::new();
-    for (i, d) in raw.chars().enumerate() {
-        if out.ends_with(d) || (d == '0' && i > 0) {
-            continue;
-        }
-        out.push(d);
-    }
-    out
-}
-
-/// Levenshtein distance.
-fn edits(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut diag = row[0];
-        row[0] = i + 1;
-        for (j, &cb) in b.iter().enumerate() {
-            let next = (row[j + 1] + 1).min(row[j] + 1).min(diag + usize::from(ca != cb));
-            diag = row[j + 1];
-            row[j + 1] = next;
-        }
-    }
-    row[b.len()]
-}
-
 fn song(words: &[String]) -> Song {
     let mut song = Song { genre: words.iter().find(|w| GENRES.contains(&w.as_str())).cloned(), ..Song::default() };
     for (i, w) in words.iter().enumerate() {
@@ -283,167 +216,6 @@ fn song(words: &[String]) -> Song {
         song.key = song.key.or(key(words, i));
     }
     song
-}
-
-/// The longest number that ends at `words[end]` ("one hundred and thirty", "hundert dreißig", "130").
-fn number_ending_at(words: &[String], end: usize) -> Option<u32> {
-    (end.saturating_sub(4)..=end).find_map(|start| number_of(&words[start..=end]))
-}
-
-fn number_starting_at(words: &[String], start: usize) -> Option<u32> {
-    (1..=5).rev().find_map(|len| words.get(start..start + len).and_then(number_of))
-}
-
-/// `words` as exactly one number: [one..nine] hundred [and] [tens] [ones], or a single number word.
-fn number_of(words: &[String]) -> Option<u32> {
-    let value = |w: &String| match number(w) {
-        Some(Num::Value(v)) => Some(v),
-        _ => None,
-    };
-    let mut rest = words;
-    let mut total = 0;
-    if let Some(h) = words.iter().position(|w| matches!(number(w), Some(Num::Hundred))) {
-        total = match &words[..h] {
-            [] => 100,
-            [m] => value(m).filter(|m| (1..10).contains(m))? * 100,
-            _ => return None,
-        };
-        rest = &words[h + 1..];
-        if rest.first().is_some_and(|w| is_joiner(w)) {
-            rest = &rest[1..];
-        }
-    }
-    let below_hundred = match rest {
-        [] if total > 0 => 0,
-        [w] => value(w)?,
-        [tens, ones] => {
-            let (t, o) = (value(tens)?, value(ones)?);
-            if t >= 20 && t % 10 == 0 && t < 100 && (1..10).contains(&o) { t + o } else { return None }
-        }
-        _ => return None,
-    };
-    if total > 0 && below_hundred >= 100 {
-        return None;
-    }
-    Some(total + below_hundred)
-}
-
-fn is_joiner(w: &str) -> bool {
-    w == "and" || w == "und"
-}
-
-enum Num {
-    Value(u32),
-    Hundred,
-}
-
-const ONES_EN: [&str; 20] = [
-    "zero",
-    "one",
-    "two",
-    "three",
-    "four",
-    "five",
-    "six",
-    "seven",
-    "eight",
-    "nine",
-    "ten",
-    "eleven",
-    "twelve",
-    "thirteen",
-    "fourteen",
-    "fifteen",
-    "sixteen",
-    "seventeen",
-    "eighteen",
-    "nineteen",
-];
-const TENS_EN: [&str; 10] = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
-const ONES_DE: [&str; 20] = [
-    "null",
-    "eins",
-    "zwei",
-    "drei",
-    "vier",
-    "fünf",
-    "sechs",
-    "sieben",
-    "acht",
-    "neun",
-    "zehn",
-    "elf",
-    "zwölf",
-    "dreizehn",
-    "vierzehn",
-    "fünfzehn",
-    "sechzehn",
-    "siebzehn",
-    "achtzehn",
-    "neunzehn",
-];
-const TENS_DE: [&str; 10] =
-    ["", "", "zwanzig", "dreißig", "vierzig", "fünfzig", "sechzig", "siebzig", "achtzig", "neunzig"];
-
-fn number(w: &str) -> Option<Num> {
-    if let Ok(v) = w.parse() {
-        return Some(Num::Value(v));
-    }
-    if w == "hundred" || w == "hundert" {
-        return Some(Num::Hundred);
-    }
-    let pos = |list: &[&str], w: &str| list.iter().position(|x| *x == w).map(|v| v as u32);
-    if let Some(v) = pos(&ONES_EN, w).or_else(|| pos(&TENS_EN[2..], w).map(|t| (t + 2) * 10)) {
-        return Some(Num::Value(v));
-    }
-    german(w).map(Num::Value)
-}
-
-/// German numbers are one word: "hundertdreißig", "einhundertfünfundzwanzig", "neunzig", "ein".
-fn german(w: &str) -> Option<u32> {
-    if let Some((left, right)) = w.split_once("hundert") {
-        let h = match left {
-            "" | "ein" => 1,
-            l => german(l).filter(|&v| v < 10)?,
-        };
-        let rest = if right.is_empty() { 0 } else { german(right.trim_start_matches("und"))? };
-        return Some(h * 100 + rest);
-    }
-    let pos = |list: &[&str], w: &str| list.iter().position(|x| *x == w).map(|v| v as u32);
-    if w == "ein" || w == "eine" {
-        return Some(1);
-    }
-    if let Some(v) = pos(&ONES_DE, w).or_else(|| pos(&TENS_DE, w).filter(|&t| t >= 2).map(|t| t * 10)) {
-        return Some(v);
-    }
-    let (one, ten) = w.split_once("und")?;
-    let one = if one == "ein" { 1 } else { pos(&ONES_DE[1..10], one)? + 1 };
-    Some(pos(&TENS_DE, ten).filter(|&t| t >= 2)? * 10 + one)
-}
-
-/// "3/4", "6/8", "dreiviertel", "drei viertel", "three four", "waltz": the beats of a bar.
-fn meter(w: &str, next: Option<&str>) -> Option<u32> {
-    let beats = |n: u32| (1..=16).contains(&n).then_some(n);
-    if let Some((n, d)) = w.split_once('/') {
-        let (n, d) = (n.parse().ok()?, d.parse::<u32>().ok()?);
-        return matches!(d, 2 | 4 | 8 | 16).then(|| beats(n)).flatten();
-    }
-    if w == "walzer" || w == "waltz" {
-        return Some(3);
-    }
-    for unit in ["viertel", "achtel"] {
-        if let Some(n) = w.strip_suffix(unit).filter(|n| !n.is_empty()) {
-            return german(n).and_then(beats);
-        }
-    }
-    let value = |w: &str| match number(w) {
-        Some(Num::Value(v)) => Some(v),
-        _ => None,
-    };
-    match next {
-        Some("viertel" | "achtel" | "four" | "eight") if w.parse::<u32>().is_err() => value(w).and_then(beats),
-        _ => None,
-    }
 }
 
 /// A note name followed by "major"/"minor"/"dur"/"moll" at `words[i]`, or "B flat major" and the like.

@@ -157,6 +157,10 @@ Up to eight named parts share a bar grid. The first automatic recording establis
 For manual timing choose a fixed tempo and meter in settings. The tempo stays fixed while parts exist.
 **Done** automatically cuts the take and starts playback. Use **Trim…** to adjust the first and last
 bar of the latest take. **Apply and play** auditions the new range, and the suggested cut can be restored.
+**Undo** takes back the last deleted part, retake or trim, one step; pressing it again after a retake or
+trim returns the newer version. It is forgotten when another song is opened or the app is closed.
+Hold a part to set its volume or to export it as WAV; **Songs** exports the whole song in its order.
+**Fade out on Stop** in the settings lets a loop fade away instead of stopping at once.
 The looper keeps 60 seconds of clean stereo input in a ring. Loop seams crossfade over 5 ms.
 The Sync control compensates for monitoring latency. In standalone speaker mode, recording over
 a playing loop is restricted to avoid recording the speaker again.
@@ -167,13 +171,36 @@ The same commands go to `fx.control` as JSON, slots by name:
 |---|---|
 | `loop` | `action`: `select` (empty: record; recording: end the take; full: play), `record`, `play`, `clear`, `stop`, `reset`; `slot` (not for `stop`, `reset`) |
 | `loop_tempo` | `bpm`, `beats_per_bar` |
+| `undo` | none; takes back the last delete, retake or trim |
 | `metronome` | `on` |
 | `loop_switch` | `at_loop_end` |
 | `rename_slot` | `slot`, `name` |
+| `part_volume` | `slot`, `gain` (1 = as recorded) |
+| `stop_fade` | `seconds`; 0 stops at once |
 
-`loop.status` reports `count_in`, `recording`, `recorded` (`bars`), `playing`, `queued`, `stopped` and
-`cleared`, all with `slot` (an index into the names), plus `tempo` and `refused` (`why`: empty, busy, tempo,
+`loop.status` reports `count_in`, `recording`, `recorded` (`bars`), `playing`, `queued`, `stopped`,
+`cleared` and `restored` (`bars`), all with `slot` (an index into the names), plus `tempo` and `refused` (`why`: empty, busy, tempo,
 slot). `Guitar::loop_state` gives the bar, the beat and the countdown for every UI frame.
+
+### Pedal
+
+Bluetooth pedals and page turners act as keyboards. By default Page Down records and ends the take,
+Page Up plays and stops the song, and → plays the next part. The settings change the keys.
+Tested with simulated key presses, not yet with a real pedal.
+
+### Play along with a song
+
+**Songs → Import a song** opens a WAV or MP3 file of up to 12 minutes, finds its beat and its sections and
+shows them before anything is saved. The names (verse, chorus, bridge, ...) are guesses: ▶ plays a section,
+a tap renames it, renames all that sound like it, or joins it with the next.
+
+- **As one song** keeps the file whole. Tap a section to go there on the next bar line, or repeat it. It plays
+  beside the effects, not through them, and never into a take, unless the microphone hears it.
+- **As parts** makes a loop of every different section and an arrangement of their order. Up to eight parts of
+  at most 32 bars or 60 seconds; the dialog says why when a song doesn't fit.
+
+The song needs a steady beat, in the meter chosen in the settings. The detection has been measured with
+synthetic songs only. When a voice is louder than the band, verses may not be recognised as the same part.
 
 ## Voice
 

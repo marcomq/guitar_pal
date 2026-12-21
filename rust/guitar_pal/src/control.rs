@@ -27,6 +27,7 @@ use mq_bridge::blocking_handler::{HandlerContext, ThreadedHandler};
 use mq_bridge::get_or_create_channel;
 use mq_bridge::models::{Endpoint, MemoryConfig, Middleware};
 use mq_bridge::{CanonicalMessage, DeployedTopology, Handled, HandlerError, Publisher, Route, Topology};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 
@@ -99,6 +100,15 @@ pub enum Command {
     LoopSwitch {
         at_loop_end: bool,
     },
+    /// The volume of the part in `slot`: 1 as recorded, up to `fx::looper::MAX_GAIN`.
+    PartVolume {
+        slot: usize,
+        gain: f32,
+    },
+    /// A playing loop fades out over this long on `LoopAction::Stop`; 0 stops at once.
+    StopFade {
+        seconds: f32,
+    },
     RenameSlot {
         slot: String,
         name: String,
@@ -109,6 +119,9 @@ pub enum Command {
     Retake {
         slot: usize,
     },
+    /// Takes back the last deleted part, retake or trim (`LoopSnapshot::undo` has its slot); again, and the newer
+    /// loop returns.
+    Undo,
     /// The other length the last take offered (`LoopStatus::Took::choices`).
     TakeLength {
         bars: u32,
@@ -196,10 +209,10 @@ impl Control {
             );
         let (topology, commands, status, loop_status, voice_status) = rt.block_on(async {
             let topology = topology.deploy().await.map_err(|e| routes_error(format!("{:#}", e.source)))?;
-            let commands = Publisher::new(Endpoint::new_memory(CONTROL, CAPACITY)).await.map_err(routes_error)?;
-            let status = Publisher::new(Endpoint::new_memory(STATUS, CAPACITY)).await.map_err(routes_error)?;
-            let loop_status = Publisher::new(Endpoint::new_memory(LOOP, CAPACITY)).await.map_err(routes_error)?;
-            let voice_status = Publisher::new(Endpoint::new_memory(VOICE, CAPACITY)).await.map_err(routes_error)?;
+            let commands = publisher(CONTROL).await?;
+            let status = publisher(STATUS).await?;
+            let loop_status = publisher(LOOP).await?;
+            let voice_status = publisher(VOICE).await?;
             Ok::<_, Error>((topology, commands, status, loop_status, voice_status))
         })?;
         Ok(Self { rt, topology: Some(topology), commands, status, loop_status, voice_status })
@@ -217,11 +230,7 @@ impl Control {
 
     /// Everything published on `[fx.status]` since the last call.
     pub fn drain_status(&self) -> Vec<Status> {
-        get_or_create_channel(&MemoryConfig::new(STATUS, Some(CAPACITY)))
-            .drain_messages()
-            .iter()
-            .filter_map(|m| serde_json::from_slice(&m.payload).ok())
-            .collect()
+        drain(STATUS)
     }
 
     /// A way into `[loop.status]`, for the looper's reporter.
@@ -240,29 +249,17 @@ impl Control {
 
     /// Everything published on `[voice.status]` since the last call.
     pub fn drain_voice(&self) -> Vec<VoiceStatus> {
-        get_or_create_channel(&MemoryConfig::new(VOICE, Some(CAPACITY)))
-            .drain_messages()
-            .iter()
-            .filter_map(|m| serde_json::from_slice(&m.payload).ok())
-            .collect()
+        drain(VOICE)
     }
 
     /// Everything published on `[loop.status]` since the last call.
     pub fn drain_loop(&self) -> Vec<LoopStatus> {
-        get_or_create_channel(&MemoryConfig::new(LOOP, Some(CAPACITY)))
-            .drain_messages()
-            .iter()
-            .filter_map(|m| serde_json::from_slice(&m.payload).ok())
-            .collect()
+        drain(LOOP)
     }
 
     /// Everything published on `[music.events]` since the last call.
     pub fn drain_music(&self) -> Vec<Music> {
-        get_or_create_channel(&MemoryConfig::new(MUSIC, Some(CAPACITY)))
-            .drain_messages()
-            .iter()
-            .filter_map(|m| serde_json::from_slice(&m.payload).ok())
-            .collect()
+        drain(MUSIC)
     }
 }
 
@@ -272,6 +269,19 @@ impl Drop for Control {
             self.rt.block_on(topology.stop());
         }
     }
+}
+
+async fn publisher(topic: &str) -> Result<Publisher> {
+    Publisher::new(Endpoint::new_memory(topic, CAPACITY)).await.map_err(routes_error)
+}
+
+/// Everything published on `topic` since the last call; what doesn't parse is left out.
+fn drain<T: DeserializeOwned>(topic: &str) -> Vec<T> {
+    get_or_create_channel(&MemoryConfig::new(topic, Some(CAPACITY)))
+        .drain_messages()
+        .iter()
+        .filter_map(|m| serde_json::from_slice(&m.payload).ok())
+        .collect()
 }
 
 fn apply(params: &Params, desk: Option<&Mutex<Desk>>, msg: &CanonicalMessage) -> std::result::Result<(), HandlerError> {
@@ -293,9 +303,15 @@ fn apply(params: &Params, desk: Option<&Mutex<Desk>>, msg: &CanonicalMessage) ->
             desk.set_switch_at_loop_end(at_loop_end);
             Ok(())
         }
+        Command::PartVolume { slot, gain } => desk.volume(slot, gain),
+        Command::StopFade { seconds } => {
+            desk.set_stop_fade(seconds);
+            Ok(())
+        }
         Command::RenameSlot { slot, name } => desk.rename(&slot, &name),
         Command::Take => desk.job(Job::Tap),
         Command::Retake { slot } => desk.job(Job::Retake(slot)),
+        Command::Undo => desk.undo(),
         Command::TakeLength { bars } => desk.job(Job::Choose(bars)),
         Command::TrimTake { slot, start, end } => desk.job(Job::Trim { slot, start, end }),
         Command::TakeSettings { settings } => desk.job(Job::Settings(settings)),

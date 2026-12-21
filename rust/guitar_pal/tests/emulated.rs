@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use guitar_pal::looper::{LoopAction, LoopStatus};
-use guitar_pal::{Command, Params, Status};
+use guitar_pal::{BackingCommand, Command, Export, Import, Params, Status};
 
 /// Samples at or above this count as clipped.
 const CLIP: f32 = 0.99;
@@ -230,6 +230,124 @@ fn a_retake_replaces_the_part_and_keeps_its_name() {
     assert!((bpm - 120.0).abs() < 0.5, "{bpm}");
     assert_eq!(session.guitar.slot_names()[0], "Verse");
     assert_eq!(session.guitar.loop_state().slot_bars.iter().filter(|&&b| b > 0).count(), 1);
+}
+
+/// After a retake and after a delete: the loop, its tempo and its name come back and sound as before.
+#[test]
+fn undo_brings_the_part_from_before_a_retake_and_a_delete_back() {
+    let session = Session::start(Params::default(), 4.0);
+    let silence = |s: f32| vec![0.0; (s * SR) as usize];
+    let undo = || Tap { at_s: 0.1, command: Command::Undo };
+    let verse = Player { repeats: 3, ..Player::default() }.play();
+    let (first, last) = (verse.downbeats[0] as f32 / SR, *verse.downbeats.last().unwrap() as f32 / SR);
+    let run = session.run(&verse.audio, &[take(first - 0.5), take(last + 0.1)], 3.0);
+    let (_, _, verse_bpm, _) = took(&run).expect("the verse");
+    let loop_level = |run: &Run| rms(&run.left()[run.left().len() - (2.0 * SR) as usize..]);
+    let original = loop_level(&run);
+    assert_eq!(session.guitar.loop_state().undo, None);
+
+    let again = Player { bpm: 120.0, progression: vec![AM, F, C, G], repeats: 3, seed: 5, ..Player::default() }.play();
+    let (first, last) = (again.downbeats[0] as f32 / SR, *again.downbeats.last().unwrap() as f32 / SR);
+    let retake = Tap { at_s: first - 0.5, command: Command::Retake { slot: 0 } };
+    let run = session.run(&again.audio, &[retake, take(last + 0.1)], 3.0);
+    let (_, _, bpm, _) = took(&run).expect("the retake");
+    assert!((bpm - 120.0).abs() < 0.5, "{bpm}");
+
+    let run = session.run(&silence(1.0), &[undo()], 4.0);
+    let st = session.guitar.loop_state();
+    assert!(run.events.iter().any(|(_, e)| *e == LoopStatus::Restored { slot: 0, bars: 4 }), "{:?}", run.events);
+    assert_eq!((st.bpm, st.playing, st.slot_bars[0]), (verse_bpm, Some(0), 4));
+    let restored = loop_level(&run);
+    println!("   the verse's loop {original:.4}, after undo {restored:.4}");
+    assert!(restored > 0.5 * original, "the verse plays on: {restored} vs {original}");
+
+    session.run(&silence(1.0), &[tap(0.1, LoopAction::Clear, Some("Verse"))], 1.0);
+    let st = session.guitar.loop_state();
+    assert_eq!((st.slot_bars[0], st.running, st.undo), (0, false, Some(0)));
+    session.run(&silence(1.0), &[undo()], 1.0);
+    let st = session.guitar.loop_state();
+    assert_eq!((st.bpm, st.playing, st.slot_bars[0], st.undo), (verse_bpm, None, 4, None));
+    assert_eq!(session.guitar.slot_names()[0], "Verse");
+}
+
+#[test]
+fn a_part_and_the_song_are_exported_while_the_part_plays() {
+    let session = Session::start(Params::default(), 4.0);
+    let verse = Player { repeats: 3, ..Player::default() }.play();
+    let (first, last) = (verse.downbeats[0] as f32 / SR, *verse.downbeats.last().unwrap() as f32 / SR);
+    let run = session.run(&verse.audio, &[take(first - 0.5), take(last + 0.1)], 1.0);
+    let (slot, bars, bpm, _) = took(&run).expect("the verse");
+    let dir = std::env::temp_dir().join(format!("guitar_pal_export_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let export = |what: Export, name: &str| {
+        let path = dir.join(name);
+        let done = session.guitar.export_wav(what, path.clone());
+        // The device only runs while there is input: the loop is copied out in its callbacks.
+        session.run(&vec![0.0; SR as usize], &[], 1.0);
+        done.recv_timeout(std::time::Duration::from_secs(20)).unwrap().unwrap();
+        guitar_pal::song::read_wav(&path).unwrap()
+    };
+    let (rate, part) = export(Export::Part(slot), "part.wav");
+    let bar_s = 4.0 * 60.0 / bpm;
+    let seconds = |v: &[f32]| v.len() as f32 / 2.0 / SR;
+    assert_eq!(rate, SR as u32);
+    assert!((seconds(&part) - bars as f32 * bar_s).abs() < 0.001, "{} s", seconds(&part));
+    let (_, song) = export(Export::Song(vec![(slot, 2)]), "song.wav");
+    let tail = seconds(&song) - 2.0 * bars as f32 * bar_s;
+    println!("   part {:.2} s rms {:.4}, song rms {:.4}, tail {tail:.2} s", seconds(&part), rms(&part), rms(&song));
+    assert!((0.1..10.0).contains(&tail), "the reverb rings out: {tail} s");
+    assert!(rms(&part) > 0.01 && rms(&song) > 0.01);
+    assert_eq!(session.guitar.loop_state().playing, Some(slot), "it plays on");
+    let done = session.guitar.export_wav(Export::Part(7), dir.join("empty.wav"));
+    assert!(done.recv_timeout(std::time::Duration::from_secs(5)).unwrap().is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_imported_song_plays_beside_a_loop() {
+    let session = Session::start(Params::default(), 3.0);
+    let dir = std::env::temp_dir().join(format!("guitar_pal_backing_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("song.wav");
+    let song = Player { repeats: 3, level: 0.3, ..Player::default() }.play();
+    let stereo: Vec<f32> = song.audio.iter().flat_map(|&s| [s, s]).collect();
+    guitar_pal::song::write_wav(&path, SR as u32, &stereo).unwrap();
+    let import = Import::open(&path, SR as u32, 4).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let first = &import.sheet.sections[0];
+    println!("   {:.1} BPM, {:?}", import.sheet.bpm, import.sheet.sections);
+    assert!((import.sheet.bpm - 90.0).abs() < 1.0);
+    assert!((first.start_s - song.downbeats[0] as f64 / SR as f64).abs() < 0.04);
+
+    let silence = |s: f32| vec![0.0; (s * SR) as usize];
+    let play = |command| {
+        session.guitar.backing(command).unwrap();
+        session.run(&silence(1.0), &[], 0.0).left()
+    };
+    let before = rms(&play(BackingCommand::Load(Some(import.track()))));
+    let heard = play(BackingCommand::Play(Some(0)));
+    let start = (first.start_s * SR as f64).round() as usize;
+    let off = (2000..40_000).map(|i| (heard[i] - song.audio[start + i]).abs()).fold(0.0, f32::max);
+    assert!(before < 0.001 && off < 0.002, "the song as it is, no effects: {off}, before {before}");
+    assert!(session.guitar.backing_state().playing);
+    let quiet = play(BackingCommand::Volume(0.0));
+    assert!(rms(&quiet[4800..]) < 0.001, "{}", rms(&quiet[4800..]));
+    play(BackingCommand::Stop);
+    assert!(!session.guitar.backing_state().playing);
+
+    let (begin, end) = (song.downbeats[0] as f32 / SR, *song.downbeats.last().unwrap() as f32 / SR);
+    let run = session.run(&song.audio, &[take(begin - 0.5), take(end + 0.1)], 1.0);
+    let (slot, ..) = took(&run).expect("a loop");
+    play(BackingCommand::Volume(1.0));
+    let both = play(BackingCommand::Play(Some(0)));
+    let without: Vec<f32> = (4800..40_000).map(|i| both[i] - song.audio[start + i]).collect();
+    println!("   loop and song {:.4}, without the song {:.4}", rms(&both[4800..40_000]), rms(&without));
+    assert!(rms(&without) > 0.01, "the loop sounds under the song");
+    assert!(session.guitar.backing_state().playing);
+    let alone = play(BackingCommand::Stop);
+    assert!(rms(&alone[4800..]) > 0.01, "and goes on without it");
+    assert_eq!(session.guitar.loop_state().playing, Some(slot));
+    play(BackingCommand::Load(None));
 }
 
 #[test]
