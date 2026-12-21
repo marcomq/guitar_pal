@@ -8,7 +8,7 @@ config/description="Guitar Pal: reverb and echo for the guitar"
 run/main_scene="res://main.tscn"
 run/max_fps=30
 config/features=PackedStringArray("4.7", "GL Compatibility")
-config/icon="res://icon.svg"
+config/icon="res://guitar_pal_icon.png"
 boot_splash/show_image=false
 boot_splash/bg_color=Color(0, 0, 0, 1)
 
@@ -20,6 +20,10 @@ window/size/window_width_override=450
 window/size/window_height_override=800
 window/handheld/orientation=1
 window/stretch/mode="canvas_items"
+
+[gui]
+
+theme/custom="res://ui_theme.tres"
 
 [input_devices]
 

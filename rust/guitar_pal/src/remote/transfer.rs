@@ -3,10 +3,10 @@ use crate::{Guitar, looper::Desk, song};
 use anyhow::{Result, anyhow, ensure};
 use fx::{
     clock::BarClock,
-    looper::{LoopCommand, MAX_BARS, MAX_SLOT_S, SLOTS, seam_frames},
+    looper::{LoopCommand, LoopState, MAX_BARS, MAX_SLOT_S, SLOTS, seam_frames},
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak, atomic::Ordering::Relaxed};
 
 pub(super) const CHUNK: usize = 256 * 1024;
 
@@ -26,6 +26,34 @@ pub(super) struct Received {
     pub source: usize,
     pub destination: usize,
     pub name: String,
+    pub version: PartVersion,
+}
+
+pub(super) struct PartVersion {
+    state: Weak<LoopState>,
+    generation: u64,
+    edits: u64,
+    revision: u64,
+}
+
+impl PartVersion {
+    fn new(desk: &Desk, state: &Arc<LoopState>, slot: usize) -> Self {
+        Self {
+            state: Arc::downgrade(state),
+            generation: desk.generation(),
+            edits: desk.slot_edits(slot),
+            revision: state.slot_revision[slot].load(Relaxed),
+        }
+    }
+
+    pub fn matches(&self, desk: &Desk, slot: usize) -> bool {
+        desk.attached().is_some_and(|(_, state)| {
+            self.state.as_ptr() == Arc::as_ptr(&state)
+                && self.generation == desk.generation()
+                && self.edits == desk.slot_edits(slot)
+                && self.revision == state.slot_revision[slot].load(Relaxed)
+        })
+    }
 }
 
 impl Header {
@@ -52,14 +80,30 @@ impl Header {
     }
 }
 
-pub(super) fn export(desk: &Mutex<Desk>, slot: usize) -> Result<(Header, Vec<u8>)> {
-    let (rate, state, name) = {
+pub(super) fn export(desk: &Mutex<Desk>, slot: usize) -> Result<(Header, Vec<u8>, PartVersion)> {
+    let (rate, state, name, version) = {
         let d = desk.lock().unwrap();
         let (rate, state) = d.attached().ok_or_else(|| anyhow!("Audio stopped"))?;
-        ensure!(slot < SLOTS && state.snapshot().slot_bars[slot] > 0, "Empty slot");
-        (rate, state.snapshot(), d.slots().names()[slot].clone())
+        ensure!(slot < SLOTS, "Invalid slot");
+        let version = PartVersion::new(&d, &state, slot);
+        let snapshot = state.snapshot();
+        ensure!(snapshot.slot_bars[slot] > 0, "Empty slot");
+        (rate, snapshot, d.slots().names()[slot].clone(), version)
     };
-    let (pcm, frames) = Guitar::export(desk, slot)?;
+    let (pcm, frames, revision) = Guitar::export(desk, slot)?;
+    {
+        let d = desk.lock().unwrap();
+        let current = d.attached().ok_or_else(|| anyhow!("Audio stopped"))?.1.snapshot();
+        ensure!(
+            revision == version.revision
+                && d.slots().names()[slot] == name
+                && current.slot_bars[slot] == state.slot_bars[slot]
+                && current.bpm == state.bpm
+                && current.beats_per_bar == state.beats_per_bar
+                && version.matches(&d, slot),
+            "Part changed during export"
+        );
+    }
     let revision = getrandom::u64().map_err(|e| anyhow!("{e}"))?.max(1);
     let header = Header {
         revision,
@@ -73,7 +117,7 @@ pub(super) fn export(desk: &Mutex<Desk>, slot: usize) -> Result<(Header, Vec<u8>
     };
     header.validate()?;
     let data = pcm[..frames as usize * 2].iter().flat_map(|f| f.to_le_bytes()).collect();
-    Ok((header, data))
+    Ok((header, data, version))
 }
 
 pub(super) struct Incoming {
@@ -101,7 +145,7 @@ impl Incoming {
         }
         let frames = BarClock::new(rate, h.bpm, h.meter).samples_per_bar() * h.bars as u64;
         pcm.resize(2 * (frames + seam_frames(rate)) as usize, 0.);
-        let destination = {
+        let (destination, generation, edits) = {
             let mut d = desk.lock().unwrap();
             let st = state.snapshot();
             ensure!(st.recording.is_none(), "Finish recording on the Mac before sending a loop");
@@ -127,17 +171,20 @@ impl Incoming {
                 meter: h.meter,
             })
             .map_err(anyhow::Error::msg)?;
-            destination
+            (destination, d.generation(), d.slot_edits(destination))
         };
         for _ in 0..100 {
             std::thread::sleep(std::time::Duration::from_millis(5));
-            if state.received.load(std::sync::atomic::Ordering::Relaxed) == h.revision
-                && state.snapshot().slot_bars[destination] == h.bars
+            let mut d = desk.lock().unwrap();
+            ensure!(d.generation() == generation && d.slot_edits(destination) == edits, "Mac slot changed");
+            let version = PartVersion::new(&d, &state, destination);
+            let bars = state.snapshot().slot_bars;
+            if bars[destination] == h.bars
+                && state.received[destination].load(Relaxed) == h.revision
+                && version.matches(&d, destination)
             {
-                let mut d = desk.lock().unwrap();
-                let name =
-                    d.name_part(destination, &h.name, &state.snapshot().slot_bars).map_err(anyhow::Error::msg)?;
-                return Ok(Received { source: h.slot, destination, name });
+                let name = d.name_part(destination, &h.name, &bars).map_err(anyhow::Error::msg)?;
+                return Ok(Received { source: h.slot, destination, name, version });
             }
         }
         anyhow::bail!("Mac did not confirm the loop")
@@ -198,4 +245,87 @@ fn transfer_resamples_checks_chunks_and_preserves_existing_loops() -> Result<()>
     assert_eq!(state.snapshot().playing, Some(0));
     assert_eq!(desk.lock().unwrap().slots().find("Verse"), Some(0));
     Ok(())
+}
+
+#[test]
+fn a_replacement_song_keeps_its_names_when_the_transfer_finishes() -> Result<()> {
+    use crate::looper::LoopAction;
+    use fx::looper::Looper;
+
+    let (mut desk, mut io, _reports) = Desk::new();
+    let mut looper = Looper::new(8000.);
+    desk.attach(8000., looper.state());
+    let desk = Mutex::new(desk);
+    let frames = 4000;
+    let mut incoming = Incoming::new(Header {
+        revision: 1,
+        slot: 0,
+        name: "Phone part".into(),
+        rate: 8000,
+        bars: 1,
+        bpm: 120.,
+        meter: 1,
+        bytes: frames * 8,
+    })?;
+    incoming.append(0, &vec![0; frames * 8])?;
+    std::thread::scope(|scope| -> Result<()> {
+        let desk = &desk;
+        let worker = scope.spawn(move || -> Result<()> {
+            for _ in 0..200 {
+                if let Some((command, _)) = io.next_command() {
+                    let mut d = desk.lock().unwrap();
+                    looper.command(command, &mut io);
+                    d.act(LoopAction::Reset, None).map_err(anyhow::Error::msg)?;
+                    d.tempo(120., 1).map_err(anyhow::Error::msg)?;
+                    d.load(0, vec![0.5; frames * 2].into_boxed_slice(), 1).map_err(anyhow::Error::msg)?;
+                    while let Some((command, _)) = io.next_command() {
+                        looper.command(command, &mut io);
+                    }
+                    looper.process(&mut [0.; 128], &mut [0.; 128], &mut io);
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            anyhow::bail!("Receive command never arrived")
+        });
+        assert!(incoming.finish(desk).err().unwrap().to_string().contains("Mac slot changed"));
+        worker.join().unwrap()
+    })?;
+    assert_eq!(desk.lock().unwrap().slots().names()[0], "Intro");
+    Ok(())
+}
+
+#[test]
+fn export_rejects_replacement_audio_with_the_same_length() -> Result<()> {
+    use fx::looper::Looper;
+
+    let (mut desk, mut io, _reports) = Desk::new();
+    let mut looper = Looper::new(8000.);
+    desk.attach(8000., looper.state());
+    let frames = 16000;
+    desk.load(0, vec![0.1; frames * 2].into_boxed_slice(), 1).map_err(anyhow::Error::msg)?;
+    let (initial, _) = io.next_command().unwrap();
+    looper.command(initial, &mut io);
+    looper.process(&mut [0.; 128], &mut [0.; 128], &mut io);
+    desk.load(0, vec![0.5; frames * 2].into_boxed_slice(), 1).map_err(anyhow::Error::msg)?;
+    let (replacement, _) = io.next_command().unwrap();
+    let desk = Mutex::new(desk);
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(move || -> Result<()> {
+            for _ in 0..200 {
+                if let Some((command, _)) = io.next_command() {
+                    looper.command(replacement, &mut io);
+                    looper.command(command, &mut io);
+                    for _ in 0..4 {
+                        looper.process(&mut [0.; 128], &mut [0.; 128], &mut io);
+                    }
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            anyhow::bail!("Export command never arrived")
+        });
+        assert!(export(&desk, 0).err().unwrap().to_string().contains("Part changed during export"));
+        worker.join().unwrap()
+    })
 }

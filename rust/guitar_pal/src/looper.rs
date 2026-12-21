@@ -213,7 +213,7 @@ pub struct LoopAudio {
 }
 
 /// A loop copied out of the looper: its slot, the stereo audio and how many frames of it hold the loop.
-pub type Exported = (usize, Box<[f32]>, u64);
+pub type Exported = (usize, Box<[f32]>, u64, u64);
 
 impl LoopAudio {
     /// The commands that came in since the last callback, each with how many frames ago it was meant.
@@ -234,8 +234,8 @@ impl Sink for LoopAudio {
         }
     }
 
-    fn exported(&mut self, slot: usize, audio: Box<[f32]>, frames: u64) {
-        if let Err(rtrb::PushError::Full((_, b, _))) = self.exported.push((slot, audio, frames)) {
+    fn exported(&mut self, slot: usize, audio: Box<[f32]>, frames: u64, revision: u64) {
+        if let Err(rtrb::PushError::Full((_, b, _, _))) = self.exported.push((slot, audio, frames, revision)) {
             std::mem::forget(b);
         }
     }
@@ -256,7 +256,7 @@ pub struct LoopReports {
 /// Where `Command::Loop` goes: names to slots, allocation, the queue to the audio thread.
 pub struct Desk {
     pub(crate) remote_output: bool,
-    pub(crate) remote_grid: Option<(f32, u32)>,
+    pub(crate) remote_grid: Option<(f32, u32, Option<u64>)>,
     slots: Slots,
     commands: rtrb::Producer<(LoopCommand, u64)>,
     /// Set once the audio runs: its rate and the looper's state.
@@ -270,6 +270,7 @@ pub struct Desk {
     jobs: Option<std::sync::mpsc::Sender<Job>>,
     /// Counts `LoopAction::Reset`s: a take begun before one belongs to parts that are gone.
     generation: u64,
+    slot_edits: [u64; SLOTS],
 }
 
 impl Desk {
@@ -291,6 +292,7 @@ impl Desk {
             captured,
             jobs: None,
             generation: 0,
+            slot_edits: [0; SLOTS],
         };
         let audio = LoopAudio {
             commands: commands_rx,
@@ -316,6 +318,10 @@ impl Desk {
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn slot_edits(&self, slot: usize) -> u64 {
+        self.slot_edits[slot]
     }
 
     pub(crate) fn set_jobs(&mut self, jobs: std::sync::mpsc::Sender<Job>) {
@@ -394,10 +400,7 @@ impl Desk {
         let record = |slot| LoopCommand::Record { slot, buffer: slot_buffer(rate, st.bpm, st.beats_per_bar) };
         let cmd = match action {
             LoopAction::Stop => LoopCommand::Stop,
-            LoopAction::Reset => {
-                self.generation += 1;
-                LoopCommand::Reset
-            }
+            LoopAction::Reset => LoopCommand::Reset,
             LoopAction::Clear => LoopCommand::Clear { slot: needs_slot()? },
             LoopAction::Record => record(needs_slot()?),
             LoopAction::Play if slot.is_none() => {
@@ -463,7 +466,27 @@ impl Desk {
     }
 
     fn send(&mut self, cmd: LoopCommand, late: u64) -> Result<(), String> {
-        self.commands.push((cmd, late)).map_err(|_| "the looper's queue is full".to_string())
+        let reset = matches!(cmd, LoopCommand::Reset);
+        let edit = match &cmd {
+            LoopCommand::Record { slot, buffer } | LoopCommand::RecordAligned { slot, buffer, .. }
+                if !buffer.is_empty() =>
+            {
+                Some(*slot)
+            }
+            LoopCommand::Clear { slot }
+            | LoopCommand::Load { slot, .. }
+            | LoopCommand::Place { slot, .. }
+            | LoopCommand::Receive { slot, .. } => Some(*slot),
+            _ => None,
+        };
+        self.commands.push((cmd, late)).map_err(|_| "the looper's queue is full".to_string())?;
+        if reset {
+            self.generation += 1;
+        }
+        if let Some(edits) = edit.and_then(|slot| self.slot_edits.get_mut(slot)) {
+            *edits += 1;
+        }
+        Ok(())
     }
 }
 
@@ -600,7 +623,7 @@ mod tests {
             }
             looper.process(&mut left, &mut right, &mut audio);
         }
-        let (slot, pcm, got) = desk.take_export().expect("the export");
+        let (slot, pcm, got, _) = desk.take_export().expect("the export");
         assert_eq!((slot, got), (2, frames as u64));
         assert!(pcm[..2 * frames].iter().all(|&v| v == 0.25));
     }

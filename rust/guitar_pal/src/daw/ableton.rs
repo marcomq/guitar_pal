@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 pub(crate) struct Ableton {
     socket: UdpSocket,
     pending: Option<(i32, i32, String, Instant)>,
+    stop_requested: bool,
+    active_clip: Option<(i32, i32)>,
     clip: String,
 }
 
@@ -28,7 +30,7 @@ impl Ableton {
     fn bind(local: &str, peer: &str) -> Result<Self> {
         let socket = UdpSocket::bind(local)?;
         socket.connect(peer)?;
-        Ok(Self { socket, pending: None, clip: String::new() })
+        Ok(Self { socket, pending: None, stop_requested: false, active_clip: None, clip: String::new() })
     }
 
     fn send(&self, addr: &str, args: Vec<OscType>) -> Result<()> {
@@ -64,7 +66,7 @@ impl Ableton {
             Command::Play => self.send("/live/song/start_playing", vec![]),
             Command::Stop => {
                 self.send("/live/song/stop_playing", vec![])?;
-                self.pending = None;
+                self.stop_requested = self.pending.is_some();
                 Ok(())
             }
             Command::Tempo(bpm) => {
@@ -77,7 +79,7 @@ impl Ableton {
     }
 
     fn take(&mut self, song: &str, track: i32) -> Result<()> {
-        ensure!(self.pending.is_none(), "Wait for the current take or press Stop");
+        ensure!(self.pending.is_none(), "Wait for Live to confirm the previous take");
         ensure!(!song.is_empty() && song.len() <= 120 && !song.chars().any(char::is_control), "Invalid song name");
         ensure!(
             (0..128).contains(&track) && self.flag("/live/track/get/arm", &[track])?,
@@ -106,6 +108,7 @@ impl Ableton {
         let name = format!("{prefix}{:02}", u64::from(last) + 1);
         self.send("/live/clip_slot/fire", vec![track.into(), slot.into()])?;
         self.pending = Some((track, slot, name, Instant::now()));
+        self.stop_requested = false;
         Ok(())
     }
 
@@ -113,20 +116,35 @@ impl Ableton {
         let playing = self.flag("/live/song/get/is_playing", &[])?;
         let mut recording =
             self.flag("/live/song/get/record_mode", &[])? || self.flag("/live/song/get/session_record", &[])?;
+        if let Some((track, slot)) = self.active_clip {
+            if self.flag("/live/clip_slot/get/has_clip", &[track, slot])?
+                && self.flag("/live/clip/get/is_recording", &[track, slot])?
+            {
+                recording = true;
+            } else {
+                self.active_clip = None;
+            }
+        }
         if let Some((track, slot, name, when)) = self.pending.clone() {
             if when.elapsed() > Duration::from_secs(15) {
                 self.pending = None;
                 bail!("Take not confirmed by Live");
             }
-            if self.flag("/live/clip_slot/get/has_clip", &[track, slot])?
-                && self.flag("/live/clip/get/is_recording", &[track, slot])?
-            {
-                recording = true;
-                self.send("/live/clip/set/name", vec![track.into(), slot.into(), name.clone().into()])?;
-                if self.get("/live/clip/get/name", &[track, slot])? == OscType::String(name.clone()) {
-                    self.clip = name;
-                    self.pending = None;
+            if self.flag("/live/clip_slot/get/has_clip", &[track, slot])? {
+                let clip_recording = self.flag("/live/clip/get/is_recording", &[track, slot])?;
+                recording |= clip_recording;
+                if clip_recording || self.stop_requested {
+                    self.send("/live/clip/set/name", vec![track.into(), slot.into(), name.clone().into()])?;
+                    if self.get("/live/clip/get/name", &[track, slot])? == OscType::String(name.clone()) {
+                        self.clip = name;
+                        if clip_recording {
+                            self.active_clip = Some((track, slot));
+                        }
+                        self.pending = None;
+                    }
                 }
+            } else if self.stop_requested {
+                self.pending = None;
             }
         }
         Ok(Status {
@@ -174,11 +192,9 @@ fn takes_skip_occupied_clips_and_are_numbered_in_live() -> Result<()> {
                 }
                 "/live/song/stop_playing" => {
                     recording = false;
-                    if clips.len() == 3 {
-                        break;
-                    }
                     continue;
                 }
+                "/test/done" => break,
                 "/live/song/get/tempo" => 120_f32.into(),
                 "/live/song/get/metronome" | "/live/song/get/record_mode" | "/live/song/get/session_record" => 0.into(),
                 _ => bail!("Unexpected request {}", m.addr),
@@ -189,11 +205,17 @@ fn takes_skip_occupied_clips_and_are_numbered_in_live() -> Result<()> {
         assert_eq!(clips, ["Blues – Take 01", "Blues – Take 02", "Blues – Take 03"]);
         Ok(())
     });
-    for i in [2, 3] {
-        live.command(Command::Take { song: "Blues".into(), track: 0 })?;
-        assert!(live.take("Blues", 0).is_err());
-        assert_eq!(live.status()?.clip, format!("Blues – Take {i:02}"));
-        live.command(Command::Stop)?;
-    }
+    live.command(Command::Take { song: "Blues".into(), track: 0 })?;
+    assert!(live.take("Blues", 0).is_err());
+    assert_eq!(live.status()?.clip, "Blues – Take 02");
+    assert!(live.status()?.recording);
+    live.command(Command::Stop)?;
+    assert!(!live.status()?.recording);
+    live.command(Command::Take { song: "Blues".into(), track: 0 })?;
+    live.command(Command::Stop)?;
+    let status = live.status()?;
+    assert_eq!(status.clip, "Blues – Take 03");
+    assert!(!status.recording);
+    live.send("/test/done", vec![])?;
     worker.join().unwrap()
 }

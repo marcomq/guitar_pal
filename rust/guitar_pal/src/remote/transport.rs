@@ -49,6 +49,7 @@ async fn answer(
 }
 
 pub(super) async fn serve(shared: Arc<Shared>, keys: &Keys, peer: &str) -> Result<()> {
+    let peer_epoch = shared.received.lock().unwrap().0;
     let mut server = listen(keys, Some(peer), 50051).await?;
     loop {
         let s = shared.clone();
@@ -60,7 +61,7 @@ pub(super) async fn serve(shared: Arc<Shared>, keys: &Keys, peer: &str) -> Resul
             version.check()?;
             let op: Operation = serde_json::from_value(operation).context("Unsupported Guitar Pal command")?;
             version.check_command(op.introduced())?;
-            s.handle(id, op, &data[end + 1..])
+            s.handle(id, op, &data[end + 1..], Some(peer_epoch))
         })
         .await?;
     }
@@ -140,6 +141,40 @@ impl Client {
         serde_json::from_slice::<Result<Vec<u8>, String>>(&messages[0].payload)?
             .map_err(|error| PeerRejected(error).into())
     }
+}
+
+#[tokio::test]
+async fn request_after_timeout_receives_its_own_reply() -> Result<()> {
+    let dir = std::env::temp_dir().join(nonce()?);
+    let mac = Keys::load(&dir)?;
+    let phone = Keys::load(&dir.join("phone"))?;
+    let address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let invite = Invitation {
+        version: Some(VERSION),
+        address: address.to_string().parse()?,
+        server_key: mac.public(),
+        token: String::new(),
+    };
+    let mut server = listen(&mac, Some(&phone.public()), address.port()).await?;
+    let client = Client::connect(&phone, &invite).await?;
+    let respond = async {
+        answer(&mut server, |_| {
+            std::thread::sleep(Duration::from_millis(1500));
+            Ok(b"late".to_vec())
+        })
+        .await?;
+        answer(&mut server, |_| Ok(b"current".to_vec())).await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let request = async {
+        assert!(client.call(Operation::Status, &[]).await.is_err());
+        assert_eq!(client.call(Operation::Status, &[]).await?, b"current");
+        Ok::<(), anyhow::Error>(())
+    };
+    let result = tokio::try_join!(respond, request);
+    std::fs::remove_dir_all(dir)?;
+    result?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -266,6 +301,11 @@ async fn pair_and_reject_an_unknown_phone() -> Result<()> {
         if let Ok(c) = Client::connect(&stranger, &invite).await {
             assert!(c.call(Operation::Status, &[]).await.is_err());
         }
+        shared.clear_received();
+        assert!(c.call(Operation::PlayPhonePart(0), &[]).await.unwrap_err().to_string().contains("Pairing changed"));
+        let epoch = shared.received.lock().unwrap().0;
+        let mapped = shared.handle(nonce()?, Operation::PlayPhonePart(0), &[], Some(epoch))?;
+        assert!(!serde_json::from_slice::<bool>(&mapped)?);
         Ok::<(), anyhow::Error>(())
     };
     tokio::select! {

@@ -210,12 +210,16 @@ impl Worker {
             None => desk.name_new_part(slot, &st.slot_bars),
         };
         if alone(st, into) {
-            if let Some((bpm, meter)) = grid
+            if let Some((bpm, meter, downbeat)) = grid
                 && let Some((rate, _)) = desk.attached()
             {
                 let _ = desk.tempo(bpm, meter);
                 let buffer = fx::looper::slot_buffer(rate, bpm, meter);
-                if desk.command(LoopCommand::Record { slot, buffer }).is_ok() {
+                let record = match downbeat {
+                    Some(downbeat) => LoopCommand::RecordAligned { slot, buffer, downbeat },
+                    None => LoopCommand::Record { slot, buffer },
+                };
+                if desk.command(record).is_ok() {
                     self.armed = Some(Armed::Recording { slot });
                 }
                 return;

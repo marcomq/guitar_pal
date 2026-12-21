@@ -32,7 +32,7 @@ impl Exchange {
         match op {
             Operation::SyncExport(slot) => {
                 self.outgoing = None;
-                let (header, audio) = transfer::export(&*shared.desk()?, slot)?;
+                let (header, audio, _) = transfer::export(&*shared.desk()?, slot)?;
                 self.outgoing = Some(audio);
                 Ok(serde_json::to_vec(&header)?)
             }
@@ -207,7 +207,7 @@ pub(super) async fn exchange(shared: &Shared, client: &Client, remote_slots: [u3
             continue;
         }
         let desk = desk.clone();
-        let (header, audio) = tokio::task::spawn_blocking(move || transfer::export(&desk, slot)).await??;
+        let (header, audio, _) = tokio::task::spawn_blocking(move || transfer::export(&desk, slot)).await??;
         client.call(Operation::SyncPart(header), &[]).await?;
         for (i, chunk) in audio.chunks(transfer::CHUNK).enumerate() {
             client.call(Operation::SyncData(i * transfer::CHUNK), chunk).await?;

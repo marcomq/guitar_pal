@@ -1,0 +1,6 @@
+[gd_resource type="Theme" format=3]
+
+[resource]
+default_font_size = 24
+AcceptDialog/constants/buttons_min_height = 96
+AcceptDialog/constants/buttons_min_width = 240

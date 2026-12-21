@@ -23,6 +23,7 @@ var camera_deadline := 0
 var scroll: ScrollContainer
 var invitation := ""
 var elapsed := 0.0
+var submitted_invitation := ""
 var badge: Button
 signal transfer_status(text: String)
 
@@ -42,7 +43,6 @@ func setup(node: Node, button: Button) -> void:
 	scroll.add_child(box)
 	for label in [status, feedback]:
 		label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		label.add_theme_font_size_override("font_size", 22)
 		box.add_child(label)
 	if OS.get_name() == "macOS":
 		_toggle(live, "Enable AbletonOSC on this Mac", "live")
@@ -118,7 +118,6 @@ func _row() -> HBoxContainer:
 func _heading(text: String) -> void:
 	var label := Label.new()
 	label.text = text
-	label.add_theme_font_size_override("font_size", 22)
 	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	box.add_child(label)
 
@@ -128,21 +127,18 @@ func _button(parent: Node, text: String, action: Callable) -> void:
 	b.text = text
 	b.custom_minimum_size.y = 76
 	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	b.add_theme_font_size_override("font_size", 22)
 	b.pressed.connect(action)
 	parent.add_child(b)
 
 
 func _field(field: LineEdit) -> void:
 	field.custom_minimum_size.y = 66
-	field.add_theme_font_size_override("font_size", 22)
 	box.add_child(field)
 
 
 func _toggle(toggle: CheckButton, text: String, action: String) -> void:
 	toggle.text = text
 	toggle.custom_minimum_size.y = 64
-	toggle.add_theme_font_size_override("font_size", 22)
 	toggle.toggled.connect(func(on: bool): _act(action, "", int(on)))
 	box.add_child(toggle)
 
@@ -153,7 +149,6 @@ func _number(row: Node, field: SpinBox, low: int, high: int, initial: int, prefi
 	field.value = initial
 	field.prefix = prefix
 	field.custom_minimum_size.x = 150
-	field.get_line_edit().add_theme_font_size_override("font_size", 22)
 	row.add_child(field)
 
 
@@ -175,7 +170,10 @@ func _act(action: String, arg := "", value := 0) -> void:
 func _connect_mac() -> void:
 	_close_camera()
 	# The Android export targets SDK 36. INTERNET is granted at install time.
-	_act("connect", code.text.strip_edges())
+	var submitted := code.text.strip_edges()
+	_act("connect", submitted)
+	if feedback.text.is_empty():
+		submitted_invitation = submitted
 
 
 func _permission(permission: String, granted: bool) -> void:
@@ -301,6 +299,10 @@ func _process(delta: float) -> void:
 	share.set_pressed_no_signal(view.shared)
 	live.set_pressed_no_signal(view.live)
 	badge.text = "MAC" if view.shared and view.connected else ("OFFLINE" if view.shared else "DAW")
+	if view.connected and not submitted_invitation.is_empty():
+		if code.text.strip_edges() == submitted_invitation:
+			code.clear()
+		submitted_invitation = ""
 	if not visible:
 		return
 	var lines := PackedStringArray()
@@ -315,8 +317,6 @@ func _process(delta: float) -> void:
 		var mode := "Recording" if daw.recording else ("Playing" if daw.playing else "Stopped")
 		lines.append("%s · %.1f BPM · %s" % [mode, daw.tempo, daw.clip])
 	status.text = "\n".join(lines)
-	if view.connected:
-		code.clear()
 	if invitation != view.invitation:
 		invitation = view.invitation
 		code.text = invitation

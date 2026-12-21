@@ -78,6 +78,7 @@ impl Guitar {
     /// Only one `Guitar` may run at a time: stop the old one first (they share the routes' names).
     pub fn start(opts: AudioOptions, params: Option<Arc<Params>>) -> Result<Self> {
         let params = params.unwrap_or_default();
+        params.remote_output.set(0.0);
         let (desk, loop_audio, loop_reports) = Desk::new();
         let desk = Arc::new(Mutex::new(desk));
         let control = Control::deploy_with_looper(params.clone(), Some(desk.clone()))?;
@@ -191,7 +192,7 @@ impl Guitar {
         let names = self.slot_names();
         let (mut audio, mut loops) = (Vec::new(), Vec::new());
         for slot in full {
-            let (pcm, frames) = Self::export(&self.desk, slot)?;
+            let (pcm, frames, _) = Self::export(&self.desk, slot)?;
             audio.push((pcm, frames as usize));
             loops.push(SavedLoop { slot, bars: st.slot_bars[slot], file: song::file_name(slot, &names[slot]) });
         }
@@ -235,17 +236,17 @@ impl Guitar {
         Ok(())
     }
 
-    /// A copy of the loop in `slot` from the audio thread, and how many frames of it hold the loop.
-    pub(crate) fn export(desk: &Mutex<Desk>, slot: usize) -> Result<(Box<[f32]>, u64)> {
+    /// A copy of the loop, its frame count, and the slot revision of the copied audio.
+    pub(crate) fn export(desk: &Mutex<Desk>, slot: usize) -> Result<(Box<[f32]>, u64, u64)> {
         let _guard = EXPORT.lock().unwrap_or_else(|e| e.into_inner());
         let lock = || desk.lock().unwrap_or_else(|e| e.into_inner());
         lock().export(slot).map_err(Error::Song)?;
         let start = Instant::now();
         while start.elapsed() < EXPORT_WAIT {
-            if let Some((got, pcm, frames)) = lock().take_export()
+            if let Some((got, pcm, frames, revision)) = lock().take_export()
                 && got == slot
             {
-                return Ok((pcm, frames));
+                return Ok((pcm, frames, revision));
             }
             std::thread::sleep(Duration::from_millis(5));
         }

@@ -18,7 +18,6 @@ func _init() -> void:
 		var b := Button.new()
 		b.custom_minimum_size = Vector2(0, 84)
 		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		b.add_theme_font_size_override("font_size", 26)
 		b.visible = false
 		b.button_down.connect(func() -> void: _held_since = Time.get_ticks_msec() / 1000.0)
 		b.button_up.connect(func() -> void: selected.emit(i, Time.get_ticks_msec() / 1000.0 - _held_since))

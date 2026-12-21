@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 use tokio::{runtime::Runtime, sync::mpsc, task::JoinHandle};
-use transfer::{Header, Incoming, Received};
+use transfer::{Header, Incoming, PartVersion, Received};
 
 #[derive(Serialize, Deserialize)]
 enum Operation {
@@ -108,12 +108,19 @@ struct Shared {
     desk: Mutex<Weak<Mutex<Desk>>>,
     view: Mutex<View>,
     incoming: Mutex<Option<Incoming>>,
-    received: Mutex<[Option<Received>; SLOTS]>,
+    received: Mutex<(u64, [Option<Received>; SLOTS])>,
+    uploaded: Mutex<(Option<String>, [Option<PartVersion>; SLOTS])>,
     recent: Mutex<VecDeque<String>>,
     ableton: Mutex<Option<daw::Ableton>>,
 }
 
 impl Shared {
+    fn clear_received(&self) {
+        let mut received = self.received.lock().unwrap();
+        received.0 += 1;
+        received.1 = Default::default();
+    }
+
     fn desk(&self) -> Result<Arc<Mutex<Desk>>> {
         self.desk.lock().unwrap().upgrade().ok_or_else(|| anyhow!("Start the looper first"))
     }
@@ -147,7 +154,7 @@ impl Shared {
         v.status.error = result.as_ref().err().map(|e| format!("AbletonOSC: {e}")).unwrap_or_default();
         v.status.daw = result.ok();
     }
-    fn handle(&self, id: String, op: Operation, bytes: &[u8]) -> Result<Vec<u8>> {
+    fn handle(&self, id: String, op: Operation, bytes: &[u8], peer_epoch: Option<u64>) -> Result<Vec<u8>> {
         if matches!(op, Operation::Hello) {
             return Ok(serde_json::to_vec(&protocol::VERSION)?);
         }
@@ -179,7 +186,6 @@ impl Shared {
                     .as_mut()
                     .ok_or_else(|| anyhow!("Enable Ableton on the Mac"))?
                     .command(c)?;
-                self.poll_live();
             }
             Operation::Begin(h) => *self.incoming.lock().unwrap() = Some(Incoming::new(h)?),
             Operation::Data(offset) => {
@@ -190,7 +196,9 @@ impl Shared {
                 let part = incoming.finish(&*self.desk()?)?;
                 let destination = part.destination;
                 let source = part.source;
-                self.received.lock().unwrap()[source] = Some(part);
+                let mut received = self.received.lock().unwrap();
+                ensure!(peer_epoch == Some(received.0), "Pairing changed during transfer");
+                received.1[source] = Some(part);
                 return Ok(serde_json::to_vec(&destination)?);
             }
             Operation::Play(slot) => {
@@ -207,10 +215,13 @@ impl Shared {
                 let mut desk = desk.lock().unwrap();
                 let mut received = self.received.lock().unwrap();
                 ensure!(slot < SLOTS, "Invalid phone slot");
+                ensure!(peer_epoch == Some(received.0), "Pairing changed");
                 let bars = desk.attached().ok_or_else(|| anyhow!("Audio stopped"))?.1.snapshot().slot_bars;
-                let part = received[slot]
-                    .as_mut()
-                    .filter(|part| bars[part.destination] > 0 && desk.slots().names()[part.destination] == part.name);
+                let part = received.1[slot].as_mut().filter(|part| {
+                    bars[part.destination] > 0
+                        && part.version.matches(&desk, part.destination)
+                        && desk.slots().names()[part.destination] == part.name
+                });
                 let Some(part) = part else {
                     if matches!(op, Operation::PlayPhonePart(_)) {
                         return Ok(serde_json::to_vec(&false)?);
@@ -247,10 +258,17 @@ impl Shared {
         let mut d = d.lock().unwrap();
         let Some((rate, s)) = d.attached() else { return };
         let st = s.snapshot();
-        d.remote_grid = Some((bpm, meter));
-        if beat >= 0. && st.bpm == bpm && st.beats_per_bar == meter && st.running && st.recording.is_none() {
-            let elapsed = (beat * 60. / bpm + rtt.as_secs_f32() / 2.) % (meter as f32 * 60. / bpm);
-            let downbeat = st.frame.saturating_sub((elapsed * rate) as u64);
+        let bar = fx::clock::BarClock::new(rate, bpm, meter).samples_per_bar();
+        let elapsed = (beat.is_finite() && beat >= 0.)
+            .then(|| ((beat * 60. / bpm + rtt.as_secs_f32() / 2.) * rate).round() as u64 % bar);
+        d.remote_grid = Some((bpm, meter, elapsed.map(|frames| st.frame + (bar - frames) % bar)));
+        if let Some(elapsed) = elapsed
+            && st.bpm == bpm
+            && st.beats_per_bar == meter
+            && st.running
+            && st.recording.is_none()
+        {
+            let downbeat = st.frame.saturating_sub(elapsed);
             let _ = d.command(LoopCommand::Align { downbeat });
         }
     }
@@ -275,6 +293,7 @@ pub struct Remote {
     runtime: Runtime,
     network: Option<JoinHandle<()>>,
     sender: Option<mpsc::Sender<Action>>,
+    daw_commands: mpsc::Sender<(String, Operation)>,
 }
 
 impl Remote {
@@ -292,7 +311,20 @@ impl Remote {
                 }
             }
         });
-        let mut r = Self { dir, state, runtime, network: None, sender: None };
+        let (daw_commands, mut commands) = mpsc::channel(16);
+        let s = state.clone();
+        runtime.spawn(async move {
+            while let Some((id, op)) = commands.recv().await {
+                let s = s.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = s.handle(id, op, &[], None) {
+                        s.message(e);
+                    }
+                })
+                .await;
+            }
+        });
+        let mut r = Self { dir, state, runtime, network: None, sender: None, daw_commands };
         if r.dir.join("phone.json").exists() && r.dir.join("sharing").exists() {
             r.start(Session::Host(None));
         } else if r.dir.join("mac.json").exists() && r.dir.join("connecting").exists() {
@@ -303,7 +335,11 @@ impl Remote {
     pub fn attach(&self, g: &Guitar) {
         *self.state.desk.lock().unwrap() = Arc::downgrade(&g.desk);
         let muted = self.muted();
-        g.desk.lock().unwrap().remote_output = muted;
+        let mut desk = g.desk.lock().unwrap();
+        desk.remote_output = muted;
+        if !muted {
+            desk.remote_grid = None;
+        }
         g.params().remote_output.set(if muted { 1.0 } else { 0.0 });
     }
     pub fn status(&self) -> String {
@@ -404,6 +440,10 @@ impl Remote {
             }
             "disconnect" | "forget" => {
                 self.stop();
+                if name == "forget" {
+                    self.state.clear_received();
+                    *self.state.uploaded.lock().unwrap() = Default::default();
+                }
                 for file in ["sharing", "connecting", "phone.json", "mac.json", "identity.key"] {
                     let p = self.dir.join(file);
                     if p.exists() && (name == "forget" || matches!(file, "sharing" | "connecting")) {
@@ -441,13 +481,7 @@ impl Remote {
                 if self.sender.is_some() {
                     self.send(Action::Command(op))?;
                 } else {
-                    let s = self.state.clone();
-                    let id = nonce()?;
-                    self.runtime.spawn_blocking(move || {
-                        if let Err(e) = s.handle(id, op, &[]) {
-                            s.message(e)
-                        }
-                    });
+                    self.daw_commands.try_send((nonce()?, op)).map_err(|_| anyhow!("DAW command queue busy"))?;
                 }
             }
         }

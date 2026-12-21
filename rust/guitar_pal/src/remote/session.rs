@@ -3,10 +3,11 @@ use super::{
     Action, Operation, Shared, Snapshot,
     pairing::{Invitation, Keys, nonce, save},
     protocol::VERSION,
-    transfer::{self, CHUNK},
+    transfer::{self, CHUNK, PartVersion},
     transport::{self, Client, PeerRejected},
 };
 use anyhow::Result;
+use fx::looper::SLOTS;
 use std::{
     path::Path,
     sync::{
@@ -17,16 +18,22 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-async fn upload(s: &Shared, client: &Client, slot: usize, generation: u64, stopped: &AtomicU64) -> Result<()> {
+async fn upload(
+    s: &Shared,
+    client: &Client,
+    slot: usize,
+    generation: u64,
+    stopped: &AtomicU64,
+) -> Result<Option<PartVersion>> {
     let desk = s.desk()?;
-    let (header, data) = tokio::task::spawn_blocking(move || transfer::export(&desk, slot)).await??;
+    let (header, data, version) = tokio::task::spawn_blocking(move || transfer::export(&desk, slot)).await??;
     if generation != stopped.load(Relaxed) {
-        return Ok(());
+        return Ok(None);
     }
     client.call(Operation::Begin(header), &[]).await?;
     for (i, chunk) in data.chunks(CHUNK).enumerate() {
         if generation != stopped.load(Relaxed) {
-            return Ok(());
+            return Ok(None);
         }
         client.call(Operation::Data(i * CHUNK), chunk).await?;
     }
@@ -34,12 +41,21 @@ async fn upload(s: &Shared, client: &Client, slot: usize, generation: u64, stopp
         let reply = client.call(Operation::Commit, &[]).await?;
         let destination = serde_json::from_slice::<usize>(&reply).unwrap_or(slot);
         s.message(format!("Phone part {} received in Mac slot {}", slot + 1, destination + 1));
+        return Ok(Some(version));
     }
-    Ok(())
+    Ok(None)
 }
 
-async fn session(s: &Shared, client: &Client, rx: &mut mpsc::Receiver<Action>) -> Result<()> {
-    let (tx, mut uploads) = mpsc::channel(fx::looper::SLOTS);
+fn uploaded_part(s: &Shared, peer: &str, slot: usize) -> bool {
+    let Ok(desk) = s.desk() else { return false };
+    let desk = desk.lock().unwrap();
+    let uploaded = s.uploaded.lock().unwrap();
+    uploaded.0.as_deref() == Some(peer)
+        && uploaded.1.get(slot).and_then(Option::as_ref).is_some_and(|version| version.matches(&desk, slot))
+}
+
+async fn session(s: &Shared, client: &Client, rx: &mut mpsc::Receiver<Action>, peer: &str) -> Result<()> {
+    let (tx, mut uploads) = mpsc::channel(SLOTS);
     let stopped = AtomicU64::new(0);
     // Keep measuring the Mac grid while other requests upload a long loop.
     let poll = async {
@@ -110,7 +126,7 @@ async fn session(s: &Shared, client: &Client, rx: &mut mpsc::Receiver<Action>) -
                 }
                 Action::Send(slot) | Action::PlayPhonePart(slot) if generation == stopped.load(Relaxed) => {
                     async {
-                        if matches!(action, Action::PlayPhonePart(_)) {
+                        if matches!(action, Action::PlayPhonePart(_)) && uploaded_part(s, peer, slot) {
                             let reply = client.call(Operation::PlayPhonePart(slot), &[]).await?;
                             if reply.is_empty() {
                                 anyhow::bail!("Restart the Mac with the updated Guitar Pal to play this phone part");
@@ -119,11 +135,17 @@ async fn session(s: &Shared, client: &Client, rx: &mut mpsc::Receiver<Action>) -
                                 return Ok(());
                             }
                         }
-                        upload(s, client, slot, generation, &stopped).await
+                        if let Some(version) = upload(s, client, slot, generation, &stopped).await? {
+                            let mut uploaded = s.uploaded.lock().unwrap();
+                            if uploaded.0.as_deref() == Some(peer) {
+                                uploaded.1[slot] = Some(version);
+                            }
+                        }
+                        Ok(())
                     }
                     .await
                 }
-                Action::Rename { slot, name } => {
+                Action::Rename { slot, name } if uploaded_part(s, peer, slot) => {
                     client.call(Operation::RenamePhonePart { slot, name }, &[]).await.map(|_| ())
                 }
                 _ => continue,
@@ -160,10 +182,16 @@ pub(super) async fn connect(
         version.check_peer()?;
     }
     std::fs::write(dir.join("connecting"), b"")?;
+    {
+        let mut uploaded = s.uploaded.lock().unwrap();
+        if uploaded.0.as_ref() != Some(&invite.server_key) {
+            *uploaded = (Some(invite.server_key.clone()), Default::default());
+        }
+    }
     loop {
         let result = match Client::connect(&keys, &invite).await {
             Ok(mut c) => match c.negotiate().await {
-                Ok(()) => session(s, &c, &mut rx).await,
+                Ok(()) => session(s, &c, &mut rx, &invite.server_key).await,
                 Err(error) if error.is::<PeerRejected>() => {
                     return Err(error.context("Incompatible Guitar Pal on the Mac. Update both devices"));
                 }
@@ -197,7 +225,11 @@ pub(super) async fn host(s: Arc<Shared>, dir: &Path, address: Option<std::net::I
         };
         s.view.lock().unwrap().invitation = serde_json::to_string(&invite)?;
         let phone = transport::enroll(&keys, invite.token).await?;
+        let previous = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok());
         save(&path, &phone)?;
+        if previous.as_ref() != Some(&phone) {
+            s.clear_received();
+        }
         phone
     } else {
         serde_json::from_slice(&std::fs::read(path)?)?

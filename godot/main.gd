@@ -10,6 +10,8 @@ const PEDAL := Color(0.08, 0.42, 0.36)
 const ALARM := Color(0.85, 0.15, 0.1)
 const GOLD := Color(0.95, 0.75, 0.3)
 const CREAM := Color(0.95, 0.93, 0.85)
+const HEADER_BUTTON_SIZE := Vector2(104, 104)
+const CONTROL_HEIGHT := 76
 ## The flower's colour: idle, while recording, and while the howl guard holds a howl down.
 const IDLE := Color(0.1, 0.55, 0.45)
 const RECORDING := Color(0.9, 0.15, 0.1)
@@ -267,10 +269,10 @@ func _build_ui() -> void:
 	add_child(_dial)
 	move_child(_dial, top.get_index())
 	top.add_theme_constant_override("separation", 5)
-	_info = _label(top, "Starting audio…", 24)
+	_info = _label(top, "Starting audio…")
 	_info.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_info.add_theme_color_override("font_color", CREAM)
-	_audio_hint = _label(top, "", 19)
+	_audio_hint = _label(top, "", 20)
 	_audio_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_audio_hint.add_theme_color_override("font_color", Color(0.78, 0.87, 0.83))
 	_audio_hint.hide()
@@ -291,14 +293,14 @@ func _build_ui() -> void:
 	_pedal_body = body
 
 	var head := HBoxContainer.new()
-	head.add_theme_constant_override("separation", 16)
+	head.add_theme_constant_override("separation", 12)
 	body.add_child(head)
 	_lamp = Panel.new()
 	_lamp.custom_minimum_size = Vector2(28, 28)
 	_lamp.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	_lamp.add_theme_stylebox_override("panel", _box(Color(0.2, 0.2, 0.2), 14, Color(0, 0, 0, 0.6), 3, 0))
 	head.add_child(_lamp)
-	var title := _label(head, "GUITAR PAL", 36)
+	var title := _label(head, "GUITAR PAL", 32)
 	title.add_theme_color_override("font_color", CREAM)
 	title.autowrap_mode = TextServer.AUTOWRAP_OFF
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -306,17 +308,21 @@ func _build_ui() -> void:
 	add_child(remote)
 	var badge := _big(head, "DAW", PEDAL.darkened(0.35), func() -> void:
 		remote.popup_centered_clamped(Vector2i(640, 1050), 0.96))
+	badge.custom_minimum_size = HEADER_BUTTON_SIZE
 	badge.size_flags_horizontal = Control.SIZE_SHRINK_END
+	badge.add_theme_font_size_override("font_size", 20)
+	badge.tooltip_text = "Looper & Ableton"
 	remote.setup(guitar, badge)
 	var gear := _big(head, "⚙", Color(0.15, 0.2, 0.2), func() -> void:
 		_show_settings()
 		_settings_menu.popup_centered(Vector2i(640, 1000)))
-	gear.custom_minimum_size = Vector2(96, 80)
+	gear.custom_minimum_size = HEADER_BUTTON_SIZE
 	gear.size_flags_horizontal = Control.SIZE_SHRINK_END
-	gear.add_theme_font_size_override("font_size", 40)
+	gear.add_theme_font_size_override("font_size", 32)
+	gear.tooltip_text = "Settings"
 
 	_build_looper(body)
-	var transfer_status := _label(body, "", 22)
+	var transfer_status := _label(body, "")
 	transfer_status.hide()
 	remote.transfer_status.connect(func(message: String) -> void:
 		if transfer_status.text != message:
@@ -330,7 +336,7 @@ func _build_ui() -> void:
 	fold.flat = true
 	fold.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	fold.text = "EFFECTS  ▸"
-	fold.add_theme_font_size_override("font_size", 22)
+	fold.custom_minimum_size.y = CONTROL_HEIGHT
 	for state in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color"]:
 		fold.add_theme_color_override(state, GOLD)
 	fold.pressed.connect(func() -> void:
@@ -346,7 +352,7 @@ func _build_ui() -> void:
 	for g in GROUPS.slice(1):
 		_group(lower, g).size_flags_horizontal = Control.SIZE_EXPAND_FILL
 
-	_status = _label(body, "", 22)
+	_status = _label(body, "")
 	_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_build_part_menu()
 	_build_song_menu()
@@ -360,7 +366,7 @@ func _build_looper(parent: Node) -> void:
 	box.add_theme_constant_override("separation", 12)
 	parent.add_child(box)
 
-	_msg = _label(box, "Tap ● and just play.", 26)
+	_msg = _label(box, "Tap ● and just play.")
 	_msg.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_msg.custom_minimum_size = Vector2(0, 72)
 
@@ -378,7 +384,6 @@ func _build_looper(parent: Node) -> void:
 		if current >= 0:
 			_open_part_menu(current))
 	_rename_button.custom_minimum_size.y = 68
-	_rename_button.add_theme_font_size_override("font_size", 24)
 
 	_actions = HBoxContainer.new()
 	_actions.add_theme_constant_override("separation", 12)
@@ -388,18 +393,19 @@ func _build_looper(parent: Node) -> void:
 	_delete_button = _big(_actions, "", PEDAL.darkened(0.35), func() -> void: _delete(_loop.get("playing", -1)))
 	for b in [_retake_button, _delete_button]:
 		b.custom_minimum_size = Vector2(0, 76)
-		b.add_theme_font_size_override("font_size", 24)
 
 	var main := HBoxContainer.new()
 	main.add_theme_constant_override("separation", 12)
 	box.add_child(main)
 	_rec = _big(main, "● Record", ALARM.darkened(0.2), func() -> void: guitar.take())
+	_rec.add_theme_font_size_override("font_size", 30)
 	_rec.size_flags_stretch_ratio = 1.6
 	_song_button = _big(main, "▶ Song", PEDAL.lightened(0.25), func() -> void:
 		if _loop.get("playing", -1) >= 0:
 			guitar.loop_command("stop", "")
 		else:
 			_play_song())
+	_song_button.add_theme_font_size_override("font_size", 30)
 
 	var song_row := HBoxContainer.new()
 	song_row.add_theme_constant_override("separation", 12)
@@ -408,12 +414,12 @@ func _build_looper(parent: Node) -> void:
 	_song_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var songs := Button.new()
 	songs.text = "Songs"
-	songs.add_theme_font_size_override("font_size", 20)
+	songs.custom_minimum_size.y = CONTROL_HEIGHT
 	songs.pressed.connect(_show_songs_menu)
 	song_row.add_child(songs)
 	var edit := Button.new()
 	edit.text = "Order ✎"
-	edit.add_theme_font_size_override("font_size", 20)
+	edit.custom_minimum_size.y = CONTROL_HEIGHT
 	edit.pressed.connect(func() -> void:
 		_show_song_menu()
 		_song_menu.popup_centered(Vector2i(640, 700)))
@@ -435,7 +441,6 @@ func _big(parent: Node, text: String, color: Color, on_press: Callable) -> Butto
 	b.text = text
 	b.custom_minimum_size = Vector2(0, 110)
 	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	b.add_theme_font_size_override("font_size", 30)
 	_paint(b, color)
 	b.pressed.connect(on_press)
 	parent.add_child(b)
@@ -466,7 +471,6 @@ func _build_part_menu() -> void:
 		var b := Button.new()
 		b.text = n
 		b.custom_minimum_size = Vector2(180, 80)
-		b.add_theme_font_size_override("font_size", 26)
 		b.pressed.connect(func() -> void: _name_part(n))
 		names.add_child(b)
 	var own := HBoxContainer.new()
@@ -474,12 +478,11 @@ func _build_part_menu() -> void:
 	_part_edit = LineEdit.new()
 	_part_edit.placeholder_text = "Own name"
 	_part_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_part_edit.add_theme_font_size_override("font_size", 24)
 	_part_edit.text_submitted.connect(func(t: String) -> void: _name_part(t))
 	own.add_child(_part_edit)
 	var ok := Button.new()
 	ok.text = "OK"
-	ok.add_theme_font_size_override("font_size", 24)
+	ok.custom_minimum_size.y = CONTROL_HEIGHT
 	ok.pressed.connect(func() -> void: _name_part(_part_edit.text))
 	own.add_child(ok)
 	var row := HBoxContainer.new()
@@ -490,11 +493,9 @@ func _build_part_menu() -> void:
 		b.text = action[0]
 		b.custom_minimum_size = Vector2(0, 80)
 		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		b.add_theme_font_size_override("font_size", 24)
 		var run: Callable = action[1]
 		b.pressed.connect(func() -> void: run.call(_part_slot))
 		row.add_child(b)
-	_big_ok(_part_menu)
 	add_child(_part_menu)
 
 
@@ -525,19 +526,18 @@ func _build_song_menu() -> void:
 	box.add_child(_song_add)
 	var reset := Button.new()
 	reset.text = "As recorded"
-	reset.add_theme_font_size_override("font_size", 22)
+	reset.custom_minimum_size.y = CONTROL_HEIGHT
 	reset.pressed.connect(func() -> void:
 		_song.clear()
 		_show_song_menu())
 	box.add_child(reset)
 	var endless := CheckButton.new()
 	endless.text = "Endless (intro only the first time)"
-	endless.add_theme_font_size_override("font_size", 22)
+	endless.custom_minimum_size.y = CONTROL_HEIGHT
 	endless.toggled.connect(func(on: bool) -> void: _put("endless", on))
 	box.add_child(endless)
 	_setting_controls["endless_song"] = endless
 	_song_menu.confirmed.connect(_show_song)
-	_big_ok(_song_menu)
 	add_child(_song_menu)
 
 
@@ -554,7 +554,6 @@ func _show_song_menu() -> void:
 		var b := Button.new()
 		b.text = "%s ×%d" % [_name(entry[0]), entry[1]]
 		b.custom_minimum_size = Vector2(0, 70)
-		b.add_theme_font_size_override("font_size", 22)
 		_paint(b, SLOT_COLORS[entry[0]].darkened(0.4))
 		b.button_down.connect(func() -> void: _held_since = Time.get_ticks_msec() / 1000.0)
 		b.button_up.connect(func() -> void:
@@ -569,7 +568,6 @@ func _show_song_menu() -> void:
 		var b := Button.new()
 		b.text = "+ " + _name(s)
 		b.custom_minimum_size = Vector2(0, 70)
-		b.add_theme_font_size_override("font_size", 22)
 		b.pressed.connect(func() -> void:
 			_song = _arrangement()
 			_song.append([s, 1])
@@ -599,7 +597,7 @@ func _build_settings_menu() -> void:
 	box.add_child(meter_row)
 	_row_label(meter_row, "Time signature").size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var meter := OptionButton.new()
-	meter.add_theme_font_size_override("font_size", 22)
+	meter.custom_minimum_size.y = CONTROL_HEIGHT
 	for m in METERS:
 		meter.add_item("%d/4" % m)
 	meter.item_selected.connect(func(i: int) -> void: _put("beats_per_bar", METERS[i]))
@@ -625,7 +623,6 @@ func _build_settings_menu() -> void:
 	var clear := Button.new()
 	clear.text = "Delete all parts"
 	clear.custom_minimum_size = Vector2(0, 72)
-	clear.add_theme_font_size_override("font_size", 22)
 	clear.pressed.connect(func() -> void:
 		_settings_menu.hide()
 		_ask("Delete all parts?", "Delete all", func() -> void:
@@ -639,28 +636,15 @@ func _build_settings_menu() -> void:
 	var reset := Button.new()
 	reset.text = "Restore defaults"
 	reset.custom_minimum_size = Vector2(0, 80)
-	reset.add_theme_font_size_override("font_size", 24)
 	reset.pressed.connect(_restore_defaults)
 	box.add_child(reset)
-	_big_ok(_settings_menu)
 	add_child(_settings_menu)
-
-
-func _big_ok(dialog: AcceptDialog) -> void:
-	var theme := Theme.new()
-	theme.default_font_size = 24
-	dialog.theme = theme
-	dialog.add_theme_constant_override("buttons_min_width", 240)
-	dialog.add_theme_constant_override("buttons_min_height", 72)
-	var ok := dialog.get_ok_button()
-	ok.custom_minimum_size = Vector2(240, 72)
-	ok.add_theme_font_size_override("font_size", 24)
 
 
 func _check(parent: Node, key: String, text: String) -> void:
 	var c := CheckButton.new()
 	c.text = text
-	c.add_theme_font_size_override("font_size", 22)
+	c.custom_minimum_size.y = CONTROL_HEIGHT
 	c.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	c.toggled.connect(func(on: bool) -> void: _put(key, on))
 	parent.add_child(c)
@@ -668,7 +652,7 @@ func _check(parent: Node, key: String, text: String) -> void:
 
 
 func _row_label(parent: Node, text: String) -> Label:
-	var l := _label(parent, text, 22)
+	var l := _label(parent, text)
 	l.autowrap_mode = TextServer.AUTOWRAP_OFF
 	return l
 
@@ -678,8 +662,7 @@ func _spin(parent: Node, key: String, lo: float, hi: float) -> void:
 	s.min_value = lo
 	s.max_value = hi
 	s.suffix = "BPM"
-	s.custom_minimum_size = Vector2(170, 0)
-	s.get_line_edit().add_theme_font_size_override("font_size", 22)
+	s.custom_minimum_size = Vector2(170, CONTROL_HEIGHT)
 	s.value_changed.connect(func(v: float) -> void: _put(key, v))
 	parent.add_child(s)
 	_setting_controls[key] = s
@@ -710,9 +693,7 @@ func _build_confirm() -> void:
 	_confirm = ConfirmationDialog.new()
 	_confirm.title = "Sure?"
 	_confirm.cancel_button_text = "No"
-	_confirm.get_label().add_theme_font_size_override("font_size", 28)
 	_confirm.get_label().horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_big_ok(_confirm)
 	_confirm.confirmed.connect(func() -> void: _confirmed.call())
 	add_child(_confirm)
 
@@ -748,16 +729,14 @@ func _build_songs_menu() -> void:
 	_songs_edit = LineEdit.new()
 	_songs_edit.placeholder_text = "Song name"
 	_songs_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_songs_edit.add_theme_font_size_override("font_size", 24)
 	_songs_edit.text_submitted.connect(func(t: String) -> void: _save_as(t))
 	row.add_child(_songs_edit)
 	var save := Button.new()
 	save.text = "Save"
 	save.custom_minimum_size = Vector2(0, 72)
-	save.add_theme_font_size_override("font_size", 24)
 	save.pressed.connect(func() -> void: _save_as(_songs_edit.text))
 	row.add_child(save)
-	_label(box, "Open:", 22)
+	_label(box, "Open:")
 	var scroll := ScrollContainer.new()
 	scroll.custom_minimum_size = Vector2(0, 520)
 	box.add_child(scroll)
@@ -765,7 +744,6 @@ func _build_songs_menu() -> void:
 	_songs_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_songs_list.add_theme_constant_override("separation", 10)
 	scroll.add_child(_songs_list)
-	_big_ok(_songs_menu)
 	add_child(_songs_menu)
 
 
@@ -778,11 +756,10 @@ func _show_songs_menu() -> void:
 		var b := Button.new()
 		b.text = name
 		b.custom_minimum_size = Vector2(0, 76)
-		b.add_theme_font_size_override("font_size", 24)
 		b.pressed.connect(func() -> void: _open(name))
 		_songs_list.add_child(b)
 	if names.is_empty():
-		_label(_songs_list, "No songs saved yet.", 22)
+		_label(_songs_list, "No songs saved yet.")
 	_songs_menu.popup_centered(Vector2i(640, 820))
 
 
@@ -1021,7 +998,6 @@ func _show_choices(choices: PackedInt32Array, taken: int) -> void:
 				guitar.take_length(bars)
 				_show_choices(choices, bars))
 		b.custom_minimum_size = Vector2(0, 84)
-		b.add_theme_font_size_override("font_size", 24)
 
 
 func _on_loop_event(kind: String, slot: int, bars: int, why: String) -> void:
@@ -1099,7 +1075,7 @@ func _build_voice(parent: Node) -> void:
 	wake.text = "Only after \"Pal\""
 	wake.toggled.connect(func(on: bool) -> void: guitar.voice_wake(on))
 	row.add_child(wake)
-	_voice_msg = _label(parent, "", 18)
+	_voice_msg = _label(parent, "", 20)
 
 
 func _on_voice_event(kind: String, text: String, understood: bool) -> void:
@@ -1121,7 +1097,7 @@ func _on_voice_event(kind: String, text: String, understood: bool) -> void:
 func _group(parent: Node, group: Array) -> Control:
 	var box := VBoxContainer.new()
 	parent.add_child(box)
-	var caption := _label(box, group[0], 22)
+	var caption := _label(box, group[0])
 	caption.add_theme_color_override("font_color", GOLD)
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 4)
@@ -1136,7 +1112,7 @@ func _fader(knob: String, text: String, unit: String) -> Control:
 	var col := VBoxContainer.new()
 	col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	col.add_theme_constant_override("separation", 6)
-	var shown := _label(col, "", 22)
+	var shown := _label(col, "")
 	shown.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	var slider := VSlider.new()
 	slider.min_value = r[0]
@@ -1199,10 +1175,11 @@ func _box(bg: Color, radius: int, border: Color, border_w: int, pad: int, thickn
 	return b
 
 
-func _label(parent: Node, text: String, size: int) -> Label:
+func _label(parent: Node, text: String, size := 0) -> Label:
 	var l := Label.new()
 	l.text = text
-	l.add_theme_font_size_override("font_size", size)
+	if size > 0:
+		l.add_theme_font_size_override("font_size", size)
 	l.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.7))
 	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	parent.add_child(l)
