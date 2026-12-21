@@ -74,6 +74,8 @@ pub struct Choice {
 pub struct Analysis {
     /// Sample of the take where the loop starts: the first strum.
     pub start: usize,
+    /// The musical end before a long quiet tail, or the stop tap if the end is uncertain.
+    pub end: usize,
     /// One choice when sure; two when the length lies between bar counts: the nearer first (pad or truncate).
     pub choices: Vec<Choice>,
     /// Passes played that match each other: 1 without a repetition.
@@ -410,6 +412,7 @@ pub fn analyse(take: &[f32], rate: f32, end: usize, s: &Search) -> Option<Analys
     let played = hops - first;
     let to_hops = |sec: f32| (sec / hop_s) as usize;
     let rate_hops = f.hops_per_min;
+    let end = end.min(take.len()).max(start);
 
     if s.repeats {
         let (lo, hi) = (to_hops(MIN_PASS_S), to_hops(MAX_PASS_S).min(played / 2));
@@ -447,14 +450,12 @@ pub fn analyse(take: &[f32], rate: f32, end: usize, s: &Search) -> Option<Analys
                     let (bars, _) = bars_of(&f, len as f32 / f.hop, s, first, hops);
                     let bpm = rate_hops / (len as f32 / f.hop / (bars * s.beats_per_bar) as f32);
                     let passes = count_passes(&f, first, lag, hops);
-                    return Some(Analysis { start, choices: vec![Choice { len, bars, bpm }], passes });
+                    return Some(Analysis { start, end, choices: vec![Choice { len, bars, bpm }], passes });
                 }
             }
         }
     }
 
-    // One pass: from the first strum to the stop tap.
-    let len = end.min(take.len()).saturating_sub(start);
     if let Some(beat) = beat_of(&f, s, first, hops) {
         // The rhythm repeats every bar: the bar, over all of them, gives the tempo more precisely than a beat.
         let guess = beat * s.beats_per_bar as f32;
@@ -463,7 +464,21 @@ pub fn analyse(take: &[f32], rate: f32, end: usize, s: &Search) -> Option<Analys
         let bar = bar.map_or(guess, |b| parabolic(&flux_at, b));
         let bar_len = refine(&f, start, bar * f.hop) as f32;
         let bpm = rate_hops * f.hop * s.beats_per_bar as f32 / bar_len;
-        let bars = len as f32 / bar_len;
+        // A final strum normally owns the rest of its beat. Use the tap for short gaps,
+        // but do not count extra beats spent reaching for Done.
+        let last = (end as f32 / f.hop) as usize;
+        let energy = &f.energy[first..last.min(hops).max(first)];
+        let peak = energy.iter().copied().fold(0.0, f32::max);
+        let end = energy.iter().rposition(|&e| e > peak * 0.02).map_or(end, |i| {
+            let last_sound = sample_of((first + i) as f32);
+            if end as f32 - last_sound > beat * f.hop * 1.25 {
+                let beats = ((last_sound - start as f32) / (bar_len / s.beats_per_bar as f32)).ceil();
+                (start + (beats * bar_len / s.beats_per_bar as f32).round() as usize).min(end)
+            } else {
+                end
+            }
+        });
+        let bars = end.saturating_sub(start) as f32 / bar_len;
         let near = bars.round().max(1.0);
         let choice = |n: f32| Choice { len: (n * bar_len).round() as usize, bars: n as u32, bpm };
         let choices = if (bars - near).abs() <= SNAP_BARS {
@@ -472,8 +487,9 @@ pub fn analyse(take: &[f32], rate: f32, end: usize, s: &Search) -> Option<Analys
             let (pad, cut) = (bars.ceil(), bars.floor().max(1.0));
             if bars - cut <= pad - bars { vec![choice(cut), choice(pad)] } else { vec![choice(pad), choice(cut)] }
         };
-        return Some(Analysis { start, choices, passes: 1 });
+        return Some(Analysis { start, end, choices, passes: 1 });
     }
+    let len = end.saturating_sub(start);
     let seconds = len as f32 / rate;
     let bars = BAR_COUNTS
         .iter()
@@ -484,7 +500,7 @@ pub fn analyse(take: &[f32], rate: f32, end: usize, s: &Search) -> Option<Analys
         })
         .unwrap_or(1);
     let bpm = 60.0 * (bars * s.beats_per_bar) as f32 / seconds;
-    Some(Analysis { start, choices: vec![Choice { len, bars, bpm }], passes: 1 })
+    Some(Analysis { start, end, choices: vec![Choice { len, bars, bpm }], passes: 1 })
 }
 
 /// How many passes of `lag` hops follow each other alike, from `first`.
@@ -541,6 +557,16 @@ mod tests {
     #[test]
     fn silence_has_no_loop() {
         assert_eq!(analyse(&vec![0.0; 5 * SR as usize], SR, 5 * SR as usize, &Search::default()), None);
+    }
+
+    #[test]
+    fn a_late_done_tap_does_not_add_a_seventeenth_bar() {
+        let mut take = click_track(120.0, 64, 4, 0.5);
+        let end = (0.5 * SR) as usize + 34 * SR as usize;
+        take.resize(end, 0.0);
+        let search = Search { repeats: false, ..Search::default() };
+        let a = analyse(&take, SR, end, &search).unwrap();
+        assert_eq!(a.best().bars, 16, "{a:?}");
     }
 
     #[test]

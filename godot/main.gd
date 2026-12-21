@@ -40,8 +40,6 @@ const Parts = preload("res://parts.gd")
 const SLOT_COLORS = Parts.SLOT_COLORS
 const METERS := [2, 3, 4, 5, 6, 7]
 const HOLD_S := 0.6
-## How long the other length of a take is offered.
-const CHOICE_S := 4.0
 const Settings = preload("res://settings.gd")
 ## The loops as the app was left: restored at the next start.
 const SESSION := "Last session"
@@ -84,7 +82,7 @@ var _take := ""
 var _blink := 0.0
 var _msg: Label
 var _choices: HBoxContainer
-var _choices_left := 0.0
+var _trim_slot := -1
 ## Slots in the order they were recorded: the song when it was not arranged.
 var _order: Array[int] = []
 ## [slot, times] pairs; empty: the recording order, once each.
@@ -170,9 +168,6 @@ func _process(delta: float) -> void:
 	if _names_in <= 0.0:
 		_names_in = 0.25
 		_slot_names = guitar.slot_names()
-	if _choices.visible:
-		_choices_left -= delta
-		_choices.visible = _choices_left > 0.0
 	_clip_check -= delta
 	if _clip_check <= 0.0:
 		_clip_check = 1.0
@@ -397,7 +392,9 @@ func _build_looper(parent: Node) -> void:
 	var main := HBoxContainer.new()
 	main.add_theme_constant_override("separation", 12)
 	box.add_child(main)
-	_rec = _big(main, "● Record", ALARM.darkened(0.2), func() -> void: guitar.take())
+	_rec = _big(main, "● Record", ALARM.darkened(0.2), func() -> void:
+		_choices.hide()
+		guitar.take())
 	_rec.add_theme_font_size_override("font_size", 30)
 	_rec.size_flags_stretch_ratio = 1.6
 	_song_button = _big(main, "▶ Song", PEDAL.lightened(0.25), func() -> void:
@@ -703,7 +700,9 @@ func _retake(slot: int) -> void:
 		return
 	_part_menu.hide()
 	_ask("Record %s again?\nThe old one stays until the new one is done." % _name(slot), "Record again",
-		func() -> void: guitar.retake(slot))
+		func() -> void:
+			_choices.hide()
+			guitar.retake(slot))
 
 
 func _delete(slot: int) -> void:
@@ -927,6 +926,7 @@ func _open_part_menu(slot: int) -> void:
 
 func _show_buttons() -> void:
 	var recording: bool = _loop.get("recording", -1) >= 0 or _loop.get("counting_in", false)
+	_rec.disabled = _take == "cutting"
 	match _take:
 		"listening":
 			_rec.text = "■ Done"
@@ -950,7 +950,7 @@ func _show_buttons() -> void:
 
 
 func _on_take_event(kind: String, slot: int, bars: int, bpm: float, passes: int, choices: PackedInt32Array,
-		why: String) -> void:
+		why: String, start: int, available: int) -> void:
 	if kind == "hearing":
 		_take = "listening"
 	else:
@@ -969,9 +969,11 @@ func _on_take_event(kind: String, slot: int, bars: int, bpm: float, passes: int,
 				_order.append(slot)
 			_names_in = 0.0
 			_slot_names = guitar.slot_names()
+			_session_changed()
 			var again := ", played %d×" % passes if passes > 1 else ""
 			_msg.text = "%s: %d bars, %d BPM%s" % [_name(slot), bars, roundi(bpm), again]
-			_show_choices(choices, bars)
+			_trim_slot = slot
+			_show_choices(choices, start, bars, available, passes == 0)
 			_show_song()
 		"missed":
 			var reasons := {
@@ -983,28 +985,65 @@ func _on_take_event(kind: String, slot: int, bars: int, bpm: float, passes: int,
 			_msg.text = reasons.get(why, why)
 
 
-## Between two bar counts: both as big buttons, the one taken first marked; gone after a few seconds.
-func _show_choices(choices: PackedInt32Array, taken: int) -> void:
+func _show_choices(choices: PackedInt32Array, start: int, bars: int, available: int, grid: bool) -> void:
 	for c in _choices.get_children():
+		_choices.remove_child(c)
 		c.queue_free()
-	_choices.visible = choices.size() > 1
-	_choices_left = CHOICE_S
-	if choices.size() < 2:
-		return
-	for bars in choices:
-		var word := "Pad to" if bars > choices[0] or (bars == choices[0] and bars > choices[1]) else "Cut to"
-		var b := _big(_choices, "%s%s %d bars" % ["✓ " if bars == taken else "", word, bars],
-			GOLD.darkened(0.3 if bars == taken else 0.6), func() -> void:
-				guitar.take_length(bars)
-				_show_choices(choices, bars))
-		b.custom_minimum_size = Vector2(0, 84)
+	_choices.visible = available > 1 or choices.size() > 1
+	if choices.size() > 1:
+		for suggestion in choices:
+			_big(_choices, "%d bars" % suggestion, GOLD.darkened(0.6),
+				func() -> void: guitar.take_length(suggestion))
+	_big(_choices, "Trim…", PEDAL.darkened(0.35),
+		func() -> void: _trim_take(start, bars, available, choices[0], grid))
+
+
+func _trim_take(start: int, bars: int, available: int, suggested: int, grid: bool) -> void:
+	var slot := _trim_slot
+	var dialog := ConfirmationDialog.new()
+	dialog.title = "Trim " + _name(_trim_slot)
+	dialog.ok_button_text = "Apply and play"
+	var box := VBoxContainer.new()
+	dialog.add_child(box)
+	var first := SpinBox.new()
+	first.prefix = "First bar"
+	first.min_value = 1
+	first.max_value = available
+	first.value = mini(start + 1, available)
+	box.add_child(first)
+	var last := SpinBox.new()
+	last.prefix = "Last bar"
+	last.min_value = 1
+	last.max_value = available
+	last.value = mini(start + bars, available)
+	box.add_child(last)
+	first.value_changed.connect(func(value: float) -> void:
+		if value > last.value:
+			last.value = value)
+	last.value_changed.connect(func(value: float) -> void:
+		if value < first.value:
+			first.value = value)
+	_big(box, "Use suggested %d bars" % suggested, PEDAL.darkened(0.35), func() -> void:
+		if grid:
+			guitar.trim_take(slot, 0, suggested)
+		else:
+			guitar.take_length(suggested)
+		dialog.queue_free())
+	dialog.confirmed.connect(func() -> void:
+		guitar.trim_take(slot, int(first.value) - 1, int(last.value))
+		dialog.queue_free())
+	dialog.canceled.connect(dialog.queue_free)
+	add_child(dialog)
+	dialog.popup_centered_clamped(Vector2i(640, 350), 0.95)
 
 
 func _on_loop_event(kind: String, slot: int, bars: int, why: String) -> void:
 	match kind:
 		"count_in":
+			_choices.hide()
 			_msg.text = "Counting in …"
 		"recording":
+			_choices.hide()
 			_msg.text = "Recording %s: tap ■ Done at the end" % _name(slot)
 		"recorded":
 			if not slot in _order:
@@ -1024,6 +1063,8 @@ func _on_loop_event(kind: String, slot: int, bars: int, why: String) -> void:
 			if _take == "":
 				_msg.text = "Stopped. ● for a new part, ▶ for the song."
 		"cleared":
+			if slot == _trim_slot:
+				_choices.hide()
 			_order.erase(slot)
 			_session_changed()
 			var kept := []

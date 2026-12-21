@@ -34,6 +34,7 @@ enum Operation {
     Play(usize),
     PlayPhonePart(usize),
     RenamePhonePart { slot: usize, name: String },
+    DeletePhonePart(usize),
     Stop,
     SyncExport(usize),
     SyncRead(usize),
@@ -63,6 +64,7 @@ impl Operation {
             | Self::Play(_)
             | Self::PlayPhonePart(_)
             | Self::RenamePhonePart { .. }
+            | Self::DeletePhonePart(_)
             | Self::Stop => protocol::V1_0,
             Self::SyncExport(_)
             | Self::SyncRead(_)
@@ -80,6 +82,8 @@ impl Operation {
 struct Snapshot {
     #[serde(default)]
     session_sync: bool,
+    #[serde(default)]
+    delete_phone_part: bool,
     #[serde(default)]
     audio_ready: bool,
     daw: Option<daw::Status>,
@@ -130,6 +134,7 @@ impl Shared {
     fn snapshot(&self) -> Snapshot {
         let mut status = self.view.lock().unwrap().status.clone();
         status.session_sync = true;
+        status.delete_phone_part = true;
         status.audio_ready = false;
         if let Ok(d) = self.desk()
             && let Some((_, s)) = d.lock().unwrap().attached()
@@ -193,13 +198,30 @@ impl Shared {
             }
             Operation::Commit => {
                 let incoming = self.incoming.lock().unwrap().take().ok_or_else(|| anyhow!("No transfer"))?;
-                let part = incoming.finish(&*self.desk()?)?;
+                let previous = {
+                    let received = self.received.lock().unwrap();
+                    ensure!(peer_epoch == Some(received.0), "Pairing changed during transfer");
+                    received.1[incoming.source()].clone()
+                };
+                let part = incoming.finish(&*self.desk()?, previous.as_ref())?;
                 let destination = part.destination;
                 let source = part.source;
                 let mut received = self.received.lock().unwrap();
                 ensure!(peer_epoch == Some(received.0), "Pairing changed during transfer");
                 received.1[source] = Some(part);
                 return Ok(serde_json::to_vec(&destination)?);
+            }
+            Operation::DeletePhonePart(slot) => {
+                let desk = self.desk()?;
+                let mut desk = desk.lock().unwrap();
+                let mut received = self.received.lock().unwrap();
+                ensure!(slot < SLOTS, "Invalid phone slot");
+                ensure!(peer_epoch == Some(received.0), "Pairing changed");
+                if let Some(part) = received.1[slot].as_ref().filter(|part| part.matches(&desk)) {
+                    desk.command(LoopCommand::ClearReceived { slot: part.destination, revision: part.revision() })
+                        .map_err(anyhow::Error::msg)?;
+                }
+                received.1[slot] = None;
             }
             Operation::Play(slot) => {
                 let d = self.desk()?;
@@ -217,11 +239,7 @@ impl Shared {
                 ensure!(slot < SLOTS, "Invalid phone slot");
                 ensure!(peer_epoch == Some(received.0), "Pairing changed");
                 let bars = desk.attached().ok_or_else(|| anyhow!("Audio stopped"))?.1.snapshot().slot_bars;
-                let part = received.1[slot].as_mut().filter(|part| {
-                    bars[part.destination] > 0
-                        && part.version.matches(&desk, part.destination)
-                        && desk.slots().names()[part.destination] == part.name
-                });
+                let part = received.1[slot].as_mut().filter(|part| bars[part.destination] > 0 && part.matches(&desk));
                 let Some(part) = part else {
                     if matches!(op, Operation::PlayPhonePart(_)) {
                         return Ok(serde_json::to_vec(&false)?);
@@ -279,6 +297,7 @@ enum Action {
     Send(usize),
     PlayPhonePart(usize),
     Rename { slot: usize, name: String },
+    Delete(usize),
     Command(Operation),
 }
 
@@ -396,6 +415,7 @@ impl Remote {
         }
         let action = match *event {
             LoopStatus::Recorded { slot, .. } | LoopStatus::Took { slot, .. } => Action::Send(slot),
+            LoopStatus::Deleted { slot } => Action::Delete(slot),
             LoopStatus::Stopped => Action::Command(Operation::Stop),
             LoopStatus::Queued { slot } | LoopStatus::Playing { slot } => Action::PlayPhonePart(slot),
             _ => return,

@@ -279,7 +279,7 @@ async fn pair_and_reject_an_unknown_phone() -> Result<()> {
         c.call(Operation::Data(8), &[0; 8]).await?;
         c.call(Operation::Stop, &[]).await?;
         assert!(c.call(Operation::Data(16), &[0; 8]).await.is_err());
-        c.call(Operation::Begin(header), &[]).await?;
+        c.call(Operation::Begin(header.clone()), &[]).await?;
         let block = super::transfer::CHUNK;
         for offset in (0..768000).step_by(block) {
             c.call(Operation::Data(offset), &vec![0; block.min(768000 - offset)]).await?;
@@ -294,6 +294,29 @@ async fn pair_and_reject_an_unknown_phone() -> Result<()> {
         assert_eq!(status.playing, Some(1));
         assert_eq!(status.slots[0], 1);
         assert_eq!(status.slots[1], 1);
+        assert!(status.delete_phone_part);
+
+        let replacement = super::Header { revision: 43, name: "Chorus".into(), ..header };
+        c.call(Operation::Begin(replacement), &[]).await?;
+        let pcm: Vec<_> = (0..192000).flat_map(|_| 0.25f32.to_le_bytes()).collect();
+        for (i, chunk) in pcm.chunks(block).enumerate() {
+            c.call(Operation::Data(i * block), chunk).await?;
+        }
+        let destination: usize = serde_json::from_slice(&c.call(Operation::Commit, &[]).await?)?;
+        assert_eq!(destination, 1, "The retake must replace the mapped Mac slot");
+        let (header, audio, _) = tokio::task::spawn_blocking({
+            let desk = desk.clone();
+            move || super::transfer::export(&desk, 1)
+        })
+        .await??;
+        assert_eq!(header.name, "Chorus");
+        assert_eq!(&audio[..4], &0.25f32.to_le_bytes());
+
+        c.call(Operation::DeletePhonePart(0), &[]).await?;
+        c.call(Operation::DeletePhonePart(0), &[]).await?;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let status: super::Snapshot = serde_json::from_slice(&c.call(Operation::Status, &[]).await?)?;
+        assert_eq!(status.slots, [1, 0, 0, 0, 0, 0, 0, 0]);
         let mut stop = serde_json::to_vec(&(VERSION, nonce()?, Operation::Stop))?;
         stop.push(b'\n');
         c.send(stop.clone()).await?;

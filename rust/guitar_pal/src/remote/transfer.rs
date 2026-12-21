@@ -22,6 +22,7 @@ pub(super) struct Header {
     pub bytes: usize,
 }
 
+#[derive(Clone)]
 pub(super) struct Received {
     pub source: usize,
     pub destination: usize,
@@ -29,6 +30,17 @@ pub(super) struct Received {
     pub version: PartVersion,
 }
 
+impl Received {
+    pub fn matches(&self, desk: &Desk) -> bool {
+        self.version.matches(desk, self.destination) && desk.slots().names()[self.destination] == self.name
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.version.revision
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct PartVersion {
     state: Weak<LoopState>,
     generation: u64,
@@ -137,7 +149,11 @@ impl Incoming {
         self.data.extend_from_slice(bytes);
         Ok(())
     }
-    pub fn finish(self, desk: &Mutex<Desk>) -> Result<Received> {
+    pub fn source(&self) -> usize {
+        self.header.slot
+    }
+
+    pub fn finish(self, desk: &Mutex<Desk>, previous: Option<&Received>) -> Result<Received> {
         let (h, mut pcm) = self.decode()?;
         let (rate, state) = desk.lock().unwrap().attached().ok_or_else(|| anyhow!("Audio stopped"))?;
         if rate as u32 != h.rate {
@@ -145,14 +161,19 @@ impl Incoming {
         }
         let frames = BarClock::new(rate, h.bpm, h.meter).samples_per_bar() * h.bars as u64;
         pcm.resize(2 * (frames + seam_frames(rate)) as usize, 0.);
-        let (destination, generation, edits) = {
+        let (destination, generation, edits, before) = {
             let mut d = desk.lock().unwrap();
             let st = state.snapshot();
             ensure!(st.recording.is_none(), "Finish recording on the Mac before sending a loop");
-            let destination = std::iter::once(h.slot)
-                .chain(0..SLOTS)
-                .find(|&slot| st.slot_bars[slot] == 0)
-                .ok_or_else(|| anyhow!("All Mac parts are full. Free a slot, then resend the take"))?;
+            let previous = previous.filter(|part| part.matches(&d));
+            let destination = if let Some(part) = previous {
+                part.destination
+            } else {
+                std::iter::once(h.slot)
+                    .chain(0..SLOTS)
+                    .find(|&slot| st.slot_bars[slot] == 0)
+                    .ok_or_else(|| anyhow!("All Mac parts are full. Free a slot, then resend the take"))?
+            };
             ensure!(
                 (!st.running && st.slot_bars.iter().all(|n| *n == 0))
                     || (st.bpm == h.bpm && st.beats_per_bar == h.meter),
@@ -162,8 +183,10 @@ impl Incoming {
                 st.bpm,
                 st.beats_per_bar
             );
+            let before = state.slot_revision[destination].load(Relaxed);
             d.command(LoopCommand::Receive {
                 revision: h.revision,
+                replace: previous.map(|part| part.version.revision),
                 slot: destination,
                 audio: pcm.into_boxed_slice(),
                 bars: h.bars,
@@ -171,7 +194,7 @@ impl Incoming {
                 meter: h.meter,
             })
             .map_err(anyhow::Error::msg)?;
-            (destination, d.generation(), d.slot_edits(destination))
+            (destination, d.generation(), d.slot_edits(destination), before)
         };
         for _ in 0..100 {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -181,6 +204,7 @@ impl Incoming {
             let bars = state.snapshot().slot_bars;
             if bars[destination] == h.bars
                 && state.received[destination].load(Relaxed) == h.revision
+                && version.revision != before
                 && version.matches(&d, destination)
             {
                 let name = d.name_part(destination, &h.name, &bars).map_err(anyhow::Error::msg)?;
@@ -219,13 +243,13 @@ fn transfer_resamples_checks_chunks_and_preserves_existing_loops() -> Result<()>
     };
     let mut broken = Incoming::new(header.clone())?;
     assert!(broken.append(8, &bytes[..8]).is_err());
-    assert!(broken.finish(&desk).is_err());
+    assert!(broken.finish(&desk, None).is_err());
     let receive = || -> Result<Received> {
         let mut incoming = Incoming::new(header.clone())?;
         for (i, b) in bytes.chunks(CHUNK).enumerate() {
             incoming.append(i * CHUNK, b)?;
         }
-        incoming.finish(&desk)
+        incoming.finish(&desk, None)
     };
     std::thread::scope(|scope| {
         scope.spawn(move || {
@@ -288,7 +312,7 @@ fn a_replacement_song_keeps_its_names_when_the_transfer_finishes() -> Result<()>
             }
             anyhow::bail!("Receive command never arrived")
         });
-        assert!(incoming.finish(desk).err().unwrap().to_string().contains("Mac slot changed"));
+        assert!(incoming.finish(desk, None).err().unwrap().to_string().contains("Mac slot changed"));
         worker.join().unwrap()
     })?;
     assert_eq!(desk.lock().unwrap().slots().names()[0], "Intro");

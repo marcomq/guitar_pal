@@ -113,6 +113,11 @@ pub enum Command {
     TakeLength {
         bars: u32,
     },
+    TrimTake {
+        slot: usize,
+        start: u32,
+        end: u32,
+    },
     TakeSettings {
         settings: TakeSettings,
     },
@@ -292,6 +297,7 @@ fn apply(params: &Params, desk: Option<&Mutex<Desk>>, msg: &CanonicalMessage) ->
         Command::Take => desk.job(Job::Tap),
         Command::Retake { slot } => desk.job(Job::Retake(slot)),
         Command::TakeLength { bars } => desk.job(Job::Choose(bars)),
+        Command::TrimTake { slot, start, end } => desk.job(Job::Trim { slot, start, end }),
         Command::TakeSettings { settings } => desk.job(Job::Settings(settings)),
         Command::NamePart { slot, name } => {
             let bars = desk.attached().map(|(_, s)| s.snapshot().slot_bars).unwrap_or_default();

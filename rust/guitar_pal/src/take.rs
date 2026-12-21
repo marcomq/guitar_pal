@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use fx::clock::BarClock;
-use fx::looper::{LoopCommand, LoopSnapshot, RING_S, SLOTS, seam_frames};
+use fx::looper::{LoopCommand, LoopSnapshot, MAX_BARS, RING_S, SLOTS, seam_frames};
 use fx::repeat::{self, Analysis, Choice, POST_ROLL_S, Search};
 use mq_bridge::Publisher;
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,11 @@ pub(crate) enum Job {
     Retake(usize),
     /// The other length of the last take: one of its `choices` in bars.
     Choose(u32),
+    Trim {
+        slot: usize,
+        start: u32,
+        end: u32,
+    },
     Settings(TakeSettings),
 }
 
@@ -92,6 +97,7 @@ struct Kept {
     beats_per_bar: u32,
     /// `Desk::generation` when the take began.
     generation: u64,
+    edits: u64,
 }
 
 enum Armed {
@@ -148,6 +154,7 @@ impl Worker {
                 Ok(Job::Retake(slot)) if self.armed.is_none() && slot < SLOTS => self.tap(Some(slot)),
                 Ok(Job::Retake(_)) => {}
                 Ok(Job::Choose(bars)) => self.choose(bars),
+                Ok(Job::Trim { slot, start, end }) => self.trim(slot, start, end),
                 Ok(Job::Settings(s)) => self.settings = s,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -169,6 +176,7 @@ impl Worker {
     fn tap(&mut self, into: Option<usize>) {
         let Some((rate, st)) = self.state() else { return };
         match self.armed.take() {
+            None if st.recording.is_some() => {}
             // While the Mac plays, punch in on the shared grid without stopping playback.
             None if self.settings.fallback || {
                 let desk = lock(&self.desk);
@@ -190,12 +198,13 @@ impl Worker {
                 self.finish(rate, from, st.frame, into, generation)
             }
             Some(Armed::Recording { slot }) => {
-                let _ = lock(&self.desk).command(LoopCommand::Record { slot, buffer: Box::new([]) });
+                let _ = lock(&self.desk).command(LoopCommand::FinishTake { slot });
             }
         }
     }
 
     fn record_fallback(&mut self, st: &LoopSnapshot, into: Option<usize>) {
+        self.kept = None;
         let Some(slot) = into.or_else(|| free_slot(st)) else {
             return self.say(LoopStatus::Missed { why: "full".into() });
         };
@@ -204,7 +213,7 @@ impl Worker {
         let name = match into {
             Some(slot) => {
                 let name = desk.slots().names()[slot].clone();
-                let _ = desk.act(LoopAction::Clear, Some(&name));
+                let _ = desk.command(LoopCommand::Clear { slot });
                 name
             }
             None => desk.name_new_part(slot, &st.slot_bars),
@@ -302,16 +311,27 @@ impl Worker {
         if into.is_none() {
             lock(&self.desk).name_new_part(slot, &st.slot_bars);
         }
-        self.kept =
-            Some(Kept { slot, mono, stereo, from, end, analysis, first, choices, beats_per_bar: bpb, generation });
-        self.place(rate, 0);
+        let edits = lock(&self.desk).slot_edits(slot);
+        self.kept = Some(Kept {
+            slot,
+            mono,
+            stereo,
+            from,
+            end,
+            analysis,
+            first,
+            choices,
+            beats_per_bar: bpb,
+            generation,
+            edits,
+        });
+        self.place_choice(rate, 0);
     }
 
     /// What the take may become: for the first loop the analysis decides the tempo, later ones are whole bars.
     fn choices(&self, rate: f32, a: &Analysis, end: usize, first: bool, bpb: u32, st: &LoopSnapshot) -> Vec<Choice> {
-        let played = |a: &Analysis| if a.passes > 1 { a.best().len } else { end.saturating_sub(a.start) };
         if first && !self.settings.quantize {
-            let len = played(a).max(1);
+            let len = if a.passes > 1 { a.best().len } else { end.saturating_sub(a.start) }.max(1);
             // As one bar a long take would fall below the slowest tempo the clock keeps: then as several.
             let one_bar = 60.0 * rate * bpb as f32 / len as f32;
             let bars = (BarClock::MIN_BPM / one_bar).ceil().max(1.0);
@@ -321,7 +341,7 @@ impl Worker {
             return a.choices.clone();
         }
         let bar = BarClock::new(rate, st.bpm, st.beats_per_bar).samples_per_bar() as f32;
-        let x = played(a) as f32 / bar;
+        let x = if a.passes > 1 { a.best().len } else { a.end.saturating_sub(a.start) } as f32 / bar;
         let near = x.round().max(1.0);
         let bars = if a.passes > 1 || (x - near).abs() <= SNAP_BARS {
             vec![near]
@@ -335,17 +355,45 @@ impl Worker {
     fn choose(&mut self, bars: u32) {
         let Some((rate, _)) = self.state() else { return };
         let Some(i) = self.kept.as_ref().and_then(|k| k.choices.iter().position(|c| c.bars == bars)) else { return };
-        self.place(rate, i);
+        self.place_choice(rate, i);
     }
 
-    /// Cuts the kept take as its choice `i` and plays it in its slot from where it was played.
-    fn place(&mut self, rate: f32, i: usize) {
+    fn place_choice(&mut self, rate: f32, i: usize) {
         let Some(k) = &self.kept else { return };
         let c = k.choices[i];
-        // The last pass from attack to attack; the tempo from all of them, not from that one pass.
         let (start, len) = k.analysis.cut(&k.mono, rate, &c, k.end);
+        self.place(rate, c, start, len);
+    }
+
+    fn trim(&mut self, slot: usize, start: u32, end: u32) {
+        if self.armed.is_some() {
+            return;
+        }
+        let Some((rate, _)) = self.state() else { return };
+        let Some(k) = self.kept.as_ref().filter(|k| k.slot == slot) else {
+            let _ = lock(&self.desk).command(LoopCommand::TrimRecorded { slot, start, end });
+            return;
+        };
+        let bpm = k.choices[0].bpm;
+        let bar = BarClock::new(rate, bpm, k.beats_per_bar).samples_per_bar() as usize;
+        let available = (k.end.saturating_sub(k.analysis.start)).div_ceil(bar).min(MAX_BARS as usize);
+        if start >= end || end as usize > available {
+            return;
+        }
+        let bars = end - start;
+        let len = bars as usize * bar;
+        let start = k.analysis.start + start as usize * bar;
+        self.place(rate, Choice { len, bars, bpm }, start, len.min(k.end.saturating_sub(start)));
+    }
+
+    /// Plays the selected range while keeping the original audio for further adjustments.
+    fn place(&mut self, rate: f32, c: Choice, start: usize, len: usize) {
+        let Some(k) = &mut self.kept else { return };
         let bpm = c.bpm;
-        let frames = c.bars as usize * BarClock::new(rate, bpm, k.beats_per_bar).samples_per_bar() as usize;
+        let bar = BarClock::new(rate, bpm, k.beats_per_bar).samples_per_bar() as usize;
+        let frames = c.bars as usize * bar;
+        let start_bar = (start.saturating_sub(k.analysis.start) + bar / 2) / bar;
+        let available = k.end.saturating_sub(k.analysis.start).div_ceil(bar).min(MAX_BARS as usize);
         // A pass shorter than the bars ends early (a moment of silence), so the next attack is not in it twice;
         // the seam goes on from where the pass ended.
         let body = len.min(frames);
@@ -367,14 +415,23 @@ impl Worker {
         let (slot, passes, generation) = (k.slot, k.analysis.passes, k.generation);
         let choices = k.choices.iter().map(|c| c.bars).collect();
         let mut desk = lock(&self.desk);
-        if desk.generation() != generation {
+        if desk.generation() != generation || desk.slot_edits(slot) != k.edits {
             drop(desk);
             self.kept = None;
             return self.say(LoopStatus::Missed { why: "reset".into() });
         }
         if desk.command(place).is_ok() {
+            k.edits = desk.slot_edits(slot);
             drop(desk);
-            self.say(LoopStatus::Took { slot, bars: c.bars, bpm, passes, choices });
+            self.say(LoopStatus::Took {
+                slot,
+                bars: c.bars,
+                bpm,
+                passes,
+                choices,
+                start: start_bar as u32,
+                available: available as u32,
+            });
         }
     }
 }

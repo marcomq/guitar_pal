@@ -87,7 +87,11 @@ async fn session(s: &Shared, client: &Client, rx: &mut mpsc::Receiver<Action>, p
     let actions = async {
         while let Some(action) = rx.recv().await {
             match action {
-                Action::SyncSession | Action::Send(_) | Action::PlayPhonePart(_) | Action::Rename { .. } => {
+                Action::SyncSession
+                | Action::Send(_)
+                | Action::PlayPhonePart(_)
+                | Action::Rename { .. }
+                | Action::Delete(_) => {
                     if tx.try_send((action, stopped.load(Relaxed))).is_err() {
                         s.message("Transfer queue full. Loop kept locally");
                     }
@@ -147,6 +151,21 @@ async fn session(s: &Shared, client: &Client, rx: &mut mpsc::Receiver<Action>, p
                 }
                 Action::Rename { slot, name } if uploaded_part(s, peer, slot) => {
                     client.call(Operation::RenamePhonePart { slot, name }, &[]).await.map(|_| ())
+                }
+                Action::Delete(slot) => {
+                    async {
+                        anyhow::ensure!(
+                            s.view.lock().unwrap().status.delete_phone_part,
+                            "Update Guitar Pal on the Mac to sync deleted parts"
+                        );
+                        client.call(Operation::DeletePhonePart(slot), &[]).await?;
+                        let mut uploaded = s.uploaded.lock().unwrap();
+                        if uploaded.0.as_deref() == Some(peer) {
+                            uploaded.1[slot] = None;
+                        }
+                        Ok(())
+                    }
+                    .await
                 }
                 _ => continue,
             };

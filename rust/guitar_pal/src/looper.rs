@@ -73,6 +73,9 @@ pub enum LoopStatus {
     Cleared {
         slot: usize,
     },
+    Deleted {
+        slot: usize,
+    },
     /// From a saved song.
     Loaded {
         slot: usize,
@@ -104,6 +107,10 @@ pub enum LoopStatus {
         bpm: f32,
         passes: u32,
         choices: Vec<u32>,
+        #[serde(default)]
+        start: u32,
+        #[serde(default)]
+        available: u32,
     },
     /// No loop came of the take; `why`: silence, full (all slots hold one) or busy.
     Missed {
@@ -123,10 +130,14 @@ impl From<LoopEvent> for LoopStatus {
             LoopEvent::CountIn { slot } => Self::CountIn { slot },
             LoopEvent::Recording { slot } => Self::Recording { slot },
             LoopEvent::Recorded { slot, bars } => Self::Recorded { slot, bars },
+            LoopEvent::GridTake { slot, bars, bpm, start, available, suggested } => {
+                Self::Took { slot, bars, bpm, passes: 0, choices: vec![suggested], start, available }
+            }
             LoopEvent::Playing { slot } => Self::Playing { slot },
             LoopEvent::Queued { slot } => Self::Queued { slot },
             LoopEvent::Stopped => Self::Stopped,
             LoopEvent::Cleared { slot } => Self::Cleared { slot },
+            LoopEvent::Deleted { slot } => Self::Deleted { slot },
             LoopEvent::Loaded { slot, bars } => Self::Loaded { slot, bars },
             LoopEvent::Tempo { bpm, beats_per_bar } => Self::Tempo { bpm, beats_per_bar },
             LoopEvent::Refused { slot, why } => {
@@ -401,7 +412,7 @@ impl Desk {
         let cmd = match action {
             LoopAction::Stop => LoopCommand::Stop,
             LoopAction::Reset => LoopCommand::Reset,
-            LoopAction::Clear => LoopCommand::Clear { slot: needs_slot()? },
+            LoopAction::Clear => LoopCommand::Delete { slot: needs_slot()? },
             LoopAction::Record => record(needs_slot()?),
             LoopAction::Play if slot.is_none() => {
                 let full = st.slot_bars.iter().position(|&b| b > 0);
@@ -474,9 +485,10 @@ impl Desk {
                 Some(*slot)
             }
             LoopCommand::Clear { slot }
+            | LoopCommand::Delete { slot }
             | LoopCommand::Load { slot, .. }
             | LoopCommand::Place { slot, .. }
-            | LoopCommand::Receive { slot, .. } => Some(*slot),
+            | LoopCommand::TrimRecorded { slot, .. } => Some(*slot),
             _ => None,
         };
         self.commands.push((cmd, late)).map_err(|_| "the looper's queue is full".to_string())?;

@@ -91,6 +91,7 @@ impl INode for GuitarNode {
                 LoopStatus::Queued { slot } => ("queued", slot as i64, 0, ""),
                 LoopStatus::Stopped => ("stopped", -1, 0, ""),
                 LoopStatus::Cleared { slot } => ("cleared", slot as i64, 0, ""),
+                LoopStatus::Deleted { .. } => continue,
                 LoopStatus::Loaded { slot, bars } => ("loaded", slot as i64, bars as i64, ""),
                 LoopStatus::Tempo { bpm, beats_per_bar } => {
                     s.tempo_changed().emit(bpm as f64, beats_per_bar as i64);
@@ -107,7 +108,17 @@ impl INode for GuitarNode {
                 }
                 LoopStatus::Listening | LoopStatus::Cutting => {
                     let kind = if e == LoopStatus::Listening { "listening" } else { "cutting" };
-                    s.take_event().emit(&GString::from(kind), -1, 0, 0.0, 0, &PackedInt32Array::new(), &GString::new());
+                    s.take_event().emit(
+                        &GString::from(kind),
+                        -1,
+                        0,
+                        0.0,
+                        0,
+                        &PackedInt32Array::new(),
+                        &GString::new(),
+                        0,
+                        0,
+                    );
                     continue;
                 }
                 LoopStatus::Hearing { bars, passes, bpm } => {
@@ -120,18 +131,30 @@ impl INode for GuitarNode {
                         passes as i64,
                         &none,
                         &GString::new(),
+                        0,
+                        0,
                     );
                     continue;
                 }
-                LoopStatus::Took { slot, bars, bpm, passes, ref choices } => {
+                LoopStatus::Took { slot, bars, bpm, passes, ref choices, start, available } => {
                     let choices: PackedInt32Array = choices.iter().map(|&c| c as i32).collect();
                     let (kind, slot) = (GString::from("took"), slot as i64);
-                    s.take_event().emit(&kind, slot, bars as i64, bpm as f64, passes as i64, &choices, &GString::new());
+                    s.take_event().emit(
+                        &kind,
+                        slot,
+                        bars as i64,
+                        bpm as f64,
+                        passes as i64,
+                        &choices,
+                        &GString::new(),
+                        start as i64,
+                        available as i64,
+                    );
                     continue;
                 }
                 LoopStatus::Missed { ref why } => {
                     let none = PackedInt32Array::new();
-                    s.take_event().emit(&GString::from("missed"), -1, 0, 0.0, 0, &none, &GString::from(why));
+                    s.take_event().emit(&GString::from("missed"), -1, 0, 0.0, 0, &none, &GString::from(why), 0, 0);
                     continue;
                 }
             };
@@ -233,7 +256,17 @@ impl GuitarNode {
     /// The record button: listening, hearing (`bars`, `bpm`, `passes` so far), cutting, took (`slot`, `bars`,
     /// `bpm`, `passes`, and the bar counts `take_length` may still pick) or missed (`why`: silence, full, busy).
     #[signal]
-    fn take_event(kind: GString, slot: i64, bars: i64, bpm: f64, passes: i64, choices: PackedInt32Array, why: GString);
+    fn take_event(
+        kind: GString,
+        slot: i64,
+        bars: i64,
+        bpm: f64,
+        passes: i64,
+        choices: PackedInt32Array,
+        why: GString,
+        start: i64,
+        available: i64,
+    );
     /// The voice: downloading, ready, heard (`text`, and whether it held a command) or failed (`text` says why).
     #[signal]
     fn voice_event(kind: GString, text: GString, understood: bool);
@@ -335,6 +368,11 @@ impl GuitarNode {
     #[func]
     fn take_length(&mut self, bars: i64) {
         self.send(Command::TakeLength { bars: bars.max(1) as u32 });
+    }
+
+    #[func]
+    fn trim_take(&mut self, slot: i64, start: i64, end: i64) {
+        self.send(Command::TrimTake { slot: slot.max(0) as usize, start: start.max(0) as u32, end: end.max(1) as u32 });
     }
 
     /// quantize, repeats, beats_per_bar, min_bpm, max_bpm, fallback, bpm; missing keys keep their default.

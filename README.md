@@ -30,7 +30,8 @@ and applies its own effects. If the matching slot is occupied, the Mac uses a fr
 If the Mac is full or the existing parts use a different tempo or meter, the phone keeps the take.
 To retry, select the phone slot under **Shared looper** and tap **Send**.
 Use **Rename part** for the current part or hold any part to rename it. Renames made on the
-phone in shared mode also update its transferred copy on the Mac.
+phone in shared mode also update its transferred copy on the Mac. Recording a part again or trimming it
+updates the same copy. Deleting the part on the phone removes its matching copy from the open Mac session.
 Tap a part on the phone to play it on the Mac. Guitar Pal sends the part again if the Mac
 no longer has a matching copy. **Play Mac slot** plays a part already on the Mac.
 The adjacent **Stop** controls the Mac looper independently of Live.
@@ -154,6 +155,8 @@ After a strum, notes wait 64 ms and chords 256 ms, until their frame holds only 
 
 Up to eight named parts share a bar grid. The first automatic recording establishes the tempo.
 For manual timing choose a fixed tempo and meter in settings. The tempo stays fixed while parts exist.
+**Done** automatically cuts the take and starts playback. Use **Trim…** to adjust the first and last
+bar of the latest take. **Apply and play** auditions the new range, and the suggested cut can be restored.
 The looper keeps 60 seconds of clean stereo input in a ring. Loop seams crossfade over 5 ms.
 The Sync control compensates for monitoring latency. In standalone speaker mode, recording over
 a playing loop is restricted to avoid recording the speaker again.

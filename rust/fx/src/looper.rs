@@ -59,7 +59,7 @@ pub enum LoopCommand {
     Align {
         downbeat: u64,
     },
-    /// A remote transfer may never replace an existing slot.
+    /// A remote transfer uses an empty slot or replaces the expected revision of its copy.
     Receive {
         slot: usize,
         audio: Box<[f32]>,
@@ -67,6 +67,7 @@ pub enum LoopCommand {
         bpm: f32,
         meter: u32,
         revision: u64,
+        replace: Option<u64>,
     },
     /// Only while stopped and with all slots empty: the loops are cut to the grid.
     Tempo {
@@ -86,6 +87,14 @@ pub enum LoopCommand {
         buffer: Box<[f32]>,
         downbeat: u64,
     },
+    FinishTake {
+        slot: usize,
+    },
+    TrimRecorded {
+        slot: usize,
+        start: u32,
+        end: u32,
+    },
     /// Plays `slot` endlessly: at once when stopped, else at the `switch`. Its own slot again cancels a queued switch.
     Play {
         slot: usize,
@@ -95,6 +104,13 @@ pub enum LoopCommand {
     Stop,
     Clear {
         slot: usize,
+    },
+    Delete {
+        slot: usize,
+    },
+    ClearReceived {
+        slot: usize,
+        revision: u64,
     },
     /// Copies the loop in `slot`, its seam included, into `into` and hands both to `Sink::exported`.
     /// One at a time; refused while the slot is empty or records.
@@ -154,10 +170,12 @@ pub enum LoopEvent {
     CountIn { slot: usize },
     Recording { slot: usize },
     Recorded { slot: usize, bars: u32 },
+    GridTake { slot: usize, bars: u32, bpm: f32, start: u32, available: u32, suggested: u32 },
     Playing { slot: usize },
     Queued { slot: usize },
     Stopped,
     Cleared { slot: usize },
+    Deleted { slot: usize },
     Loaded { slot: usize, bars: u32 },
     Tempo { bpm: f32, beats_per_bar: u32 },
     Refused { slot: Option<usize>, why: Refusal },
@@ -303,6 +321,11 @@ struct Slot {
     len: u64,
     /// Frames of the buffer already copied from the ring.
     copied: u64,
+    /// Frame of the original recording at which the loop now starts.
+    start: u64,
+    recorded_bars: u32,
+    suggested_bars: u32,
+    bar_energy: [f32; MAX_BARS as usize],
 }
 
 /// A span of the ring on its way into a slot. All positions are on the looper's own frame count.
@@ -316,6 +339,7 @@ struct Take {
     offset: u64,
     /// A loop played on (headphones) while it was recorded: it goes on playing afterwards.
     keep_playing: bool,
+    trim_quiet: bool,
 }
 
 impl Take {
@@ -495,8 +519,16 @@ impl Looper {
                     self.origin = Some(downbeat);
                 }
             }
-            LoopCommand::Receive { slot, audio, bars, bpm, meter, revision } => {
-                if slot >= SLOTS || self.slots[slot].buffer.is_some() || self.take.is_some() || self.finishing.is_some()
+            LoopCommand::Receive { slot, audio, bars, bpm, meter, revision, replace } => {
+                if slot >= SLOTS
+                    || self.take.is_some()
+                    || self.finishing.is_some()
+                    || self.taking(slot)
+                    || self.clearing[slot]
+                    || match replace {
+                        Some(expected) => !self.holds(slot) || self.state.slot_revision[slot].load(Relaxed) != expected,
+                        None => self.slots[slot].buffer.is_some(),
+                    }
                 {
                     sink.free(audio);
                     return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Busy });
@@ -509,9 +541,28 @@ impl Looper {
                     sink.free(audio);
                     return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Tempo });
                 }
+                let mut resume = None;
+                if replace.is_some()
+                    && bars > 0
+                    && (audio.len() / 2) as u64 >= bars as u64 * self.clock.samples_per_bar()
+                {
+                    if let Some(voice) = self.voice.filter(|v| v.slot == slot) {
+                        resume = Some(voice.start);
+                        self.voice = None;
+                        self.song = None;
+                    }
+                    if self.fading.is_some_and(|(v, _)| v.slot == slot) {
+                        self.fading = None;
+                    }
+                }
                 if self.load(slot, audio, bars, sink) {
                     self.state.received[slot].store(revision, Relaxed);
-                    self.play(slot, Switch::NextBar, 0, sink);
+                    if let Some(start) = resume {
+                        (self.queued, self.stop_at) = (None, None);
+                        self.switch_to(slot, start, sink);
+                    } else {
+                        self.play(slot, Switch::NextBar, 0, sink);
+                    }
                 }
             }
             LoopCommand::Tempo { bpm, beats_per_bar } => {
@@ -525,14 +576,32 @@ impl Looper {
             LoopCommand::RecordAligned { slot, buffer, downbeat } => {
                 self.record(slot, buffer, late, Some(downbeat), sink)
             }
+            LoopCommand::FinishTake { slot } => {
+                if let Some(t) = self.take.as_mut().filter(|t| t.slot == slot) {
+                    t.trim_quiet = true;
+                    self.record(slot, Box::new([]), late, None, sink);
+                }
+            }
+            LoopCommand::TrimRecorded { slot, start, end } => self.trim_recorded(slot, start, end, sink),
             LoopCommand::Play { slot, switch } => self.play(slot, switch, late, sink),
             LoopCommand::Stop => self.stop(late, sink),
-            LoopCommand::Clear { slot } => {
+            LoopCommand::Clear { slot } | LoopCommand::Delete { slot } | LoopCommand::ClearReceived { slot, .. } => {
                 if slot >= SLOTS {
                     return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Slot });
                 }
-                if self.taking(slot) {
+                let clearing_copy = if let LoopCommand::ClearReceived { revision, .. } = cmd {
+                    if self.state.slot_revision[slot].load(Relaxed) != revision {
+                        return;
+                    }
+                    true
+                } else {
+                    false
+                };
+                if self.taking(slot) && (!clearing_copy || self.take.is_some() || self.finishing.is_some()) {
                     return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Busy });
+                }
+                if matches!(cmd, LoopCommand::Delete { .. }) && self.holds(slot) {
+                    sink.event(LoopEvent::Deleted { slot });
                 }
                 if self.queued.is_some_and(|(s, _)| s == slot) {
                     self.queued = None;
@@ -546,7 +615,7 @@ impl Looper {
                         sink.event(LoopEvent::Stopped);
                     }
                 }
-                if self.fading.is_some_and(|(v, _)| v.slot == slot) {
+                if self.fading.is_some_and(|(v, _)| v.slot == slot) || self.taking(slot) {
                     self.clearing[slot] = true;
                     self.invalidate_slot(slot);
                 } else {
@@ -623,7 +692,7 @@ impl Looper {
             return sink.free(into);
         }
         let s = &self.slots[slot];
-        let frames = (s.len + self.seam()).min(s.copied).min((into.len() / 2) as u64);
+        let frames = (s.len + self.seam()).min(s.copied.saturating_sub(s.start)).min((into.len() / 2) as u64);
         self.export = Some(Export { slot, into, frames, done: 0 });
     }
 
@@ -633,7 +702,8 @@ impl Looper {
         let Some(buf) = &self.slots[e.slot].buffer else { return };
         let n = ((EXPORT_S * self.rate) as u64).max(1).min(e.frames - e.done);
         let (a, b) = (2 * e.done as usize, 2 * (e.done + n) as usize);
-        e.into[a..b].copy_from_slice(&buf[a..b]);
+        let start = 2 * self.slots[e.slot].start as usize;
+        e.into[a..b].copy_from_slice(&buf[start + a..start + b]);
         e.done += n;
         if e.done == e.frames
             && let Some(e) = self.export.take()
@@ -659,11 +729,10 @@ impl Looper {
         }
         self.clearing[slot] = false;
         let copied = (audio.len() / 2) as u64;
-        if let Some(old) = self.slots[slot].buffer.replace(audio) {
+        let next = Slot { buffer: Some(audio), len: frames, copied, ..Slot::default() };
+        if let Some(old) = std::mem::replace(&mut self.slots[slot], next).buffer {
             sink.free(old);
         }
-        self.slots[slot].len = frames;
-        self.slots[slot].copied = copied;
         self.invalidate_slot(slot);
         sink.event(LoopEvent::Loaded { slot, bars });
         true
@@ -695,7 +764,7 @@ impl Looper {
             return sink.free(buffer);
         }
         let bar = self.clock.samples_per_bar();
-        let bars = ((buffer.len() / 2) as u64).saturating_sub(self.seam()) / bar;
+        let bars = (((buffer.len() / 2) as u64).saturating_sub(self.seam()) / bar).min(MAX_BARS);
         if bars == 0 {
             return refuse(sink, slot, Refusal::Slot, buffer);
         }
@@ -731,14 +800,21 @@ impl Looper {
         if self.queued.is_some_and(|(s, _)| s == slot) {
             self.queued = None;
         }
-        if let Some(old) = self.slots[slot].buffer.replace(buffer) {
+        let next = Slot { buffer: Some(buffer), ..Slot::default() };
+        if let Some(old) = std::mem::replace(&mut self.slots[slot], next).buffer {
             sink.free(old);
         }
-        self.slots[slot].len = 0;
-        self.slots[slot].copied = 0;
         self.invalidate_slot(slot);
         let keep_playing = self.voice.is_some();
-        let take = Take { slot, start, end: None, limit: start + bars * bar, offset: self.offset, keep_playing };
+        let take = Take {
+            slot,
+            start,
+            end: None,
+            limit: start + bars * bar,
+            offset: self.offset,
+            keep_playing,
+            trim_quiet: false,
+        };
         self.take = Some(take);
         if start < self.now {
             self.began(take, sink);
@@ -754,11 +830,52 @@ impl Looper {
 
     fn recorded(&mut self, t: Take, switch: bool, sink: &mut impl Sink) {
         let len = t.end() - t.start;
-        self.slots[t.slot].len = len;
-        sink.event(LoopEvent::Recorded { slot: t.slot, bars: (len / self.clock.samples_per_bar()) as u32 });
+        let bar = self.clock.samples_per_bar();
+        let bars = (len / bar) as u32;
+        if t.trim_quiet {
+            self.copy(t, self.now);
+            let s = &mut self.slots[t.slot];
+            let energy = &s.bar_energy[..bars as usize];
+            let peak = energy.iter().copied().fold(0.0, f32::max);
+            let suggested = energy.iter().rposition(|&e| e > peak * 0.0004).map_or(bars, |i| i as u32 + 1);
+            s.len = suggested as u64 * bar;
+            s.recorded_bars = bars;
+            s.suggested_bars = suggested;
+        } else {
+            self.slots[t.slot].len = len;
+            sink.event(LoopEvent::Recorded { slot: t.slot, bars });
+        }
         if switch && !t.keep_playing {
             self.switch_to(t.slot, t.end(), sink);
         }
+    }
+
+    fn trim_recorded(&mut self, slot: usize, start: u32, end: u32, sink: &mut impl Sink) {
+        if slot >= SLOTS || start >= end || end > self.slots[slot].recorded_bars || !self.holds(slot) {
+            return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Slot });
+        }
+        if self.taking(slot) {
+            return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Busy });
+        }
+        let bar = self.clock.samples_per_bar();
+        self.slots[slot].start = start as u64 * bar;
+        self.slots[slot].len = (end - start) as u64 * bar;
+        self.invalidate_slot(slot);
+        self.grid_take_event(slot, sink);
+        self.play(slot, Switch::NextBar, 0, sink);
+    }
+
+    fn grid_take_event(&self, slot: usize, sink: &mut impl Sink) {
+        let s = &self.slots[slot];
+        let bar = self.clock.samples_per_bar();
+        sink.event(LoopEvent::GridTake {
+            slot,
+            bars: (s.len / bar) as u32,
+            bpm: self.clock.bpm,
+            start: (s.start / bar) as u32,
+            available: s.recorded_bars,
+            suggested: s.suggested_bars,
+        });
     }
 
     fn began(&mut self, t: Take, sink: &mut impl Sink) {
@@ -884,7 +1001,7 @@ impl Looper {
             self.now += 1;
         }
         for slot in 0..SLOTS {
-            if self.clearing[slot] && !self.fading.is_some_and(|(v, _)| v.slot == slot) {
+            if self.clearing[slot] && !self.fading.is_some_and(|(v, _)| v.slot == slot) && !self.taking(slot) {
                 self.clearing[slot] = false;
                 self.clear(slot, sink);
             }
@@ -893,6 +1010,9 @@ impl Looper {
             && self.copy(t, self.now)
         {
             self.finishing = None;
+            if t.trim_quiet {
+                self.grid_take_event(t.slot, sink);
+            }
         }
         if let Some(t) = self.take {
             self.copy(t, self.now);
@@ -1082,12 +1202,13 @@ impl Looper {
         let t = now - v.start;
         let (pass, i) = (t / s.len, t % s.len);
         let at = |f: u64| {
+            let f = f + s.start;
             let k = 2 * f as usize;
             if f < s.copied && k + 1 < buf.len() { (buf[k], buf[k + 1]) } else { (0.0, 0.0) }
         };
         let (a, b) = at(i);
         let g = ((now - v.entered.min(now)) as f32 / entry as f32).min(1.0);
-        if pass > 0 && i < seam && s.copied >= s.len + seam {
+        if pass > 0 && i < seam && s.copied >= s.start + s.len + seam {
             let x = i as f32 / seam as f32;
             let (ta, tb) = at(s.len + i);
             return ((a * x + ta * (1.0 - x)) * g, (b * x + tb * (1.0 - x)) * g);
@@ -1098,6 +1219,7 @@ impl Looper {
     /// Copies what the ring holds of `t` up to frame `upto` into its slot; `true` once all of it is there.
     fn copy(&mut self, t: Take, upto: u64) -> bool {
         let ring_frames = self.ring_frames();
+        let bar = self.clock.samples_per_bar();
         let total = t.end.map_or(t.limit, |e| e + self.seam()) - t.start;
         let s = &mut self.slots[t.slot];
         let Some(buf) = &mut s.buffer else { return true };
@@ -1109,6 +1231,9 @@ impl Looper {
                 let (k, r) = (2 * s.copied as usize, 2 * (src % ring_frames) as usize);
                 buf[k] = self.ring[r];
                 buf[k + 1] = self.ring[r + 1];
+                if s.copied.is_multiple_of(32) && s.copied < total - total % bar {
+                    s.bar_energy[(s.copied / bar) as usize] += buf[k] * buf[k] + buf[k + 1] * buf[k + 1];
+                }
             }
             s.copied += 1;
         }
@@ -1213,6 +1338,42 @@ mod tests {
         let (from, pcm) = c.captured.take().expect("the capture");
         assert_eq!(from, 1000);
         assert!(pcm.chunks(2).enumerate().all(|(i, f)| f[0] == ramp(1000 + i as u64) && f[1] == f[0]));
+    }
+
+    #[test]
+    fn done_on_the_grid_drops_the_quiet_bar_and_trim_keeps_the_original_audio() {
+        let (mut l, mut c) = looper();
+        l.command(LoopCommand::Record { slot: 0, buffer: slot_buffer(RATE, 120.0, 4) }, &mut c);
+        run_in(&mut l, &mut c, 18 * BAR, 256, |frame| {
+            if frame < (2 * BAR) as u64 {
+                0.25
+            } else if frame < (17 * BAR) as u64 {
+                0.5
+            } else {
+                0.0
+            }
+        });
+        l.command(LoopCommand::FinishTake { slot: 0 }, &mut c);
+        run_in(&mut l, &mut c, 256, 256, |_| 0.0);
+        assert_eq!(l.state().snapshot().slot_bars[0], 16);
+        assert!(events(&c).contains(&LoopEvent::GridTake {
+            slot: 0,
+            bars: 16,
+            bpm: 120.0,
+            start: 0,
+            available: 17,
+            suggested: 16,
+        }));
+
+        l.command(LoopCommand::TrimRecorded { slot: 0, start: 1, end: 2 }, &mut c);
+        l.command(LoopCommand::Export { slot: 0, into: slot_buffer(RATE, 120.0, 4) }, &mut c);
+        run_in(&mut l, &mut c, 2048, 256, |_| 0.0);
+        assert_eq!(l.state().snapshot().slot_bars[0], 1);
+        assert_eq!(c.exported.take().unwrap().1[0], 0.5);
+
+        l.command(LoopCommand::TrimRecorded { slot: 0, start: 0, end: 16 }, &mut c);
+        run_in(&mut l, &mut c, 256, 256, |_| 0.0);
+        assert_eq!(l.state().snapshot().slot_bars[0], 16);
     }
 
     #[test]
