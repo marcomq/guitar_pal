@@ -1,24 +1,106 @@
 # Guitar Pal
 
-A guitar effect for the phone: microphone (built-in or headset) in, loudspeaker or headphones out. For now
-a room reverb and a stereo echo, with a guard against acoustic feedback when playing over the loudspeaker.
-It also listens: notes, chords and the beat, shown above the pedal and published on mq-bridge. And it loops:
-named loops (Verse, Chorus, Bridge, ...) on a bar grid, called up by button or by name. What comes next, voice
-commands first, is in [docs/ROADMAP.md](docs/ROADMAP.md).
+An Android and macOS guitar looper with reverb, echo, feedback protection and a display for notes,
+chords and tempo. Play locally, record on your phone and let the Mac play the finished parts, or
+control Ableton Live from either device. Everything below works by touch or mouse with voice off.
+
+## First session
+
+1. Build with the [commands below](#build). Allow microphone access for recording. Start at low volume.
+2. Tap **Record**, play a repeating phrase, then tap **Done**. Listen to the detected loop and choose
+   another length if needed. Hold a part to rename it. Arrange parts in **Song**.
+3. For standalone use, leave **DAW** closed. No account or network is required for local effects,
+   recording, playback or saved songs.
+
+## Record on the phone and play on the Mac
+
+1. Open Guitar Pal on both devices on the same trusted Wi-Fi. On the Mac open **DAW → Devices**,
+   check the displayed Wi-Fi IPv4 address and choose **Pair phone**.
+2. On Android open **DAW → Scan QR**. Alternatively copy the complete invitation from the Mac,
+   paste it into the phone's invitation field and choose **Connect**. Camera access is optional.
+3. Wait for **Connected to Mac**, then enable **Record here · play on Mac** on the phone.
+   Start with empty loopers. Record a first part on the phone and wait for playback on the Mac.
+4. Tap **Record** during playback to start the next part on the grid. Tap **Done** to finish it.
+   The Mac keeps playing while the new part transfers, then switches on a bar boundary.
+   The phone's output is muted. Its microphone can still pick up the Mac speakers. A close mic,
+   a guitar interface or headphones help keep the next take clean.
+
+The phone keeps the original part. The Mac receives clean stereo audio, including the loop seam,
+and applies its own effects. If the matching slot is occupied, the Mac uses a free slot.
+If the Mac is full or the existing parts use a different tempo or meter, the phone keeps the take.
+To retry, select the phone slot under **Shared looper** and tap **Send**.
+Use **Rename part** for the current part or hold any part to rename it. Renames made on the
+phone in shared mode also update its transferred copy on the Mac.
+Tap a part on the phone to play it on the Mac. Guitar Pal sends the part again if the Mac
+no longer has a matching copy. **Play Mac slot** plays a part already on the Mac.
+The adjacent **Stop** controls the Mac looper independently of Live.
+**Stop** also cancels unfinished and queued loop transfers. Use **Send** to retry a part.
+Stopping Ableton leaves loop transfers running.
+
+If Wi-Fi drops, the Mac can keep playing transferred parts. New recordings stay on the phone.
+Turn off shared playback to hear them locally. The phone reconnects to its saved address.
+Pair again after an address change. **Disconnect** ends the current connection and stops hosting
+on the Mac. **Forget paired device** deletes the local pairing and device keys. To revoke access
+on the Mac, use **Forget paired device** there.
+
+### Network and privacy
+
+On connection, versions that advertise session sync exchange the parts in both open loopers.
+On the phone, **Songs** lists the received **Mac session** copies. On the Mac, **Songs** lists
+the received **Phone session** copies. Open one to play or edit it locally.
+Each distinct snapshot retains its own tempo, meter and part names. Reconnecting with unchanged
+audio and names reuses the saved copy. Sync leaves the open looper and existing songs intact.
+To exchange the current takes again without reconnecting, use **Sync current sessions** on the
+phone. Playback position, custom song order and the rest of the saved song library stay local.
+
+The device protocol starts at **1.0**. Devices must share a major version and use the lower
+supported minor version. A command runs only if it exists in the version used for that request.
+Update older, unversioned builds on both devices. Saved pairings can reconnect after both apps
+are updated. Generate a fresh QR code for a new pairing.
+
+The Mac runs the listener inside the app. Pairing generates CURVE keys on each device. The QR
+invitation contains the Mac address, public key and a single-use secret valid for two minutes.
+Treat it as private. Pairing uses TCP 50052. Normal operation uses TCP 50051 with a single
+allowed phone public key. Keep these ports on your LAN. If pairing fails, check the selected
+address, macOS firewall and Wi-Fi client isolation. Allow local network access when prompted.
+
+The standard Android export enables Internet access. For an offline APK, uncheck **Internet**
+in the Android export preset before building and restore the setting afterwards. Android grants
+this manifest permission at install time. Offline builds cannot pair or fetch new voice models.
+DAW control on the Mac works with device sharing off.
+
+## Ableton Live on macOS
+
+1. Install [AbletonOSC](https://github.com/ideoforms/AbletonOSC) for Live 11 or later under
+   `~/Music/Ableton/User Library/Remote Scripts/AbletonOSC`. Restart Live and select **AbletonOSC**
+   as a Control Surface in Live's MIDI settings.
+2. In Guitar Pal on the Mac, open **DAW** and enable **AbletonOSC on this Mac**. Check the tempo
+   and transport status. If no status appears, check the Live script and UDP ports 11000 and 11001.
+   Guitar Pal uses loopback. AbletonOSC is a separate UDP listener, so restrict outside access to it.
+3. In Live's Session View, choose an input, arm an audio track and leave an empty clip slot.
+   Enter its track number (starting at 1) and a song name in Guitar Pal. **New take** fires the first
+   available slot. Allow for Live's launch quantization. **Stop** stops Live's transport.
+4. Repeat for clips such as `Blues – Take 01` and `Blues – Take 02`. Numbering is per song name
+   and track. Save the Live Set in Live. The same controls are available on a paired phone.
+
+Live records its own selected input. Sending a loop to the Mac plays it in Guitar Pal.
+Live audio streaming, Ableton Link, other DAW adapters and MIDI foot control are
+[future work](docs/ROADMAP.md).
 
 ## Layout
 
-| Path | Role |
+| Component | Responsibility |
 |---|---|
-| `rust/fx` | The DSP, no devices, no threads: `chain` (gain → high-pass → notches → echo → reverb → limiter), `reverb` (8-line FDN), `delay`, `notch`, `howl` (feedback detection and notch placement), `params` (atomic knobs), `display` (spectrum and waveform for the UI), `listen` (notes, chords, beat at 16 kHz: `pitch`, `chord`, `rhythm`), `clock` (the bar grid), `looper` (named loops on it) |
-| `rust/guitar_pal` | The app without UI: `audio/` (cpal duplex, device choice), `control` (mq-bridge topics and routes, diagram there), `guard` (feedback guard thread), `listen` (dry mic → 16 kHz chunks), `music` (the mq-bridge middleware that listens), `looper` (slot names, buffers, reports), `voice` (words → commands), `speech` (the voice thread), `vad` (Silero VAD, segmenter), `downloader` (voice models), `engine` (`Guitar`), `platform/` (Android vs. desktop) |
-| `rust/guitar_godot` | The GDExtension: `GuitarNode`. The only crate that compiles against Godot |
-| `godot/` | UI: an effect pedal with the looper and one fader per knob (reverb: mix, room, decay, tone, wood; echo: mix, time, repeats; guard strength; volume; loop sync) above a flower with a loudspeaker that moves with the output (`flower.gdshader`) |
+| `rust/fx` | DSP, analysis, sample clock and loop processing. No device or network access. |
+| `rust/guitar_pal` | Device audio, recording, song storage, mq-bridge routes, optional speech, remote sessions and the AbletonOSC adapter. |
+| `rust/guitar_godot` | Godot extension. Exposes controls and events and keeps the remote session independent of audio restarts. |
+| `godot/` | Pedal, part buttons, settings and arrangements, analyzer, dial and DAW dialog. |
 
-The sound never passes through mq-bridge: microphone → ring → `fx::Chain` → output, inside the audio callbacks.
-mq-bridge carries the knob commands (`fx.control`), the guard's reports (`fx.status`), a 16 kHz copy of the
-dry microphone (`audio.mic`), what was heard in it (`music.events`), what the looper did (`loop.status`) and what the voice heard
-(`voice.status`).
+The audio callbacks run the microphone through the clean stage, looper and effects. Local
+mq-bridge topics carry controls, reports and a separate microphone copy for analysis.
+Device communication uses mq-bridge's `zeromq-omq` backend with CURVE and REQ/REP.
+Transfers use acknowledged 256 KiB blocks outside the audio callbacks. The phone estimates
+the Mac's bar phase between takes using status replies. This is approximate Wi-Fi timing.
 
 ## Build
 
@@ -70,25 +152,11 @@ After a strum, notes wait 64 ms and chords 256 ms, until their frame holds only 
 
 ## Looper
 
-Up to 8 loops, each with a name: Intro, Verse, Chorus, Bridge, Solo, Outro, Loop 7, Loop 8. A loop can be
-renamed ("Verse 2"). Names are matched regardless of case, with "Strophe" for Verse and "Refrain" for Chorus.
-Everything runs on a fixed bar grid.
-
-- **Tempo:** set it, tap it, or take over the heard BPM, together with the meter. It is fixed while any loop
-  exists.
-- **Recording:** tapping an empty loop records it. When the looper is stopped, a bar of count-in clicks first.
-  Tapping it again ends the take on the next bar line. Tapping another empty loop ends the take there and records
-  that one.
-- **Playing:** tapping a full loop queues it. It takes over on the next bar line, or with "At loop end" once the
-  playing loop is through. The loop that plays repeats until another is chosen or Stop. Stop waits for the bar
-  line.
-- **Rename or clear:** hold a loop button.
-
-The looper records the effect's output in stereo. It keeps the last 30 s in a ring and copies a take out of it, so
-a take can begin on a bar line that is already past. Phase 3 needs that for voice commands, which arrive late. The
-seams crossfade for 5 ms. "Sync" (`loop_offset_ms`) moves the cut later by the delay from output to guitar and
-back to the microphone. Over the loudspeaker (feedback guard on), nothing records while a loop plays, since the
-microphone would hear the loop. With headphones it may.
+Up to eight named parts share a bar grid. The first automatic recording establishes the tempo.
+For manual timing choose a fixed tempo and meter in settings. The tempo stays fixed while parts exist.
+The looper keeps 60 seconds of clean stereo input in a ring. Loop seams crossfade over 5 ms.
+The Sync control compensates for monitoring latency. In standalone speaker mode, recording over
+a playing loop is restricted to avoid recording the speaker again.
 
 The same commands go to `fx.control` as JSON, slots by name:
 
@@ -106,7 +174,7 @@ slot). `Guitar::loop_state` gives the bar, the beat and the countdown for every 
 
 ## Voice
 
-The "Voice" switch lets you speak to the looper, in German or English. The first time it downloads the models
+Build the extension with the optional `voice` feature to enable the "Voice" switch. It lets you speak to the looper, in German or English. The first time it downloads the models
 into the app's data folder (`OS.get_user_data_dir()/models`, about 700 MB): Silero VAD (MIT) and NVIDIA's
 Parakeet TDT 0.6B v3, int8 (CC-BY-4.0). Each file is checked by sha256. Silero finds where speech starts and
 ends. Parakeet turns the speech into text through mq-bridge-onnx (`transcribe`), and `voice::Grammar` turns

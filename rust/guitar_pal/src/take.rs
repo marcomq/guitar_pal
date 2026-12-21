@@ -169,7 +169,14 @@ impl Worker {
     fn tap(&mut self, into: Option<usize>) {
         let Some((rate, st)) = self.state() else { return };
         match self.armed.take() {
-            None if self.settings.fallback => self.record_fallback(&st, into),
+            // While the Mac plays, punch in on the shared grid without stopping playback.
+            None if self.settings.fallback || {
+                let desk = lock(&self.desk);
+                desk.remote_output && (st.running || desk.remote_grid.is_some())
+            } =>
+            {
+                self.record_fallback(&st, into)
+            }
             None => {
                 if st.playing.is_some() || st.running {
                     let _ = lock(&self.desk).command(LoopCommand::Stop);
@@ -179,7 +186,9 @@ impl Worker {
                 self.armed = Some(Armed::Listening { from: st.frame, heard_at: Instant::now(), into, generation });
                 self.say(LoopStatus::Listening);
             }
-            Some(Armed::Listening { from, into, generation, .. }) => self.finish(rate, from, st.frame, into, generation),
+            Some(Armed::Listening { from, into, generation, .. }) => {
+                self.finish(rate, from, st.frame, into, generation)
+            }
             Some(Armed::Recording { slot }) => {
                 let _ = lock(&self.desk).command(LoopCommand::Record { slot, buffer: Box::new([]) });
             }
@@ -191,6 +200,7 @@ impl Worker {
             return self.say(LoopStatus::Missed { why: "full".into() });
         };
         let mut desk = lock(&self.desk);
+        let grid = desk.remote_grid.filter(|_| desk.remote_output);
         let name = match into {
             Some(slot) => {
                 let name = desk.slots().names()[slot].clone();
@@ -200,6 +210,16 @@ impl Worker {
             None => desk.name_new_part(slot, &st.slot_bars),
         };
         if alone(st, into) {
+            if let Some((bpm, meter)) = grid
+                && let Some((rate, _)) = desk.attached()
+            {
+                let _ = desk.tempo(bpm, meter);
+                let buffer = fx::looper::slot_buffer(rate, bpm, meter);
+                if desk.command(LoopCommand::Record { slot, buffer }).is_ok() {
+                    self.armed = Some(Armed::Recording { slot });
+                }
+                return;
+            }
             let _ = desk.tempo(self.settings.bpm, self.settings.beats_per_bar);
         }
         if desk.act(LoopAction::Record, Some(&name)).is_ok() {

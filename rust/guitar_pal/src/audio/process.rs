@@ -49,10 +49,11 @@ impl Process {
         for ((m, l), r) in self.mic.iter_mut().zip(left.iter()).zip(right.iter()) {
             *m = 0.5 * (l + r);
         }
+        let remote = self.params.remote_output.get() > 0.5;
         if let Some((l, io)) = self.looping.as_mut() {
             l.set_offset_ms(self.params.loop_offset_ms.get());
             let speaker = self.params.speaker.get() > 0.5;
-            l.set_speaker(speaker);
+            l.set_speaker(speaker && !remote);
             l.set_monitor(!speaker || self.params.monitor.get() > 0.5);
             while let Some((cmd, late)) = io.next_command() {
                 l.command_late(cmd, late, io);
@@ -60,6 +61,10 @@ impl Process {
             l.process(left, right, io);
         }
         self.chain.back(left, right);
+        if remote {
+            left.fill(0.0);
+            right.fill(0.0);
+        }
         for ((m, l), r) in self.mic.iter().zip(left.iter()).zip(right.iter()) {
             if self.display.slots() < 2 {
                 break;

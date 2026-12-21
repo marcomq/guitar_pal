@@ -36,6 +36,8 @@ const SPEECH_SAMPLES: usize = 2 * fx::listen::RATE as usize;
 const DISPLAY_SECONDS: f32 = 0.25;
 /// A loop of 60 s goes out in a fraction of this.
 const EXPORT_WAIT: Duration = Duration::from_secs(5);
+// There is one export ring per running engine. Saving and sharing use the same ring.
+static EXPORT: Mutex<()> = Mutex::new(());
 
 /// What the audio side found when it started.
 #[derive(Clone, Debug)]
@@ -57,7 +59,7 @@ pub struct Guitar {
     #[cfg(feature = "voice")]
     voice: Option<Voice>,
     control: Control,
-    desk: Arc<Mutex<Desk>>,
+    pub(crate) desk: Arc<Mutex<Desk>>,
     params: Arc<Params>,
     display_rx: rtrb::Consumer<f32>,
     mic_display: Display,
@@ -162,6 +164,14 @@ impl Guitar {
         self.desk().slots().names().clone()
     }
 
+    pub fn name_part(&self, slot: usize, name: &str) -> Result<String> {
+        let bars = self.loop_state().slot_bars;
+        if bars.get(slot).is_none_or(|&bars| bars == 0) {
+            return Err(Error::Song("Choose a recorded part".into()));
+        }
+        self.desk().name_part(slot, name, &bars).map_err(Error::Song)
+    }
+
     /// The songs saved in `dir`.
     pub fn songs(&self, dir: &Path) -> Vec<String> {
         song::list(dir)
@@ -181,7 +191,7 @@ impl Guitar {
         let names = self.slot_names();
         let (mut audio, mut loops) = (Vec::new(), Vec::new());
         for slot in full {
-            let (pcm, frames) = self.export(slot)?;
+            let (pcm, frames) = Self::export(&self.desk, slot)?;
             audio.push((pcm, frames as usize));
             loops.push(SavedLoop { slot, bars: st.slot_bars[slot], file: song::file_name(slot, &names[slot]) });
         }
@@ -226,11 +236,13 @@ impl Guitar {
     }
 
     /// A copy of the loop in `slot` from the audio thread, and how many frames of it hold the loop.
-    fn export(&self, slot: usize) -> Result<(Box<[f32]>, u64)> {
-        self.desk().export(slot).map_err(Error::Song)?;
+    pub(crate) fn export(desk: &Mutex<Desk>, slot: usize) -> Result<(Box<[f32]>, u64)> {
+        let _guard = EXPORT.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = || desk.lock().unwrap_or_else(|e| e.into_inner());
+        lock().export(slot).map_err(Error::Song)?;
         let start = Instant::now();
         while start.elapsed() < EXPORT_WAIT {
-            if let Some((got, pcm, frames)) = self.desk().take_export()
+            if let Some((got, pcm, frames)) = lock().take_export()
                 && got == slot
             {
                 return Ok((pcm, frames));

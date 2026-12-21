@@ -28,6 +28,9 @@ tracking by dynamic programming", JNMR 2007).
 | Godot Engine and its third-party components (APK runtime) | MIT and others (`Engine.get_copyright_info()`) |
 | godot-rust (gdext) | MPL-2.0 |
 | cpal | Apache-2.0 |
+| omq-tokio, omq-proto, omq-shm | ISC |
+| rosc, qrcode | MIT OR Apache-2.0 |
+| rqrr | (MIT OR Apache-2.0) AND ISC |
 | mq-bridge, mq-bridge-onnx, ort, parakeet-rs, tokio, serde, rtrb, realfft/rustfft, rubato, ureq, sha2, async-trait, thiserror and other crates | MIT and/or Apache-2.0 |
 | ONNX Runtime (downloaded by `ort` at build time) | MIT |
 | ring, rustls-webpki, untrusted (TLS for the model download) | ISC and others |

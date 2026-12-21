@@ -55,6 +55,19 @@ pub enum Switch {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant, reason = "a boxed song would be freed on the audio thread")]
 pub enum LoopCommand {
+    /// Align the silent recorder with the playback device between takes.
+    Align {
+        downbeat: u64,
+    },
+    /// A remote transfer may never replace an existing slot.
+    Receive {
+        slot: usize,
+        audio: Box<[f32]>,
+        bars: u32,
+        bpm: f32,
+        meter: u32,
+        revision: u64,
+    },
     /// Only while stopped and with all slots empty: the loops are cut to the grid.
     Tempo {
         bpm: f32,
@@ -162,6 +175,8 @@ pub trait Sink {
 
 /// What the UI shows, written by `Looper::process` once per callback. Slots are -1 for none.
 pub struct LoopState {
+    /// Last transfer accepted by the audio thread, distinct from a simultaneous local load.
+    pub received: AtomicU64,
     pub running: AtomicBool,
     pub counting_in: AtomicBool,
     pub recording: AtomicI32,
@@ -211,6 +226,7 @@ impl Default for LoopState {
     fn default() -> Self {
         Self {
             running: AtomicBool::new(false),
+            received: AtomicU64::new(0),
             counting_in: AtomicBool::new(false),
             recording: AtomicI32::new(-1),
             playing: AtomicI32::new(-1),
@@ -458,6 +474,37 @@ impl Looper {
     /// line nearest to when it was meant, even one that is past. The ring still holds what was played since.
     pub fn command_late(&mut self, cmd: LoopCommand, late: u64, sink: &mut impl Sink) {
         match cmd {
+            LoopCommand::Align { downbeat } => {
+                if self.origin.is_some()
+                    && self.take.is_none()
+                    && self.finishing.is_none()
+                    && self.queued.is_none()
+                    && self.stop_at.is_none()
+                    && downbeat <= self.now
+                    && self.now >= self.count_in_until
+                {
+                    self.origin = Some(downbeat);
+                }
+            }
+            LoopCommand::Receive { slot, audio, bars, bpm, meter, revision } => {
+                if slot >= SLOTS || self.slots[slot].buffer.is_some() || self.take.is_some() || self.finishing.is_some()
+                {
+                    sink.free(audio);
+                    return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Busy });
+                }
+                if self.origin.is_none() && self.slots.iter().all(|s| s.buffer.is_none()) {
+                    self.clock = BarClock::new(self.rate, bpm, meter);
+                    sink.event(LoopEvent::Tempo { bpm, beats_per_bar: meter });
+                }
+                if self.clock.bpm != bpm || self.clock.beats_per_bar != meter {
+                    sink.free(audio);
+                    return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Tempo });
+                }
+                if self.load(slot, audio, bars, sink) {
+                    self.state.received.store(revision, Relaxed);
+                    self.play(slot, Switch::NextBar, 0, sink);
+                }
+            }
             LoopCommand::Tempo { bpm, beats_per_bar } => {
                 if self.origin.is_some() || self.slots.iter().any(|s| s.buffer.is_some()) {
                     return sink.event(LoopEvent::Refused { slot: None, why: Refusal::Tempo });
@@ -1152,7 +1199,10 @@ mod tests {
         let bar = 19_200;
         let audio: Vec<f32> = (0..2 * (2 * bar + 40)).map(|k| ramp((k / 2) as u64)).collect();
         let anchor = l.now - (5 * bar / 2) as u64;
-        l.command(LoopCommand::Place { slot: 3, audio: audio.into(), bars: 2, tempo: Some((100.0, 4)), anchor }, &mut c);
+        l.command(
+            LoopCommand::Place { slot: 3, audio: audio.into(), bars: 2, tempo: Some((100.0, 4)), anchor },
+            &mut c,
+        );
         let out = run(&mut l, &mut c, 1000, |_| 0.0);
         assert!(events(&c).contains(&LoopEvent::Tempo { bpm: 100.0, beats_per_bar: 4 }), "{:?}", events(&c));
         assert!(events(&c).contains(&LoopEvent::Playing { slot: 3 }));

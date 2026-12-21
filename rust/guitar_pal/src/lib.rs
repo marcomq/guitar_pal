@@ -22,6 +22,7 @@
 
 pub mod audio;
 pub mod control;
+pub mod daw;
 #[cfg(feature = "voice")]
 pub mod downloader;
 mod engine;
@@ -30,6 +31,7 @@ mod listen;
 pub mod looper;
 pub mod music;
 mod platform;
+pub mod remote;
 pub mod song;
 #[cfg(feature = "voice")]
 mod speech;

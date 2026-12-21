@@ -15,6 +15,13 @@ These rules hold throughout:
 - Adapters (topics, threads, ONNX) go in `rust/guitar_pal`.
 - Every new kind of event is JSON on an mq-bridge topic, like `music.events`.
 
+## Current priority
+
+Validate the shared looper and Ableton Session takes on real Android and macOS devices.
+Next, map MIDI input from foot controllers such as the HX Stomp to existing actions.
+Keep touch controls independent of speech recognition. Live audio streaming, Ableton Link
+and additional OSC adapters follow separately.
+
 ## Phases
 
 | Phase | Content | Value | Effort |
@@ -82,11 +89,11 @@ tempo, downbeat and cutting without a set grid (`fx::meter`), the fallback, the 
 
 ### Phase 4: DAW and accompaniment
 
-DAW remote control:
-- `remote::Command` (Record, Stop, Metronome, Tempo, SongName, NewTake) goes on `remote.commands`.
-- An OSC adapter sends it over UDP and Wi-Fi to AbletonOSC, Ardour or Reaper.
-- Everything works by voice: "start recording", "the song is called …", "the same song again" (a new take in the
-  DAW).
+Guitar Pal on macOS hosts a paired phone through mq-bridge ZeroMQ with CURVE.
+The phone records clean parts and sends completed loops for playback on the Mac.
+The AbletonOSC adapter handles transport, tempo, metronome and numbered Session clips.
+For setup see the [README](../README.md#ableton-live-on-macos).
+Future REAPER and Ardour adapters should share the DAW commands.
 
 Accompaniment is rule-based:
 - drums come from the grid;

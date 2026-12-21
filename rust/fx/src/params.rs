@@ -57,6 +57,8 @@ pub struct Params {
     pub monitor: Param,
     /// Set by the feedback guard: 1 while the sound may come out of a loudspeaker, 0 with headphones.
     pub speaker: Param,
+    /// The paired computer plays the loops. Keep the microphone and the local grid running.
+    pub remote_output: Param,
     pub notches: [Notch; NOTCHES],
 }
 
@@ -102,6 +104,7 @@ impl Default for Params {
             loop_offset_ms: Param::new(d("loop_offset_ms")),
             monitor: Param::new(d("monitor")),
             speaker: Param::new(1.0),
+            remote_output: Param::new(0.0),
             notches: std::array::from_fn(|_| Notch { freq: Param::new(1000.0), depth_db: Param::new(0.0) }),
         }
     }

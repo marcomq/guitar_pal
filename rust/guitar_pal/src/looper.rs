@@ -255,6 +255,8 @@ pub struct LoopReports {
 
 /// Where `Command::Loop` goes: names to slots, allocation, the queue to the audio thread.
 pub struct Desk {
+    pub(crate) remote_output: bool,
+    pub(crate) remote_grid: Option<(f32, u32)>,
     slots: Slots,
     commands: rtrb::Producer<(LoopCommand, u64)>,
     /// Set once the audio runs: its rate and the looper's state.
@@ -278,6 +280,8 @@ impl Desk {
         let (exported_tx, exported) = rtrb::RingBuffer::new(SLOTS);
         let (captured_tx, captured) = rtrb::RingBuffer::new(2);
         let desk = Self {
+            remote_output: false,
+            remote_grid: None,
             slots: Slots::default(),
             commands,
             attached: None,
@@ -333,8 +337,7 @@ impl Desk {
 
     /// Names the new part in `slot`: Verse, Chorus, Bridge, Solo, then Verse 2, ...; `bars` as in `LoopSnapshot`.
     pub fn name_new_part(&mut self, slot: usize, bars: &[u32; SLOTS]) -> String {
-        let held =
-            |n: &str| (0..SLOTS).any(|s| s != slot && bars[s] > 0 && same(&self.slots.names[s], n));
+        let held = |n: &str| (0..SLOTS).any(|s| s != slot && bars[s] > 0 && same(&self.slots.names[s], n));
         let name = (1..)
             .flat_map(|k| PART_NAMES[1..].iter().map(move |b| if k == 1 { b.to_string() } else { format!("{b} {k}") }))
             .find(|n| !held(n))

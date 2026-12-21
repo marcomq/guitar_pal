@@ -7,6 +7,7 @@ use godot::classes::{INode, Node};
 use godot::prelude::*;
 use guitar_pal::audio::AudioOptions;
 use guitar_pal::looper::PART_NAMES;
+use guitar_pal::remote::{self, Remote};
 use guitar_pal::{Command, Guitar, KNOBS, LoopAction, LoopStatus, Music, Status, TakeSettings, VoiceStatus};
 
 struct GuitarExtension;
@@ -23,6 +24,7 @@ unsafe impl ExtensionLibrary for GuitarExtension {
 #[derive(GodotClass)]
 #[class(base = Node)]
 pub struct GuitarNode {
+    remote: Option<Remote>,
     guitar: Option<Guitar>,
     /// The models' folder while the voice is on; it comes back when the audio is opened again.
     voice: Option<std::path::PathBuf>,
@@ -33,7 +35,7 @@ pub struct GuitarNode {
 #[godot_api]
 impl INode for GuitarNode {
     fn init(base: Base<Node>) -> Self {
-        Self { guitar: None, voice: None, wake: false, base }
+        Self { remote: None, guitar: None, voice: None, wake: false, base }
     }
 
     fn process(&mut self, _delta: f64) {
@@ -77,6 +79,9 @@ impl INode for GuitarNode {
             }
         }
         for e in looped {
+            if let Some(remote) = &self.remote {
+                remote.event(&e);
+            }
             let mut s = self.signals();
             let (kind, slot, bars, why) = match e {
                 LoopStatus::CountIn { slot } => ("count_in", slot as i64, 0, ""),
@@ -137,6 +142,62 @@ impl INode for GuitarNode {
 
 #[godot_api]
 impl GuitarNode {
+    #[func]
+    fn remote_init(&mut self, path: GString) -> GString {
+        match Remote::new(path.to_string().into()) {
+            Ok(r) => {
+                if let Some(g) = &self.guitar {
+                    r.attach(g);
+                }
+                self.remote = Some(r);
+                GString::new()
+            }
+            Err(e) => GString::from(&e.to_string()),
+        }
+    }
+
+    #[func]
+    fn remote_action(&mut self, action: GString, arg: GString, value: i32) -> GString {
+        let Some(remote) = self.remote.as_mut() else { return "Remote unavailable".into() };
+        let action = action.to_string();
+        let result = remote.action(&action, &arg.to_string(), value);
+        if let Some(g) = &self.guitar {
+            remote.attach(g);
+            if result.is_ok()
+                && action == "share"
+                && value != 0
+                && let Some(slot) = g.loop_state().playing
+            {
+                remote.event(&LoopStatus::Playing { slot });
+            }
+        }
+        result.err().map(|e| GString::from(&e.to_string())).unwrap_or_default()
+    }
+
+    #[func]
+    fn replay_shared_part(&self, slot: i64) {
+        if let Some(remote) = &self.remote
+            && let Ok(slot) = usize::try_from(slot)
+        {
+            remote.event(&LoopStatus::Playing { slot });
+        }
+    }
+
+    #[func]
+    fn remote_status(&self) -> GString {
+        self.remote.as_ref().map(|r| GString::from(&r.status())).unwrap_or_default()
+    }
+
+    #[func]
+    fn pairing_qr(&self, code: GString) -> PackedByteArray {
+        remote::qr(&code.to_string()).as_slice().into()
+    }
+
+    #[func]
+    fn pairing_scan(&self, width: i32, pixels: PackedByteArray) -> GString {
+        GString::from(&remote::scan(width as usize, pixels.as_slice()).unwrap_or_default())
+    }
+
     #[signal]
     fn started(mic: GString, sample_rate: i64, bluetooth: bool);
     #[signal]
@@ -301,8 +362,17 @@ impl GuitarNode {
 
     /// Names the part in `slot`; when another part has the name, "Verse 2", ...
     #[func]
-    fn name_part(&mut self, slot: i64, name: GString) {
-        self.send(Command::NamePart { slot: slot.max(0) as usize, name: name.to_string() });
+    fn name_part(&mut self, slot: i64, name: GString) -> GString {
+        let Some(guitar) = &self.guitar else { return "Start the looper first".into() };
+        match guitar.name_part(slot as usize, &name.to_string()) {
+            Ok(actual) => {
+                if let Some(remote) = &self.remote {
+                    remote.rename_part(slot as usize, actual);
+                }
+                GString::new()
+            }
+            Err(error) => GString::from(&error.to_string()),
+        }
     }
 
     /// Plays the song: `parts` as slot, times, slot, times, ...; at the end again from the start, or `endless`
@@ -462,6 +532,9 @@ impl GuitarNode {
         match Guitar::start(AudioOptions::default(), params) {
             Ok(g) => {
                 let info = g.info();
+                if let Some(r) = &self.remote {
+                    r.attach(&g);
+                }
                 self.guitar = Some(g);
                 self.open_voice();
                 let mic = format!("{} ({})", info.mic_name, info.mic_source.name());
