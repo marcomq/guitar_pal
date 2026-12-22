@@ -7,13 +7,16 @@ use std::path::Path;
 use fx::clock::BarClock;
 use fx::looper::{SLOTS, SONG_PARTS, seam_frames};
 
+use super::stretch::{REACH, stretch};
 use super::{Import, Part, Sheet, WHOLE};
 use crate::looper::DEFAULT_NAMES;
 use crate::song::{self, SavedLoop, Song, err};
 use crate::{Error, Result};
 
 /// A part is brought to the song's average tempo as a tape would be: this much is not heard as out of tune.
-const MAX_STRETCH: f64 = 0.02;
+const MAX_TAPE: f64 = 0.02;
+/// Beyond that it keeps its pitch. Players drift, and 4 bars with a beat too many are 6 % off.
+const MAX_STRETCH: f64 = 0.08;
 /// About -50 dB: what is softer before and after a song is no part of it.
 const SILENCE: u16 = 100;
 /// A song that starts or ends this close to a bar line is not filled up with another bar.
@@ -197,10 +200,15 @@ impl Import {
         let bar = BarClock::new(rate, self.sheet.bpm, self.sheet.beats_per_bar).samples_per_bar() as usize;
         let (length, seam) = (part.bars as usize * bar, seam_frames(rate) as usize);
         let played = span.end - span.start;
+        let taken = played + 2 * seam + REACH;
         let mut stereo: Vec<f32> =
-            self.audio[2 * span.start..].iter().take(2 * (played + 2 * seam)).map(|&s| s as f32 / 32_768.0).collect();
-        stereo.resize(2 * (played + 2 * seam), 0.0);
-        let mut cut = song::resample(&stereo, played as u32, length as u32);
+            self.audio[2 * span.start..].iter().take(2 * taken).map(|&s| s as f32 / 32_768.0).collect();
+        stereo.resize(2 * taken, 0.0);
+        let mut cut = if (played as f64 / length as f64 - 1.0).abs() > MAX_TAPE {
+            stretch(&stereo, played, length, length + seam)
+        } else {
+            song::resample(&stereo, played as u32, length as u32)
+        };
         cut.resize(2 * (length + seam), 0.0);
         cut
     }

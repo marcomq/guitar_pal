@@ -1,6 +1,8 @@
 //! The pitch of a single note: YIN (de Cheveigné and Kawahara, 2002), the cumulative mean normalised
 //! difference of a frame with itself, shifted by each candidate period.
 
+pub use song_parts::chord::midi_of;
+
 /// d' below this at a lag: the first such dip is the period (the paper's absolute threshold).
 const THRESHOLD: f32 = 0.15;
 
@@ -82,11 +84,6 @@ pub fn level_at(frame: &[f32], sample_rate: f32, freq: f32) -> f32 {
         s1 = s;
     }
     4.0 * (s1 * s1 + s2 * s2 - k * s1 * s2).max(0.0).sqrt() / n
-}
-
-/// MIDI note number of `freq` (69 = A4 = 440 Hz), with the fraction.
-pub fn midi_of(freq: f32) -> f32 {
-    69.0 + 12.0 * (freq / 440.0).log2()
 }
 
 #[cfg(test)]

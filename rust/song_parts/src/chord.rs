@@ -6,8 +6,6 @@ use std::sync::Arc;
 use realfft::num_complex::Complex;
 use realfft::{RealFftPlanner, RealToComplex};
 
-use crate::pitch::midi_of;
-
 pub const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const F_LO: f32 = 60.0;
 const F_HI: f32 = 1000.0;
@@ -82,6 +80,11 @@ impl Chord {
     pub fn name(&self) -> String {
         format!("{}{}", NAMES[self.root as usize % 12], self.quality.suffix())
     }
+}
+
+/// MIDI note number of `freq` (69 = A4 = 440 Hz), with the fraction.
+pub fn midi_of(freq: f32) -> f32 {
+    69.0 + 12.0 * (freq / 440.0).log2()
 }
 
 /// "E2" for MIDI note 40.

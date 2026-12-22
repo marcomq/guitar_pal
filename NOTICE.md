@@ -17,7 +17,7 @@ Guitar Pal, Copyright (c) 2026 Marco Mengelkoch, is licensed under MIT OR Apache
 The DSP in `rust/fx` (reverb, echo, notch filters, feedback detection) is written for this project. The
 feedback detection follows the criteria described by T. van Waterschoot and M. Moonen, "Comparative evaluation
 of howling detection criteria in notch-filter-based howling suppression", AES 2010; no code is taken from it.
-The listening follows published methods, without code from them: YIN (A. de Cheveigné, H. Kawahara, JASA
+The listening and the song analysis (`rust/song_parts`) follow published methods, without code from them: YIN (A. de Cheveigné, H. Kawahara, JASA
 2002), chord templates with harmonics (E. Gómez, PhD thesis, UPF 2006), the tempo prior (D. Ellis, "Beat
 tracking by dynamic programming", JNMR 2007).
 
@@ -28,6 +28,7 @@ tracking by dynamic programming", JNMR 2007).
 | Godot Engine and its third-party components (APK runtime) | MIT and others (`Engine.get_copyright_info()`) |
 | godot-rust (gdext) | MPL-2.0 |
 | cpal | Apache-2.0 |
+| symphonia (MP3 decoder) | MPL-2.0 |
 | omq-tokio, omq-proto, omq-shm | ISC |
 | rosc, qrcode | MIT OR Apache-2.0 |
 | rqrr | (MIT OR Apache-2.0) AND ISC |

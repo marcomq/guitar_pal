@@ -50,6 +50,8 @@ fn says_why_a_song_can_not_become_parts() {
     assert!(problem(&sheet(&[("Song", 0)])).contains("No bars"));
     let mut uneven = sheet(&[("Verse", 8), ("Chorus", 8)]);
     uneven.sections[1].end_s += 1.0;
+    assert_eq!(problem(&uneven), "", "players drift");
+    uneven.sections[1].end_s += 1.0;
     assert!(problem(&uneven).contains("Chorus"));
 }
 
@@ -177,7 +179,7 @@ fn a_song_without_a_beat_is_one_loop_too() {
 #[test]
 fn an_mp3_is_decoded_in_stereo_at_the_rate_of_the_audio() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tone.mp3");
-    let stereo = decode::decode(&path, RATE).unwrap();
+    let stereo = song_parts::decode(&path, RATE).unwrap();
     let seconds = stereo.len() as f64 / 2.0 / RATE as f64;
     assert!((1.99..2.12).contains(&seconds), "{seconds} s");
     for (channel, freq) in [(0, 440.0), (1, 880.0)] {
@@ -197,7 +199,7 @@ fn a_large_cover_picture_does_not_hide_the_mp3() {
     let dir = folder("cover");
     let path = dir.join("covered.mp3");
     fs::write(&path, file).unwrap();
-    assert!(decode::decode(&path, RATE).unwrap().len() > 3 * RATE as usize);
+    assert!(song_parts::decode(&path, RATE).unwrap().len() > 3 * RATE as usize);
     fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -1,8 +1,8 @@
-//! A finished song from a WAV or MP3 file: decoded, with its sections found (`fx::structure`), and turned into
+//! A finished song from a WAV or MP3 file: decoded, with its sections found (`song_parts`), and turned into
 //! loops for the looper: the whole song as one, or every different section.
 
-mod decode;
 mod parts;
+mod stretch;
 #[cfg(test)]
 mod tests;
 
@@ -10,23 +10,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use fx::backing::{Span, Track};
+pub use song_parts::Part;
 
 use crate::Result;
 
 /// The name of the only section when none were found.
 const WHOLE: &str = "Song";
-
-/// A section as it is shown and may be renamed; sections of one name are the same part.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Part {
-    pub name: String,
-    /// Sections that sound the same have the same number.
-    pub group: usize,
-    pub start_s: f64,
-    pub end_s: f64,
-    /// 0 when no bars were found.
-    pub bars: u32,
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sheet {
@@ -46,28 +35,15 @@ pub struct Import {
 impl Import {
     /// Decodes the file at `path` and finds its sections. Takes seconds: not for the UI thread.
     pub fn open(path: &Path, rate: u32, beats_per_bar: u32) -> Result<Self> {
-        let stereo = decode::decode(path, rate)?;
-        let mono: Vec<f32> = stereo.as_chunks::<2>().0.iter().map(|[l, r]| 0.5 * (l + r)).collect();
+        let stereo = song_parts::decode(path, rate)?;
         let audio = to_i16(&stereo);
-        drop(stereo);
-        let seconds = |frame: usize| frame as f64 / rate as f64;
-        let found = fx::structure::structure(&mono, rate as f32, beats_per_bar);
-        let (bpm, sections) = match found {
-            Some(s) => {
-                let part = |s: fx::structure::Section| Part {
-                    name: s.name,
-                    group: s.group,
-                    start_s: seconds(s.start),
-                    end_s: seconds(s.end),
-                    bars: s.bars,
-                };
-                (s.bpm, s.sections.into_iter().map(part).collect())
-            }
-            None => {
-                let whole = Part { name: WHOLE.into(), group: 0, start_s: 0.0, end_s: seconds(mono.len()), bars: 0 };
-                (0.0, vec![whole])
-            }
-        };
+        let (bpm, sections) = song_parts::find(&stereo, rate, beats_per_bar).map_or_else(
+            || {
+                let end_s = (stereo.len() / 2) as f64 / rate as f64;
+                (0.0, vec![Part { name: WHOLE.into(), group: 0, start_s: 0.0, end_s, bars: 0 }])
+            },
+            |found| (found.bpm, found.parts),
+        );
         let mut sheet = Sheet { bpm, beats_per_bar, sections };
         sheet.join_until_it_fits();
         Ok(Self { sheet, rate, audio })

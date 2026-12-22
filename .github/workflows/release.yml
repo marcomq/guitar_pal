@@ -45,7 +45,7 @@ jobs:
         working-directory: rust
         run: |
           cargo deny check licenses bans sources
-          cargo test -p fx -p guitar_pal
+          cargo test -p fx -p song_parts -p guitar_pal
 
   android:
     needs: check

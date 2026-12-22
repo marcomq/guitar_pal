@@ -147,6 +147,20 @@ fn verse_and_chorus_of_one_loudness_and_odd_lengths_are_told_apart() {
     assert_eq!(shown(&s), "Verse 16 | Chorus 8 | Bridge 4 | Verse 12 | Chorus 16");
 }
 
+/// As in "Pink Lady": a chorus with a quiet bar at its end shifts the second verse off the grid of 4 bars.
+#[test]
+fn a_verse_that_comes_back_off_the_grid_keeps_its_length() {
+    let verse = Part { chords: &[AM, F, C, G, AM, EM, DM, G], bars: 16, ..VERSE };
+    let rest = Part { chords: &[F], bars: 1, level: 0.3, drums: false, ..CHORUS };
+    let song = play(&[verse, CHORUS, rest, verse, CHORUS, BRIDGE, OUTRO], 116.0, 4, 0.7, 0.0, 3);
+    let s = structure(&song.audio, RATE, 4).unwrap();
+    let verses: Vec<_> = s.sections.iter().filter(|s| s.name == "Verse").collect();
+    assert_eq!(verses.iter().map(|v| v.bars).collect::<Vec<_>>(), [16, 16], "{}", shown(&s));
+    for (verse, start) in verses.iter().zip([song.starts[0], song.starts[3]]) {
+        assert!(verse.start.abs_diff(start) < (0.03 * RATE) as usize, "{}", shown(&s));
+    }
+}
+
 #[test]
 fn a_voice_that_never_sings_the_same_twice_changes_nothing() {
     let parts = [INTRO, VERSE, CHORUS, VERSE, CHORUS, BRIDGE, CHORUS, OUTRO];
@@ -154,6 +168,26 @@ fn a_voice_that_never_sings_the_same_twice_changes_nothing() {
         let mut song = play(&parts, 104.0, 4, 0.7, 0.0, seed);
         sing(&mut song, 104.0, level, seed);
         assert_eq!(shown(&structure(&song.audio, RATE, 4).unwrap()), expected(&parts), "voice at {level}");
+    }
+}
+
+#[test]
+fn a_verse_that_comes_back_fuller_is_the_same_part() {
+    let bare = Part { drums: false, ..VERSE };
+    let parts = [INTRO, bare, CHORUS, VERSE, CHORUS, BRIDGE, CHORUS, OUTRO];
+    for seed in 1..4 {
+        let song = play(&parts, 104.0, 4, 0.7, 0.0, seed);
+        assert_eq!(shown(&structure(&song.audio, RATE, 4).unwrap()), expected(&parts));
+    }
+}
+
+#[test]
+fn a_louder_chorus_over_the_chords_of_the_verse_is_its_own_part() {
+    for (level, drums) in [(0.5, true), (0.6, true), (0.5, false)] {
+        let verse = Part { chords: CHORUS.chords, level, drums, ..VERSE };
+        let parts = [INTRO, verse, CHORUS, verse, CHORUS, BRIDGE, CHORUS, OUTRO];
+        let song = play(&parts, 104.0, 4, 0.7, 0.0, 1);
+        assert_eq!(shown(&structure(&song.audio, RATE, 4).unwrap()), expected(&parts), "verse at {level}");
     }
 }
 
@@ -185,6 +219,46 @@ fn a_drifting_tempo_is_followed() {
     assert_eq!(shown(&s), expected(&POP));
     let (last, start) = (s.sections.last().unwrap(), *song.starts.last().unwrap());
     assert!((last.start as f32 - start as f32).abs() < 0.03 * RATE);
+}
+
+/// As in "Clouds": in noise, 84 BPM was once taken for 112.
+#[test]
+fn a_quiet_beginning_in_noise_keeps_the_tempo_and_the_first_bar() {
+    let quiet = Part { bars: 16, level: 0.12, drums: false, ..VERSE };
+    for (bpm, seed) in [(72.0, 3), (84.0, 1), (139.0, 2)] {
+        let mut song = play(&[quiet, VERSE, CHORUS, VERSE, CHORUS], bpm, 4, 0.7, 0.0, seed);
+        let mut noise = Noise(seed);
+        song.audio.iter_mut().for_each(|s| *s += 0.04 * noise.next());
+        let s = structure(&song.audio, RATE, 4).unwrap();
+        assert!((s.bpm - bpm).abs() < 0.5, "{} instead of {bpm}", s.bpm);
+        assert!(s.sections[0].start.abs_diff(song.starts[0]) < (0.03 * RATE) as usize, "{bpm}: {}", shown(&s));
+    }
+}
+
+#[test]
+fn a_click_before_the_song_is_not_its_beginning() {
+    let mut song = play(&POP, 116.0, 4, 8.0, 0.0, 3);
+    let mut noise = Noise(5);
+    for at in [0.6, 5.1] {
+        drum(&mut song.audio[(at * RATE) as usize..][..480], 0.0, 0.05, &mut noise);
+    }
+    let s = structure(&song.audio, RATE, 4).unwrap();
+    assert!(s.sections[0].start.abs_diff(song.starts[0]) < (0.03 * RATE) as usize, "{}", shown(&s));
+}
+
+#[test]
+fn a_beat_too_many_moves_the_bars_after_it() {
+    let bpm = 100.0;
+    let mut song = play(&[VERSE, CHORUS, VERSE, CHORUS], bpm, 4, 0.7, 0.0, 4);
+    let (at, beat) = (song.starts[2], (60.0 / bpm * RATE) as usize);
+    let again = song.audio[at - beat..at].to_vec();
+    song.audio.splice(at..at, again);
+    let s = structure(&song.audio, RATE, 4).unwrap();
+    for start in [song.starts[0], song.starts[1], at + beat, song.starts[3] + beat] {
+        let found = s.sections.iter().any(|s| s.start.abs_diff(start) < (0.03 * RATE) as usize);
+        assert!(found, "nothing begins at {start}: {}", shown(&s));
+    }
+    assert!((s.bpm - bpm).abs() < 0.3, "{} BPM", s.bpm);
 }
 
 #[test]

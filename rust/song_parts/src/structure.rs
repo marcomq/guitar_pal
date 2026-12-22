@@ -1,10 +1,11 @@
 //! Finds how a finished song is built: its beat, its bars, and its sections (verse, chorus, bridge, ...).
 //!
 //! ```text
-//!   song (mono) ──► per hop: onsets, chroma, loudness (repeat::features)
+//!   song (mono) ──► per hop: onsets, chroma, loudness (features)
 //!     beat       the lag the onsets repeat at, then the best path of beats through them: follows a drifting tempo
-//!     bars       every nth beat, from the one where chords change and strums are loudest
+//!     bars       every nth beat, where chords change and strums are loudest; now and then a beat more or less
 //!     sections   where the bars before differ from the bars after, preferring lengths of 4 and 8 bars
+//!                a passage that comes back is cut at the same bars each time
 //!     groups     sections whose bars match one by one are the same part
 //!     verse      what always follows it belongs to it
 //!     names      the loudest part that comes back is the chorus, another one the verse, a single one the bridge
@@ -17,7 +18,7 @@ mod sections;
 #[cfg(test)]
 mod tests;
 
-use crate::repeat::features::{envelope, features};
+use crate::features::features;
 
 /// Shorter than this, there is no structure to find.
 const MIN_BARS: usize = 4;
@@ -39,6 +40,7 @@ pub struct Section {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Structure {
+    /// On average, leaving out bars with a beat too many or too few.
     pub bpm: f32,
     pub beats_per_bar: u32,
     /// One after another, without gaps.
@@ -60,12 +62,11 @@ pub fn structure(song: &[f32], rate: f32, beats_per_bar: u32) -> Option<Structur
     sections::complete_verse(&described, &mut bounds, &mut groups, most);
     let names = sections::names(&described, &bounds, &groups);
 
-    let env = envelope(song);
-    let at = |bar: usize| beats::attack(&env, downbeats[bar] * f.hop, rate).min(song.len());
+    let at = |bar: usize| beats::attack(&f.envelope, downbeats[bar] * f.hop, rate).min(song.len());
     let sections: Vec<Section> = bounds
         .windows(2)
         .zip(groups.iter().zip(names))
         .map(|(b, (&group, name))| Section { start: at(b[0]), end: at(b[1]), bars: (b[1] - b[0]) as u32, group, name })
         .collect();
-    Some(Structure { bpm: 60.0 * (bars * meter) as f32 / seconds, beats_per_bar: meter as u32, sections })
+    Some(Structure { bpm: beats::tempo(&f, &beats, &downbeats, meter), beats_per_bar: meter as u32, sections })
 }

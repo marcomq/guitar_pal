@@ -3,13 +3,13 @@
 use crate::chord::Chromagram;
 use crate::rhythm::Onsets;
 
-pub(crate) const DECIMATE: usize = 4;
-pub(crate) const HOP: usize = 128;
+pub const DECIMATE: usize = 4;
+pub const HOP: usize = 128;
 const FLUX_FRAME: usize = 512;
 const CHROMA_FRAME: usize = 2048;
 
 /// The take's attacks at 12 kHz: the absolute value with a fast rise and a slow fall.
-pub(crate) fn envelope(take: &[f32]) -> Vec<f32> {
+pub fn envelope(take: &[f32]) -> Vec<f32> {
     let mut e = 0.0f32;
     take.chunks(DECIMATE)
         .map(|c| {
@@ -20,19 +20,19 @@ pub(crate) fn envelope(take: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-pub(crate) struct Features {
-    pub(crate) flux: Vec<f32>,
-    pub(crate) chroma: Vec<[f32; 12]>,
-    pub(crate) energy: Vec<f32>,
+pub struct Features {
+    pub flux: Vec<f32>,
+    pub chroma: Vec<[f32; 12]>,
+    pub energy: Vec<f32>,
     /// Smoothed absolute value at 12 kHz, for the fine alignment.
-    pub(crate) envelope: Vec<f32>,
+    pub envelope: Vec<f32>,
     /// Samples of the take per hop.
-    pub(crate) hop: f32,
+    pub hop: f32,
     /// Hops per minute.
-    pub(crate) hops_per_min: f32,
+    pub hops_per_min: f32,
 }
 
-pub(crate) fn features(take: &[f32], rate: f32) -> Features {
+pub fn features(take: &[f32], rate: f32) -> Features {
     // Half a frame of silence either side, so the first and last strums sit in the middle of a frame.
     let pad = vec![0.0f32; CHROMA_FRAME / 2];
     let low: Vec<f32> = pad
@@ -74,12 +74,12 @@ pub(crate) fn features(take: &[f32], rate: f32) -> Features {
 }
 
 /// Sample of the take at the centre of hop `h`.
-pub(crate) fn sample_of(h: f32) -> f32 {
+pub fn sample_of(h: f32) -> f32 {
     h * (HOP * DECIMATE) as f32
 }
 
 /// Normalized correlation of `x` with itself `lag` later, over `[from, to)`.
-pub(crate) fn autocorr(x: &[f32], lag: usize, from: usize, to: usize) -> f32 {
+pub fn autocorr(x: &[f32], lag: usize, from: usize, to: usize) -> f32 {
     let to = to.min(x.len().saturating_sub(lag));
     if to <= from {
         return 0.0;
@@ -95,13 +95,13 @@ pub(crate) fn autocorr(x: &[f32], lag: usize, from: usize, to: usize) -> f32 {
 }
 
 /// How well what was played `lag` hops apart matches: chroma (which chords) and flux (which rhythm), 0-1.
-pub(crate) fn match_at(f: &Features, lag: usize, from: usize, to: usize) -> f32 {
+pub fn match_at(f: &Features, lag: usize, from: usize, to: usize) -> f32 {
     let rhythm = autocorr(&f.flux, lag, from, to).max(0.0);
     0.5 * chords_at(f, lag, from, to) + 0.5 * rhythm
 }
 
 /// How well the chords `lag` hops apart match, weighted by how loud both are, 0-1.
-pub(crate) fn chords_at(f: &Features, lag: usize, from: usize, to: usize) -> f32 {
+pub fn chords_at(f: &Features, lag: usize, from: usize, to: usize) -> f32 {
     let to = to.min(f.chroma.len().saturating_sub(lag));
     if to <= from {
         return 0.0;

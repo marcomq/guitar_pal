@@ -1,5 +1,5 @@
 extends AcceptDialog
-## The saved songs: save the loops under a name, open one, or write the song on screen as a WAV file.
+## The saved songs: save the loops under a name, open one, delete one, or write the song on screen as a WAV file.
 
 const Ui = preload("res://ui.gd")
 var _list: VBoxContainer
@@ -8,6 +8,7 @@ var _export: Button
 
 signal save_requested(name: String)
 signal open_requested(name: String)
+signal delete_requested(name: String)
 signal export_requested
 signal import_requested
 
@@ -44,9 +45,15 @@ func open(current: String, empty: bool, names: PackedStringArray) -> void:
 	for c in _list.get_children():
 		c.queue_free()
 	for name in names:
-		Ui.button(_list, name, func() -> void:
+		var row := Ui.row(_list)
+		var song := Ui.button(row, name, func() -> void:
 			hide()
 			open_requested.emit(name))
+		song.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		song.clip_text = true
+		Ui.button(row, "✕", func() -> void:
+			hide()
+			delete_requested.emit(name), Vector2(72, 72)).tooltip_text = "Delete"
 	if names.is_empty():
 		Ui.label(_list, "No songs saved yet.")
 	popup_centered(Vector2i(640, 820))

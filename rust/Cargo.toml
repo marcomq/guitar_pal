@@ -1,15 +1,17 @@
 [workspace]
 resolver = "2"
-members = ["fx", "guitar_pal", "guitar_godot"]
+members = ["fx", "song_parts", "guitar_pal", "guitar_godot"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/marcomq/guitar_pal"
 
 [workspace.dependencies]
 fx = { path = "fx" }
 guitar_pal = { path = "guitar_pal" }
+song_parts = { path = "song_parts", default-features = false }
 
 # Dependencies optimized, own code light: the DSP must run in real time also in dev builds and tests.
 [profile.dev]
@@ -21,6 +23,9 @@ opt-level = 2
 debug = false
 
 [profile.dev.package.fx]
+opt-level = 2
+
+[profile.dev.package.song_parts]
 opt-level = 2
 
 # Line numbers in backtraces; build.sh strips the Android library that goes into the APK.

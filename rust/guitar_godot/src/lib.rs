@@ -478,6 +478,13 @@ impl GuitarNode {
         self.song_result(self.guitar.as_ref().map(|g| g.save_song(&dir, &name.to_string())))
     }
 
+    /// Deletes the song `name` from `dir`; the error or "".
+    #[func]
+    fn delete_song(&self, dir: GString, name: GString) -> GString {
+        let dir = std::path::PathBuf::from(dir.to_string());
+        self.song_result(self.guitar.as_ref().map(|g| g.delete_song(&dir, &name.to_string())))
+    }
+
     /// Replaces the loops, names and tempo with the song `name` from `dir`; the error or "".
     #[func]
     fn load_song(&self, dir: GString, name: GString) -> GString {

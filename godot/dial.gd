@@ -1,7 +1,8 @@
 extends Control
 ## A block just above the pedal, beside the flower and never over it: the song as a chain of parts, the note,
 ## chord and tempo with the beats of the bar, and on the right a small circle of fifths (the note sounding, the
-## chord's tones) ringed by the progress of the part playing. What is played comes from `listen`, the rest from main.gd every frame.
+## chord's tones) ringed by the progress of the part playing. When the pedal reaches up to the flower, only the
+## wheel, note, chord and tempo are left, in the corners beside it. What is played comes from `listen`, the rest from main.gd every frame.
 
 const FIFTHS := ["C", "G", "D", "A", "E", "B", "F♯", "D♭", "A♭", "E♭", "B♭", "F"]
 const LETTERS := ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
@@ -16,6 +17,10 @@ const WHEEL_R := 64.0
 ## From the wheel's centre to the outside of its progress arc.
 const WHEEL_OUT := WHEEL_R + 26.0
 const HEIGHT := 2.0 * WHEEL_OUT + 8.0
+## Where the flower's petals end while it is quiet, as part of the screen's height (flower.gdshader).
+const FLOWER_END := 0.36
+## From the edge of the screen when the wheel stands beside the flower.
+const CORNER_MARGIN := 8.0
 
 ## The labels above and the pedal below: the block sits on the pedal, and only if it fits under the labels.
 var top: Control
@@ -78,6 +83,10 @@ func _draw() -> void:
 	var y := bottom - HEIGHT
 	if top and y < top.get_global_rect().end.y:
 		return
+	if y < FLOWER_END * size.y:
+		_draw_corner(font, bottom)
+		_draw_wheel(font, Vector2(size.x - CORNER_MARGIN - WHEEL_OUT, y + 4.0 + WHEEL_OUT))
+		return
 	var wheel := Vector2(size.x - MARGIN - WHEEL_OUT, y + 4.0 + WHEEL_OUT)
 	var left := Rect2(MARGIN, y, wheel.x - WHEEL_OUT - 12.0 - MARGIN, HEIGHT)
 	_draw_song(font, left)
@@ -137,6 +146,18 @@ func _draw_music(font: Font, box: Rect2) -> void:
 		var t := "%d BPM" % roundi(bpm)
 		var w := font.get_string_size(t, HORIZONTAL_ALIGNMENT_LEFT, -1, 24).x
 		_text(font, Vector2(box.end.x - w, box.position.y + 160.0), t, 24, Color(CREAM, 0.75))
+
+
+## Tempo, chord and note above one another, left of the flower.
+func _draw_corner(font: Font, bottom: float) -> void:
+	if note_text != "":
+		_last_note = note_text
+	var live := note_text != ""
+	var c := IN_TUNE if live and absf(cents) <= 5.0 else CREAM
+	_text(font, Vector2(MARGIN, bottom - 12.0), _last_note, 48, Color(c, 1.0 if live else 0.35))
+	_text(font, Vector2(MARGIN, bottom - 68.0), chord, 36, tint.lightened(0.35))
+	if bpm > 0.0:
+		_text(font, Vector2(MARGIN, bottom - 116.0), "%d BPM" % roundi(bpm), 24, Color(CREAM, 0.75))
 
 
 ## A dot per beat of the bar; the one sounding now swells and fades with it.

@@ -10,11 +10,10 @@
 //! display   spectrum, waveform and loudness of the output, for the UI
 //! listen    notes, chords and the beat of what is played (at 16 kHz): pitch, chord and rhythm together
 //! pitch     YIN: the pitch of a single note
-//! chord     chromagram and chord templates
-//! rhythm    onsets (spectral flux), tempo and beat phase
+//! chord     chromagram and chord templates (from the crate song_parts)
+//! rhythm    onsets (spectral flux), tempo and beat phase (from the crate song_parts)
 //! clock     the bar grid: sample position ↔ bar, beat and phase at a set tempo and meter
 //! repeat    finds the loop in a take: period, start, bars and tempo, or whole bars of one pass
-//! structure the sections of a finished song: beats, bars, and which part is verse, chorus or bridge
 //! backing   a finished song to play along with: from any section, or one section over and over
 //! looper    named loops on the bar grid: count-in, record, play, switch on a bar line or at the loop end
 //! ```
@@ -24,7 +23,6 @@
 
 pub mod backing;
 pub mod chain;
-pub mod chord;
 pub mod clock;
 pub mod delay;
 pub mod display;
@@ -38,8 +36,7 @@ pub mod params;
 pub mod pitch;
 pub mod repeat;
 pub mod reverb;
-pub mod rhythm;
-pub mod structure;
 
 pub use chain::Chain;
 pub use params::Params;
+pub use song_parts::{chord, rhythm};

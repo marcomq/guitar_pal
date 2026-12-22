@@ -94,6 +94,7 @@ Live audio streaming, Ableton Link, other DAW adapters and MIDI foot control are
 | Component | Responsibility |
 |---|---|
 | `rust/fx` | DSP, analysis, sample clock and loop processing. No device or network access. |
+| `rust/song_parts` | Finds the parts of a song file: a library for the import, and a command line tool that also marks them in Ableton Live Sets. Also holds the chord and onset detection that `fx` uses. |
 | `rust/guitar_pal` | Device audio, recording, song storage, mq-bridge routes, optional speech, remote sessions and the AbletonOSC adapter. |
 | `rust/guitar_godot` | Godot extension. Exposes controls and events and keeps the remote session independent of audio restarts. |
 | `godot/` | Pedal, part buttons, settings and arrangements, analyzer, dial and DAW dialog. |
@@ -175,6 +176,7 @@ bar of the latest take. **Apply and play** auditions the new range, and the sugg
 **Undo** takes back the last deleted part, retake or trim, one step; pressing it again after a retake or
 trim returns the newer version. It is forgotten when another song is opened or the app is closed.
 Hold a part to set its volume or to export it as WAV; **Songs** exports the whole song in its order.
+In **Songs**, ✕ next to a saved song deletes it for good, after a question; the parts in the looper stay.
 **Fade out on Stop** in the settings lets a loop fade away instead of stopping at once.
 A part can be recorded for up to 10 minutes; **Longest recording** in the settings changes that to 1-30 minutes.
 Of a longer take, only the end is kept. The looper keeps the clean stereo input in a ring of that length, 23 MB a
@@ -220,6 +222,22 @@ and used like recorded parts:
 The song needs a steady beat, in the meter chosen in the settings. The detection has been measured with
 synthetic songs and one real recording. When a voice is louder than the band, verses may not be recognised as
 the same part.
+
+### Song parts on the command line
+
+`song_parts` finds the same parts without the app, as a table or with `--json` for other programs:
+
+```sh
+cd rust && cargo install --path song_parts
+song_parts "My Song.mp3"
+song_parts "My Song.mp3" --als "My Song.als"
+```
+
+`--als` writes `My Song parts.als` beside the Live Set: a copy with a locator where each part begins, for
+recording a part again or over it. The set itself is not changed. It needs neither Max for Live nor
+AbletonOSC. The set must have one tempo all the way. If the song doesn't begin at the start of the arrangement,
+`--at` says at which second. The locators follow the recording, not the bar lines of the Live Set. A recording that
+is itself a clip in the arrangement is refused when it is warped to another tempo; export the song from Live first.
 
 ## Voice
 

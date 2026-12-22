@@ -16,9 +16,7 @@
 //!
 //! Runs off the audio thread: it allocates.
 
-pub(crate) mod features;
-
-use features::{DECIMATE, Features, HOP, autocorr, chords_at, envelope, features, match_at, sample_of};
+use song_parts::features::{DECIMATE, Features, HOP, autocorr, chords_at, envelope, features, match_at, sample_of};
 
 /// The shortest pass: one bar of 4/4 at 160 BPM.
 const MIN_PASS_S: f32 = 1.5;

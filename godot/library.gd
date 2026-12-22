@@ -64,6 +64,22 @@ func open_song(name: String) -> String:
 	return error
 
 
+## Deletes the song `name` from disk; the error or "". Its loops stay on screen when it is open, without a name.
+func delete_song(name: String) -> String:
+	var error: String = _guitar.delete_song(songs_dir(), name)
+	if error != "":
+		return error
+	if _song.name == name:
+		_song.name = ""
+	var cfg := Settings.arrangements()
+	if cfg.has_section_key("songs", name):
+		cfg.erase_section_key("songs", name)
+		var saved := cfg.save(Settings.ARRANGEMENTS_PATH)
+		if saved != OK:
+			return "the song was deleted, but its arrangement can't be removed: " + error_string(saved)
+	return ""
+
+
 ## When saving fails, the session saved before stays the one to restore.
 func save_session() -> void:
 	if _song.order.is_empty():

@@ -31,7 +31,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 # Model downloads over HTTPS.
 ureq = { version = "3", optional = true }
-symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "id3v2"] }
+song_parts = { workspace = true, features = ["files"] }
 
 [features]
 # Voice commands (Silero VAD + Parakeet over ONNX Runtime, ~700 MB of models): off, the looper needs no voice.

@@ -14,11 +14,11 @@ signal selected(slot: int, held: float)
 
 func _init() -> void:
 	columns = 2
-	add_theme_constant_override("h_separation", 10)
-	add_theme_constant_override("v_separation", 10)
+	add_theme_constant_override("h_separation", 8)
+	add_theme_constant_override("v_separation", 8)
 	for i in SLOT_COLORS.size():
 		var b := Button.new()
-		b.custom_minimum_size = Vector2(0, 84)
+		b.custom_minimum_size = Vector2(0, 70)
 		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		b.visible = false
 		b.button_down.connect(func() -> void: _held_since = Time.get_ticks_msec() / 1000.0)

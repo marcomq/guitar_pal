@@ -1,5 +1,5 @@
 extends Label
-## What the howl guard is doing, in one line.
+## What the howl guard is doing, in one small line.
 
 const Ui = preload("res://ui.gd")
 ## Seconds it counts as howling after the guard last struck or deepened a notch; resting notches stay quiet.
@@ -11,7 +11,9 @@ var _howl_left := 0.0
 
 func setup(guitar: Node) -> void:
 	Ui.style_label(self)
-	horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	autowrap_mode = TextServer.AUTOWRAP_OFF
+	text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	add_theme_font_size_override("font_size", 18)
 	guitar.guard.connect(_on_guard)
 	guitar.notch.connect(_on_notch)
 	guitar.released.connect(_on_released)
@@ -47,7 +49,7 @@ func _on_released(freq: float) -> void:
 
 func _refresh() -> void:
 	if _ducked:
-		text = "Howling! Turned down: move the phone away from the guitar."
+		text = "Howling! Move the phone away."
 	elif _notches.is_empty():
 		text = "Speaker: howl guard on"
 	else:

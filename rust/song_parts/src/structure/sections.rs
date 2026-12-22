@@ -1,7 +1,7 @@
 //! From bars to sections: where a new one begins, which are the same part, and what to call them.
 
 use super::beats::{dot, mean_chroma};
-use crate::repeat::features::Features;
+use crate::features::Features;
 
 /// Bars compared before and after a possible boundary: most chord progressions come round after four.
 const REACH: usize = 4;
@@ -10,12 +10,20 @@ const MAX_SECTION: usize = 32;
 const SECTION_COST: f32 = 0.3;
 /// Peaks this far below the highest one nearby still count.
 const CLOSE: f32 = 0.12;
-/// Two sections whose bars match this well on average are the same part.
+/// A few bars whose chords match this well on average are the same passage.
 const SAME: f32 = 0.55;
+/// Sections that match this well are the same part.
+const SAME_PART: f32 = 0.65;
+/// What each clearly heard step in sound takes off a match. A part may come back louder or fuller, but between
+/// neighbours with the same chords, the sound is what makes them two parts.
+const SOUND: f32 = 0.15;
+const SOUND_BESIDE: f32 = 0.5;
 /// Between the same neighbours, sections that match this well are the same part too.
 const SAME_BETWEEN: f32 = 0.3;
 /// Chords match at least this well where a part comes back, or nothing comes back.
 const LEAST_REPEAT: f32 = 0.35;
+/// A passage that comes back is at least this long: a verse and a chorus.
+const PASSAGE: usize = 16;
 /// Differences that are clearly heard: 4 dB louder or brighter (natural logarithm), half as many attacks again.
 const LOUDER: f32 = 0.5;
 const BRIGHTER: f32 = 0.5;
@@ -80,14 +88,19 @@ fn mean(x: &[f32]) -> f32 {
     x.iter().sum::<f32>() / x.len().max(1) as f32
 }
 
-/// How alike two bars are: 1 the same, around 0 unrelated.
-fn alike(a: &Bar, b: &Bar) -> f32 {
-    dot(&a.chords, &b.chords) - 0.5 * heard(&a.sound, &b.sound)
-}
-
 /// How different two sounds are: 0 the same, 1 clearly.
 fn heard(a: &[f32; 3], b: &[f32; 3]) -> f32 {
-    a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt().min(1.0)
+    apart(a, b).min(1.0)
+}
+
+/// As `heard`, without a limit.
+fn apart(a: &[f32; 3], b: &[f32; 3]) -> f32 {
+    a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt()
+}
+
+/// How a few bars sound together.
+fn sound(of: &[Bar]) -> [f32; 3] {
+    std::array::from_fn(|i| of.iter().map(|b| b.sound[i]).sum::<f32>() / of.len() as f32)
 }
 
 /// The bars at which sections begin, and the end of the last.
@@ -111,7 +124,83 @@ pub(super) fn boundaries(bars: &[Bar]) -> Vec<usize> {
         bounds.push(best[end].1);
     }
     bounds.reverse();
+    cut_repeats_alike(bars, &change, &mut bounds);
     bounds
+}
+
+/// A stretch of the song that comes back: its first bar, how many, and how many bars later.
+struct Passage {
+    from: usize,
+    bars: usize,
+    later: usize,
+}
+
+/// The passages that come back with the same chords, the longest first.
+fn passages(bars: &[Bar]) -> Vec<Passage> {
+    let mut found = Vec::new();
+    for later in PASSAGE..bars.len() {
+        let same: Vec<f32> = bars.iter().zip(&bars[later..]).map(|(a, b)| dot(&a.chords, &b.chords)).collect();
+        // A single bar may be played differently: what counts is a few together.
+        let mut matching = vec![false; same.len()];
+        for (at, few) in same.windows(REACH).enumerate() {
+            if mean(few) >= SAME {
+                matching[at..at + REACH].fill(true);
+            }
+        }
+        let mut from = 0;
+        for run in matching.chunk_by(|a, b| a == b) {
+            if run[0] && run.len().min(later) >= PASSAGE {
+                // Beyond that, the two times would overlap.
+                found.push(Passage { from, bars: run.len().min(later), later });
+            }
+            from += run.len();
+        }
+    }
+    found.sort_by_key(|p| std::cmp::Reverse(p.bars));
+    found
+}
+
+/// Cuts a passage where it is cut when it comes back. Where the two differ by a few bars, the clearer change of
+/// sound decides; a cut that only one of them has stays if something changes in the other one too.
+fn cut_repeats_alike(bars: &[Bar], change: &[f32], bounds: &mut Vec<usize>) {
+    let mut settled = vec![false; bars.len()];
+    for p in passages(bars) {
+        let (first, again) = (p.from..p.from + p.bars, p.from + p.later..p.from + p.later + p.bars);
+        if settled[first.clone()].contains(&true) || settled[again.clone()].contains(&true) {
+            continue;
+        }
+        settled[first].fill(true);
+        settled[again.clone()].fill(true);
+
+        // All cuts as bars of the second time. Only well inside the passage does a missing one mean anything.
+        let reach = again.start.saturating_sub(REACH - 1)..again.end + 1 - REACH;
+        let inside = again.start + REACH..reach.end;
+        let mut cuts: Vec<usize> =
+            bounds.iter().flat_map(|&b| [b, b + p.later]).filter(|b| reach.contains(b)).collect();
+        cuts.sort();
+        for near in cuts.chunk_by(|a, b| b - a < REACH) {
+            if near.len() == 1 && !inside.contains(&near[0]) {
+                continue;
+            }
+            let clear = |at: usize| clearness(bars, at) + clearness(bars, at - p.later);
+            let valid = near.iter().copied().filter(|&at| at >= p.later);
+            let Some(at) = valid.max_by(|&a, &b| clear(a).total_cmp(&clear(b))) else { continue };
+            bounds.retain(|b| !near.contains(b) && !near.contains(&(b + p.later)));
+            if near.len() > 1 || change[at].min(change[at - p.later]) > SECTION_COST {
+                bounds.extend([at - p.later, at]);
+            }
+        }
+        bounds.sort();
+        bounds.dedup();
+    }
+}
+
+/// How far apart the bars before and after a bar line sound; the song's own beginning is as clear as can be.
+fn clearness(bars: &[Bar], at: usize) -> f32 {
+    if at == 0 {
+        return f32::INFINITY;
+    }
+    apart(&sound(&bars[at.saturating_sub(REACH)..at]), &sound(&bars[at..(at + REACH).min(bars.len())]))
 }
 
 /// How unusual a section of so many bars is.
@@ -130,17 +219,20 @@ fn length_cost(bars: usize) -> f32 {
 /// equal, the lengths of the sections decide.
 fn changes(bars: &[Bar]) -> Vec<f32> {
     let n = bars.len();
-    let sound = |of: &[Bar]| -> [f32; 3] {
-        std::array::from_fn(|i| of.iter().map(|b| b.sound[i]).sum::<f32>() / of.len() as f32)
-    };
     let change = |at: usize| {
         if at == 0 {
             return 0.0;
         }
         let (before, after) = (&bars[at.saturating_sub(REACH)..at], &bars[at..(at + REACH).min(n)]);
-        let pairs: Vec<f32> =
-            (at.max(REACH)..(at + REACH).min(n)).map(|b| 1.0 - dot(&bars[b - REACH].chords, &bars[b].chords)).collect();
-        let chords = mean(&pairs).clamp(0.0, 1.0);
+        let chords_since = |lag: usize| {
+            let pairs: Vec<f32> =
+                (at.max(lag)..(at + REACH).min(n)).map(|b| 1.0 - dot(&bars[b - lag].chords, &bars[b].chords)).collect();
+            mean(&pairs).clamp(0.0, 1.0)
+        };
+        let mut chords = chords_since(REACH);
+        if at >= 2 * REACH {
+            chords = chords.min(chords_since(2 * REACH));
+        }
         let known = before.len().min(after.len()) as f32 / REACH as f32;
         known * 0.5 * (heard(&sound(before), &sound(after)) + chords)
     };
@@ -159,9 +251,11 @@ pub(super) fn groups(bars: &[Bar], bounds: &[usize]) -> Vec<usize> {
         let same = (0..found)
             .map(|g| {
                 let members: Vec<usize> = (0..s).filter(|&o| groups[o] == g).collect();
-                (g, members.iter().map(|&o| match_of(section(o), section(s))).sum::<f32>() / members.len() as f32)
+                let weight = |o: usize| if o + 1 == s { SOUND_BESIDE } else { SOUND };
+                let matches = members.iter().map(|&o| match_of(section(o), section(s), weight(o)));
+                (g, matches.sum::<f32>() / members.len() as f32)
             })
-            .filter(|&(_, m)| m >= SAME)
+            .filter(|&(_, m)| m >= SAME_PART)
             .max_by(|a, b| a.1.total_cmp(&b.1));
         groups.push(same.map_or(found, |(g, _)| g));
     }
@@ -176,7 +270,7 @@ fn same_between_neighbours(bars: &[Bar], bounds: &[usize], groups: &mut [usize])
         let alike = |&a: &usize| {
             groups[a] != groups[b]
                 && (groups[a - 1], groups[a + 1]) == (groups[b - 1], groups[b + 1])
-                && match_of(section(a), section(b)) >= SAME_BETWEEN
+                && match_of(section(a), section(b), SOUND) >= SAME_BETWEEN
         };
         if let Some(a) = (1..b).find(alike) {
             let (to, from) = (groups[a], groups[b]);
@@ -198,7 +292,7 @@ fn same_between_neighbours(bars: &[Bar], bounds: &[usize], groups: &mut [usize])
 pub(super) fn complete_verse(bars: &[Bar], bounds: &mut Vec<usize>, groups: &mut Vec<usize>, most: usize) {
     loop {
         let kinds = kinds(bars, bounds, groups);
-        let Some(verse) = kinds.iter().position(|&k| k == Some("Verse")) else { return };
+        let Some(verse) = kinds.iter().position(|&k| k == Some(Kind::Verse)) else { return };
         let at: Vec<usize> = (0..groups.len()).filter(|&s| groups[s] == verse).collect();
         let Some(&next) = groups.get(at[0] + 1) else { return };
         let together = at.iter().all(|&s| groups.get(s + 1) == Some(&next) && bounds[s + 2] - bounds[s] <= most);
@@ -214,8 +308,9 @@ pub(super) fn complete_verse(bars: &[Bar], bounds: &mut Vec<usize>, groups: &mut
     }
 }
 
-/// How well two sections match bar by bar; a much shorter one has to match all the way when it is played over and over.
-fn match_of(a: &[Bar], b: &[Bar]) -> f32 {
+/// How well the chords of two sections match bar by bar, less `weight` for each step between their sounds: 1 the
+/// same, around 0 unrelated. A much shorter one has to match all the way when it is played over and over.
+fn match_of(a: &[Bar], b: &[Bar], weight: f32) -> f32 {
     let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
     let much_shorter = 2 * short.len() < long.len();
     let round = if much_shorter { short.len() / REACH * REACH } else { short.len() };
@@ -223,11 +318,32 @@ fn match_of(a: &[Bar], b: &[Bar]) -> f32 {
         return 0.0;
     }
     let compared = if much_shorter { long.len() } else { round };
-    long[..compared].iter().zip(short[..round].iter().cycle()).map(|(a, b)| alike(a, b)).sum::<f32>() / compared as f32
+    let pairs = long[..compared].iter().zip(short[..round].iter().cycle());
+    let chords = pairs.map(|(a, b)| dot(&a.chords, &b.chords)).sum::<f32>() / compared as f32;
+    chords - weight * apart(&sound(a), &sound(b))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Intro,
+    Verse,
+    Chorus,
+    Outro,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Intro => "Intro",
+            Kind::Verse => "Verse",
+            Kind::Chorus => "Chorus",
+            Kind::Outro => "Outro",
+        }
+    }
 }
 
 /// What each group is, as far as that can be told: the rest are bridges.
-fn kinds(bars: &[Bar], bounds: &[usize], groups: &[usize]) -> Vec<Option<&'static str>> {
+fn kinds(bars: &[Bar], bounds: &[usize], groups: &[usize]) -> Vec<Option<Kind>> {
     let count = groups.iter().copied().max().map_or(0, |g| g + 1);
     // Sections of one group in a row are one time.
     let times = |g: usize| groups.chunk_by(|a, b| a == b).filter(|run| run[0] == g).count();
@@ -238,26 +354,26 @@ fn kinds(bars: &[Bar], bounds: &[usize], groups: &[usize]) -> Vec<Option<&'stati
             .collect();
         of.iter().sum::<f32>() / of.len() as f32
     };
-    let mut kinds: Vec<Option<&'static str>> = vec![None; count];
+    let mut kinds = vec![None; count];
     // Groups count in the order they first come: of two equally loud ones, the later is the chorus.
     let returning: Vec<usize> = (0..count).filter(|&g| times(g) > 1).collect();
     if returning.len() > 1 {
         let most = returning.iter().map(|&g| loudness(g)).fold(f32::MIN, f32::max);
         let chorus = returning.iter().rev().copied().find(|&g| loudness(g) > most - 0.1);
         if let Some(g) = chorus {
-            kinds[g] = Some("Chorus");
+            kinds[g] = Some(Kind::Chorus);
         }
     }
     let (first, last) = (groups[0], groups[groups.len() - 1]);
     if count > 1 && times(first) == 1 {
-        kinds[first] = Some("Intro");
+        kinds[first] = Some(Kind::Intro);
     }
     if last != first && times(last) == 1 {
-        kinds[last] = Some("Outro");
+        kinds[last] = Some(Kind::Outro);
     }
     let verse = returning.iter().copied().find(|&g| kinds[g].is_none());
     if let Some(g) = verse.or_else(|| (0..count).find(|&g| kinds[g].is_none())) {
-        kinds[g] = Some("Verse");
+        kinds[g] = Some(Kind::Verse);
     }
     kinds
 }
@@ -269,7 +385,7 @@ pub(super) fn names(bars: &[Bar], bounds: &[usize], groups: &[usize]) -> Vec<Str
         .iter()
         .map(|kind| {
             if let Some(kind) = kind {
-                return kind.to_string();
+                return kind.name().into();
             }
             bridges += 1;
             if bridges == 1 { "Bridge".into() } else { format!("Bridge {bridges}") }

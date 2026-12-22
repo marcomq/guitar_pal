@@ -136,6 +136,7 @@ func _songs_menu() -> void:
 	await _fits("Songs", menu, open)
 	await _press(menu, open, "Save", menu.save_requested, ["Mine"])
 	await _press(menu, open, "Old", menu.open_requested, ["Old"])
+	await _press(menu, open, "✕", menu.delete_requested, ["Old"])
 	await _press(menu, open, "Export song as WAV …", menu.export_requested, [])
 	await _press(menu, open, "Import a song (WAV, MP3) …", menu.import_requested, [])
 	menu.free()

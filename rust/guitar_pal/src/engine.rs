@@ -222,6 +222,11 @@ impl Guitar {
         song::write(&folder, &song, &pcm)
     }
 
+    /// Deletes the song `name` from `dir`; the loops in the looper stay.
+    pub fn delete_song(&self, dir: &Path, name: &str) -> Result<()> {
+        song::delete(dir, name)
+    }
+
     /// Replaces the loops, names and tempo with the song `name` from `dir`; the looper stops.
     pub fn load_song(&self, dir: &Path, name: &str) -> Result<()> {
         let folder = song::folder(dir, name)?;

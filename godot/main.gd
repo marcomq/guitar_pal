@@ -6,7 +6,10 @@ extends Control
 ## The record button listens: tap, play, tap again whenever; the app finds the loop and plays it on in time.
 
 const RECORD_AUDIO := "android.permission.RECORD_AUDIO"
-const HEADER_BUTTON_SIZE := Vector2(104, 104)
+const HEADER_BUTTON_SIZE := Vector2(96, 76)
+## Between the pedal and the edge of the screen, and between the pedal's edge and its controls.
+const PEDAL_MARGIN := 16
+const PEDAL_PAD := 20
 ## The flower's colour: idle, while recording, and while the howl guard holds a howl down.
 const IDLE := Color(0.1, 0.55, 0.45)
 const RECORDING := Color(0.9, 0.15, 0.1)
@@ -190,8 +193,6 @@ func _build_ui() -> void:
 	_build_looper(body)
 	_build_transfer_status(body, remote)
 	_build_effects(body)
-	_guard.setup(guitar)
-	body.add_child(_guard)
 	_build_menus()
 	_build_confirm()
 
@@ -222,6 +223,8 @@ func _build_menus() -> void:
 
 	_songs_menu.save_requested.connect(_save_as)
 	_songs_menu.open_requested.connect(_open)
+	_songs_menu.delete_requested.connect(func(name: String) -> void:
+		_ask("Delete \"%s\"?\nThis can't be undone." % name, "Delete", func() -> void: _delete_song(name)))
 	_songs_menu.export_requested.connect(func() -> void: _exporter.export_song(_song.to_flat(), _song.name))
 	add_child(_songs_menu)
 
@@ -264,20 +267,20 @@ func _build_top() -> void:
 ## The green box at the bottom; returns the scrolling column that holds all controls.
 func _build_pedal() -> VBoxContainer:
 	var pedal := PanelContainer.new()
-	pedal.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE, Control.PRESET_MODE_MINSIZE, 28)
+	pedal.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE, Control.PRESET_MODE_MINSIZE, PEDAL_MARGIN)
 	pedal.grow_vertical = Control.GROW_DIRECTION_BEGIN
-	pedal.add_theme_stylebox_override("panel", Ui.box(Color(Ui.PEDAL, 0.92), 40, Ui.PEDAL.darkened(0.5), 6, 28))
+	pedal.add_theme_stylebox_override("panel", Ui.box(Color(Ui.PEDAL, 0.92), 40, Ui.PEDAL.darkened(0.5), 6, PEDAL_PAD))
 	add_child(pedal)
 	_dial.pedal = pedal
 	_pedal_scroll = ScrollContainer.new()
 	_pedal_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	pedal.add_child(_pedal_scroll)
-	_pedal_body = Ui.column(_pedal_scroll, 18)
+	_pedal_body = Ui.column(_pedal_scroll, 10)
 	_pedal_body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	return _pedal_body
 
 
-## Lamp, title, and the buttons for the remote and the settings.
+## Lamp, title with the howl guard below it, and the buttons for the remote and the settings.
 func _build_header(parent: Node, remote: Window) -> void:
 	var head := Ui.row(parent)
 	_lamp = Panel.new()
@@ -285,10 +288,14 @@ func _build_header(parent: Node, remote: Window) -> void:
 	_lamp.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	_lamp.add_theme_stylebox_override("panel", Ui.box(Color(0.2, 0.2, 0.2), 14, Color(0, 0, 0, 0.6), 3, 0))
 	head.add_child(_lamp)
-	var title := Ui.label(head, "GUITAR PAL", 32)
+	var titles := Ui.column(head, 0)
+	titles.alignment = BoxContainer.ALIGNMENT_CENTER
+	titles.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var title := Ui.label(titles, "GUITAR PAL", 30)
 	title.add_theme_color_override("font_color", Ui.CREAM)
 	title.autowrap_mode = TextServer.AUTOWRAP_OFF
-	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_guard.setup(guitar)
+	titles.add_child(_guard)
 	var badge := _header_button(head, "DAW", 20, "Looper & Ableton", Ui.PEDAL.darkened(0.35), func() -> void:
 		remote.popup_centered_clamped(Vector2i(640, 1050), 0.96))
 	remote.setup(guitar, badge)
@@ -327,7 +334,7 @@ func _build_effects(parent: Node) -> void:
 	fold.flat = true
 	fold.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	fold.text = "EFFECTS  ▸"
-	fold.custom_minimum_size.y = Ui.CONTROL_HEIGHT
+	fold.custom_minimum_size.y = 56
 	for state in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color"]:
 		fold.add_theme_color_override(state, Ui.GOLD)
 	fold.pressed.connect(func() -> void:
@@ -336,7 +343,7 @@ func _build_effects(parent: Node) -> void:
 
 
 func _build_looper(parent: Node) -> void:
-	var box := Ui.column(parent, 12)
+	var box := Ui.column(parent, 8)
 
 	_msg = Ui.label(box, "Tap ● and just play.")
 	_msg.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -377,7 +384,7 @@ func _build_looper(parent: Node) -> void:
 
 ## As tall as its content, but never taller than the screen: the rest scrolls.
 func _fit_pedal() -> void:
-	var room := get_viewport_rect().size.y - 2 * 28 - 28 - 40
+	var room := get_viewport_rect().size.y - 2 * PEDAL_PAD - PEDAL_MARGIN - 40
 	var want := minf(_pedal_body.get_combined_minimum_size().y, room)
 	if not is_equal_approx(_pedal_scroll.custom_minimum_size.y, want):
 		_pedal_scroll.custom_minimum_size.y = want
@@ -441,6 +448,16 @@ func _save_as(name: String) -> void:
 func _save_song(name: String) -> void:
 	var error := _library.save_song(name)
 	_msg.text = "Saved: \"%s\"" % name if error == "" else "Not saved: " + error
+
+
+func _delete_song(name: String) -> void:
+	var error := _library.delete_song(name)
+	if error == "":
+		_msg.text = "Deleted: \"%s\"" % name
+	else:
+		_msg.text = "Not deleted: " + error if name in _library.names() else error
+	_session_changed()
+	_show_song()
 
 
 func _open(name: String) -> void:

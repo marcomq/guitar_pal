@@ -72,6 +72,12 @@ pub enum Error {
     Song(String),
 }
 
+impl From<song_parts::Error> for Error {
+    fn from(e: song_parts::Error) -> Self {
+        Self::Song(e.to_string())
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Sets up logging where the platform needs it (Android: stderr to logcat); once, before anything else.
