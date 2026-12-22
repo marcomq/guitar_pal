@@ -6,10 +6,10 @@ mod sync;
 mod transfer;
 mod transport;
 
-use crate::{Guitar, LoopAction, LoopStatus, daw, looper::Desk};
+use crate::{Guitar, LoopAction, LoopStatus, looper::Desk};
 use anyhow::{Result, anyhow, ensure};
 use fx::looper::{LoopCommand, SLOTS};
-use pairing::{Invitation, nonce};
+use pairing::Invitation;
 pub use pairing::{qr, scan};
 use serde::{Deserialize, Serialize};
 use session::{connect, host};
@@ -27,7 +27,6 @@ use transfer::{Header, Incoming, PartVersion, Received};
 enum Operation {
     Hello,
     Status,
-    Daw(daw::Command),
     Begin(Header),
     Data(usize),
     Commit,
@@ -51,13 +50,6 @@ impl Operation {
         match self {
             Self::Hello
             | Self::Status
-            | Self::Daw(
-                daw::Command::Play
-                | daw::Command::Stop
-                | daw::Command::Metronome(_)
-                | daw::Command::Tempo(_)
-                | daw::Command::Take { .. },
-            )
             | Self::Begin(_)
             | Self::Data(_)
             | Self::Commit
@@ -86,8 +78,6 @@ struct Snapshot {
     delete_phone_part: bool,
     #[serde(default)]
     audio_ready: bool,
-    daw: Option<daw::Status>,
-    error: String,
     grid: Option<(f32, u32, f32)>,
     playing: Option<usize>,
     slots: [u32; SLOTS],
@@ -101,7 +91,6 @@ struct View {
     connected: bool,
     shared: bool,
     host: bool,
-    live: bool,
     status: Snapshot,
 }
 
@@ -117,7 +106,6 @@ struct Shared {
     /// Parts deleted here whose copies the Mac has not confirmed to be gone: asked again after a reconnect.
     deletes: Mutex<[bool; SLOTS]>,
     recent: Mutex<VecDeque<String>>,
-    ableton: Mutex<Option<daw::Ableton>>,
 }
 
 impl Shared {
@@ -153,14 +141,6 @@ impl Shared {
         }
         status
     }
-    fn poll_live(&self) {
-        let mut live = self.ableton.lock().unwrap();
-        let Some(live) = live.as_mut() else { return };
-        let result = live.status();
-        let mut v = self.view.lock().unwrap();
-        v.status.error = result.as_ref().err().map(|e| format!("AbletonOSC: {e}")).unwrap_or_default();
-        v.status.daw = result.ok();
-    }
     fn handle(&self, id: String, op: Operation, bytes: &[u8], peer_epoch: Option<u64>) -> Result<Vec<u8>> {
         if matches!(op, Operation::Hello) {
             return Ok(serde_json::to_vec(&protocol::VERSION)?);
@@ -186,14 +166,6 @@ impl Shared {
             | Operation::SyncEndPart
             | Operation::SyncSave
             | Operation::SyncCancel => return self.exchange.lock().unwrap().handle(self, op, bytes),
-            Operation::Daw(c) => {
-                self.ableton
-                    .lock()
-                    .unwrap()
-                    .as_mut()
-                    .ok_or_else(|| anyhow!("Enable Ableton on the Mac"))?
-                    .command(c)?;
-            }
             Operation::Begin(h) => *self.incoming.lock().unwrap() = Some(Incoming::new(h)?),
             Operation::Data(offset) => {
                 self.incoming.lock().unwrap().as_mut().ok_or_else(|| anyhow!("No transfer"))?.append(offset, bytes)?
@@ -342,7 +314,6 @@ pub struct Remote {
     runtime: Runtime,
     network: Option<JoinHandle<()>>,
     sender: Option<mpsc::Sender<Action>>,
-    daw_commands: mpsc::Sender<(String, Operation)>,
 }
 
 impl Remote {
@@ -350,30 +321,7 @@ impl Remote {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let songs_dir = dir.with_file_name("songs");
         let state = Arc::new(Shared { songs_dir, ..Shared::default() });
-        let s = state.clone();
-        runtime.spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(750)).await;
-                if s.view.lock().unwrap().live {
-                    let s = s.clone();
-                    let _ = tokio::task::spawn_blocking(move || s.poll_live()).await;
-                }
-            }
-        });
-        let (daw_commands, mut commands) = mpsc::channel(16);
-        let s = state.clone();
-        runtime.spawn(async move {
-            while let Some((id, op)) = commands.recv().await {
-                let s = s.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(e) = s.handle(id, op, &[], None) {
-                        s.message(e);
-                    }
-                })
-                .await;
-            }
-        });
-        let mut r = Self { dir, state, runtime, network: None, sender: None, daw_commands };
+        let mut r = Self { dir, state, runtime, network: None, sender: None };
         if r.dir.join("phone.json").exists() && r.dir.join("sharing").exists() {
             r.start(Session::Host(None));
         } else if r.dir.join("mac.json").exists() && r.dir.join("connecting").exists() {
@@ -404,9 +352,7 @@ impl Remote {
         self.sender = None;
         self.state.incoming.lock().unwrap().take();
         self.state.exchange.lock().unwrap().reset();
-        let mut v = self.state.view.lock().unwrap();
-        let live = v.live;
-        *v = View { live, ..Default::default() };
+        *self.state.view.lock().unwrap() = View::default();
     }
     fn start(&mut self, session: Session) {
         self.stop();
@@ -520,43 +466,22 @@ impl Remote {
             "sync_session" => self.send(Action::SyncSession)?,
             "loop_play" => self.send(Action::Command(Operation::Play(n as usize)))?,
             "loop_stop" => self.send(Action::Command(Operation::Stop))?,
-            "live" => {
-                ensure!(self.sender.is_none(), "Enable Ableton on the host");
-                let live = if n != 0 { Some(daw::Ableton::open()?) } else { None };
-                *self.state.ableton.try_lock().map_err(|_| anyhow!("Live busy"))? = live;
-                let mut v = self.state.view.lock().unwrap();
-                v.live = n != 0;
-                v.status = Snapshot::default();
-            }
-            _ => {
-                let cmd = match name {
-                    "play" => daw::Command::Play,
-                    "stop" => daw::Command::Stop,
-                    "tempo" => daw::Command::Tempo(n as f32),
-                    "click" => daw::Command::Metronome(n != 0),
-                    "take" => daw::Command::Take { song: arg.into(), track: n },
-                    _ => anyhow::bail!("Unknown command"),
-                };
-                let op = Operation::Daw(cmd);
-                if self.sender.is_some() {
-                    self.send(Action::Command(op))?;
-                } else {
-                    self.daw_commands.try_send((nonce()?, op)).map_err(|_| anyhow!("DAW command queue busy"))?;
-                }
-            }
+            _ => anyhow::bail!("Unknown command"),
         }
         Ok(())
     }
 }
 
 #[test]
-fn failed_pairing_releases_local_daw_controls() -> Result<()> {
-    let dir = std::env::temp_dir().join(nonce()?);
+fn failed_pairing_releases_the_connection() -> Result<()> {
+    let dir = std::env::temp_dir().join(pairing::nonce()?);
     std::fs::create_dir(&dir)?;
     std::fs::write(dir.join("mac.json"), b"invalid pairing")?;
     let mut remote = Remote::new(dir.clone())?;
     remote.action("connect", "", 0)?;
     remote.runtime.block_on(remote.network.take().unwrap())?;
     std::fs::remove_dir_all(dir)?;
-    remote.action("live", "", 0)
+    remote.action("share", "", 0)?;
+    assert!(remote.sender.is_none());
+    Ok(())
 }

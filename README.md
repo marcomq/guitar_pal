@@ -1,22 +1,21 @@
 # Guitar Pal
 
 An Android and macOS guitar looper with reverb, echo, feedback protection and a display for notes,
-chords and tempo. Play locally, record on your phone and let the Mac play the finished parts, or
-control Ableton Live from either device. Everything below works by touch or mouse with voice off.
+chords and tempo. Play locally, or record on your phone and let the Mac play the finished parts. Everything below works by touch or mouse with voice off.
 
 ## First session
 
 1. Build with the [commands below](#build). Allow microphone access for recording. Start at low volume.
 2. Tap **Record**, play a repeating phrase, then tap **Done**. Listen to the detected loop and choose
    another length if needed. Hold a part to rename it. Arrange parts in **Song**.
-3. For standalone use, leave **DAW** closed. No account or network is required for local effects,
+3. For standalone use, leave **LINK** closed. No account or network is required for local effects,
    recording, playback or saved songs.
 
 ## Record on the phone and play on the Mac
 
-1. Open Guitar Pal on both devices on the same trusted Wi-Fi. On the Mac open **DAW → Devices**,
+1. Open Guitar Pal on both devices on the same trusted Wi-Fi. On the Mac open **LINK → Devices**,
    check the displayed Wi-Fi IPv4 address and choose **Pair phone**.
-2. On Android open **DAW → Scan QR**. Alternatively copy the complete invitation from the Mac,
+2. On Android open **LINK → Scan QR**. Alternatively copy the complete invitation from the Mac,
    paste it into the phone's invitation field and choose **Connect**. Camera access is optional.
 3. Wait for **Connected to Mac**, then enable **Record here · play on Mac** on the phone.
    Start with empty loopers. Record a first part on the phone and wait for playback on the Mac.
@@ -34,13 +33,12 @@ phone in shared mode also update its transferred copy on the Mac. Recording a pa
 updates the same copy. Deleting the part on the phone removes its matching copy from the open Mac session.
 Tap a part on the phone to play it on the Mac. Guitar Pal sends the part again if the Mac
 no longer has a matching copy. **Play Mac slot** plays a part already on the Mac.
-The adjacent **Stop** controls the Mac looper independently of Live.
+The adjacent **Stop** controls the Mac looper.
 **Stop** also cancels unfinished and queued loop transfers. Use **Send** to retry a part.
-Stopping Ableton leaves loop transfers running.
 
 If Wi-Fi drops, the Mac can keep playing transferred parts. New recordings stay on the phone.
 Turn off shared playback to hear them locally. The phone reconnects to its saved address, also when the app starts, unless you chose **Disconnect**. Once the Mac
-is found, the phone asks whether to record here and play on the Mac. **DAW ●** means connected.
+is found, the phone asks whether to record here and play on the Mac. **LINK ●** means connected.
 Pair again after an address change. **Disconnect** ends the current connection and stops hosting
 on the Mac. **Forget paired device** deletes the local pairing and device keys. To revoke access
 on the Mac, use **Forget paired device** there.
@@ -69,25 +67,6 @@ address, macOS firewall and Wi-Fi client isolation. Allow local network access w
 The standard Android export enables Internet access. For an offline APK, uncheck **Internet**
 in the Android export preset before building and restore the setting afterwards. Android grants
 this manifest permission at install time. Offline builds cannot pair or fetch new voice models.
-DAW control on the Mac works with device sharing off.
-
-## Ableton Live on macOS
-
-1. Install [AbletonOSC](https://github.com/ideoforms/AbletonOSC) for Live 11 or later under
-   `~/Music/Ableton/User Library/Remote Scripts/AbletonOSC`. Restart Live and select **AbletonOSC**
-   as a Control Surface in Live's MIDI settings.
-2. In Guitar Pal on the Mac, open **DAW** and enable **AbletonOSC on this Mac**. Check the tempo
-   and transport status. If no status appears, check the Live script and UDP ports 11000 and 11001.
-   Guitar Pal uses loopback. AbletonOSC is a separate UDP listener, so restrict outside access to it.
-3. In Live's Session View, choose an input, arm an audio track and leave an empty clip slot.
-   Enter its track number (starting at 1) and a song name in Guitar Pal. **New take** fires the first
-   available slot. Allow for Live's launch quantization. **Stop** stops Live's transport.
-4. Repeat for clips such as `Blues – Take 01` and `Blues – Take 02`. Numbering is per song name
-   and track. Save the Live Set in Live. The same controls are available on a paired phone.
-
-Live records its own selected input. Sending a loop to the Mac plays it in Guitar Pal.
-Live audio streaming, Ableton Link, other DAW adapters and MIDI foot control are
-[future work](docs/ROADMAP.md).
 
 ## Layout
 
@@ -95,9 +74,9 @@ Live audio streaming, Ableton Link, other DAW adapters and MIDI foot control are
 |---|---|
 | `rust/fx` | DSP, analysis, sample clock and loop processing. No device or network access. |
 | `rust/song_parts` | Finds the parts of a song file: a library for the import, and a command line tool that also marks them in Ableton Live Sets. Also holds the chord and onset detection that `fx` uses. |
-| `rust/guitar_pal` | Device audio, recording, song storage, mq-bridge routes, optional speech, remote sessions and the AbletonOSC adapter. |
+| `rust/guitar_pal` | Device audio, recording, song storage, mq-bridge routes, optional speech and remote sessions. |
 | `rust/guitar_godot` | Godot extension. Exposes controls and events and keeps the remote session independent of audio restarts. |
-| `godot/` | Pedal, part buttons, settings and arrangements, analyzer, dial and DAW dialog. |
+| `godot/` | Pedal, part buttons, settings and arrangements, analyzer, dial and connection dialog. |
 
 The audio callbacks run the microphone through the clean stage, looper and effects. Local
 mq-bridge topics carry controls, reports and a separate microphone copy for analysis.
@@ -132,7 +111,7 @@ checks that the extension compiles for iOS; there is no iOS app yet. The APK is 
 
 The macOS app is not notarized. After unpacking a download, run
 `xattr -dr com.apple.quarantine "Guitar Pal.app"` once. On Linux and Windows, keep the library next to the program.
-Hosting a paired phone and Ableton Live control work only on macOS.
+Hosting a paired phone works only on macOS.
 
 ## Feedback guard
 
@@ -235,7 +214,7 @@ song_parts "My Song.mp3" --als "My Song.als"
 
 `--als` writes `My Song parts.als` beside the Live Set: a copy with a locator where each part begins, for
 recording a part again or over it. The set itself is not changed. It needs neither Max for Live nor
-AbletonOSC. The set must have one tempo all the way. If the song doesn't begin at the start of the arrangement,
+a remote script. The set must have one tempo all the way. If the song doesn't begin at the start of the arrangement,
 `--at` says at which second. The locators follow the recording, not the bar lines of the Live Set. A recording that
 is itself a clip in the arrangement is refused when it is warped to another tempo; export the song from Live first.
 

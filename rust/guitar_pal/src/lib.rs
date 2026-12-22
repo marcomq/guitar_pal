@@ -26,7 +26,6 @@
 pub mod audio;
 mod backing;
 pub mod control;
-pub mod daw;
 #[cfg(feature = "voice")]
 pub mod downloader;
 mod engine;

@@ -137,7 +137,7 @@ func _on_permission_result(permission: String, granted: bool) -> void:
 		if granted:
 			guitar.start()
 		else:
-			_info.text = "Microphone off. DAW controls are available."
+			_info.text = "Microphone off. The connection to the Mac still works."
 
 
 # --- Settings ---------------------------------------------------------------------------------------------
@@ -296,7 +296,7 @@ func _build_header(parent: Node, remote: Window) -> void:
 	title.autowrap_mode = TextServer.AUTOWRAP_OFF
 	_guard.setup(guitar)
 	titles.add_child(_guard)
-	var badge := _header_button(head, "DAW", 20, "Looper & Ableton", Ui.PEDAL.darkened(0.35), func() -> void:
+	var badge := _header_button(head, "LINK", 20, "Looper", Ui.PEDAL.darkened(0.35), func() -> void:
 		remote.popup_centered_clamped(Vector2i(640, 1050), 0.96))
 	remote.setup(guitar, badge)
 	remote.busy = _is_busy

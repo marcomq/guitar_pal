@@ -30,7 +30,7 @@ tracking by dynamic programming", JNMR 2007).
 | cpal | Apache-2.0 |
 | symphonia (MP3 decoder) | MPL-2.0 |
 | omq-tokio, omq-proto, omq-shm | ISC |
-| rosc, qrcode | MIT OR Apache-2.0 |
+| qrcode | MIT OR Apache-2.0 |
 | rqrr | (MIT OR Apache-2.0) AND ISC |
 | mq-bridge, mq-bridge-onnx, ort, parakeet-rs, tokio, serde, rtrb, realfft/rustfft, rubato, ureq, sha2, async-trait, thiserror and other crates | MIT and/or Apache-2.0 |
 | ONNX Runtime (downloaded by `ort` at build time) | MIT |

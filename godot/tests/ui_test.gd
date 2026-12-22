@@ -156,7 +156,7 @@ func _other_dialogs() -> void:
 	var remote: AcceptDialog = preload("res://remote.gd").new()
 	root.add_child(remote)
 	remote.setup(_guitar, badge)
-	await _fits("Looper & Ableton", remote,
+	await _fits("Looper", remote,
 		func() -> void: remote.popup_centered_clamped(Vector2i(640, 1050), 0.96))
 	remote.free()
 	badge.free()
@@ -179,13 +179,13 @@ func _mac_found() -> void:
 	remote.setup(_guitar, badge)
 	var poll := func(connected: bool, shared := false) -> void:
 		_guitar.remote = JSON.stringify({"connection": "", "invitation": "", "message": "", "connected": connected,
-			"shared": shared, "host": false, "live": false, "status": {"error": "", "playing": null, "daw": null}})
+			"shared": shared, "host": false, "status": {"playing": null}})
 		remote._process(1.0)
 	poll.call(false)
-	_check(remote.question == null and badge.text == "DAW", "no Mac, no question")
+	_check(remote.question == null and badge.text == "LINK", "no Mac, no question")
 	remote.busy = func() -> bool: return true
 	poll.call(true)
-	_check(remote.question == null and badge.text == "DAW ●", "no question during a take")
+	_check(remote.question == null and badge.text == "LINK ●", "no question during a take")
 	remote.busy = func() -> bool: return false
 	poll.call(true)
 	for frame in 3:

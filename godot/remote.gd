@@ -7,13 +7,8 @@ var feedback := Label.new()
 var preview := TextureRect.new()
 var code := LineEdit.new()
 var ip := LineEdit.new()
-var song := LineEdit.new()
-var track := SpinBox.new()
-var bpm := SpinBox.new()
 var slot := SpinBox.new()
 var share := CheckButton.new()
-var live := CheckButton.new()
-var click := CheckButton.new()
 var box := VBoxContainer.new()
 var feed: CameraFeed
 var camera_texture: CameraTexture
@@ -35,7 +30,7 @@ signal transfer_status(text: String)
 func setup(node: Node, button: Button) -> void:
 	guitar = node
 	badge = button
-	title = "Looper & Ableton"
+	title = "Looper"
 	ok_button_text = "Done"
 	feedback.text = guitar.remote_init(ProjectSettings.globalize_path("user://devices"))
 	scroll = ScrollContainer.new()
@@ -48,27 +43,12 @@ func setup(node: Node, button: Button) -> void:
 	for label in [status, feedback]:
 		label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		box.add_child(label)
-	if OS.get_name() == "macOS":
-		_toggle(live, "Enable AbletonOSC on this Mac", "live")
-	_heading("Ableton Live · Session")
-	var row := _row()
-	_button(row, "▶ Play", func(): _act("play"))
-	_button(row, "■ Stop", func(): _act("stop"))
-	_toggle(click, "Metronome", "click")
-	row = _row()
-	_number(row, bpm, 30, 300, 120, "BPM")
-	_button(row, "Set tempo", func(): _act("tempo", "", int(bpm.value)))
-	song.placeholder_text = "Song name"
-	_field(song)
-	row = _row()
-	_number(row, track, 1, 128, 1, "Track")
-	_button(row, "● New take", func(): _act("take", song.text, int(track.value) - 1))
 	_heading("Shared looper")
 	if OS.get_name() == "Android":
 		_button(box, "Sync current sessions", func(): _act("sync_session"))
 	_toggle(share, "Record here · play on Mac", "share")
 	_heading("This mutes this device. The mic can pick up the Mac speakers.")
-	row = _row()
+	var row := _row()
 	_number(row, slot, 1, 8, 1, "Slot")
 	_button(row, "Send", func(): _act("send", "", int(slot.value)-1))
 	_button(row, "Play Mac slot", func(): _act("loop_play", "", int(slot.value)-1))
@@ -104,7 +84,7 @@ func setup(node: Node, button: Button) -> void:
 	_button(row, "Disconnect", func(): _act("disconnect"))
 	_button(box, "Forget paired device", _forget)
 	var device_controls := box.get_children().slice(device_start)
-	# Keep setup within reach on the phone without scrolling past the DAW controls.
+	# Keep setup within reach on the phone without scrolling past the looper controls.
 	for i in device_controls.size():
 		box.move_child(device_controls[i], i + 2)
 	visibility_changed.connect(func():
@@ -333,11 +313,10 @@ func _process(delta: float) -> void:
 	var state: Dictionary = view.status
 	transfer_status.emit(view.message if view.shared else "")
 	share.set_pressed_no_signal(view.shared)
-	live.set_pressed_no_signal(view.live)
 	if view.shared:
 		badge.text = "MAC" if view.connected else "OFFLINE"
 	else:
-		badge.text = "DAW ●" if view.connected else "DAW"
+		badge.text = "LINK ●" if view.connected else "LINK"
 	_offer_share(view)
 	if view.connected and not submitted_invitation.is_empty():
 		if code.text.strip_edges() == submitted_invitation:
@@ -346,16 +325,11 @@ func _process(delta: float) -> void:
 	if not visible:
 		return
 	var lines := PackedStringArray()
-	for line in [view.connection, view.message, state.error]:
+	for line in [view.connection, view.message]:
 		if line != "":
 			lines.append(line)
 	if state.playing != null:
 		lines.append("Mac playing slot %d" % (int(state.playing) + 1))
-	if state.daw != null:
-		var daw: Dictionary = state.daw
-		click.set_pressed_no_signal(daw.metronome)
-		var mode := "Recording" if daw.recording else ("Playing" if daw.playing else "Stopped")
-		lines.append("%s · %.1f BPM · %s" % [mode, daw.tempo, daw.clip])
 	status.text = "\n".join(lines)
 	if invitation != view.invitation:
 		invitation = view.invitation

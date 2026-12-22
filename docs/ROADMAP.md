@@ -17,10 +17,10 @@ These rules hold throughout:
 
 ## Current priority
 
-Validate the shared looper and Ableton Session takes on real Android and macOS devices.
+Validate the shared looper on real Android and macOS devices.
 Next, map MIDI input from foot controllers such as the HX Stomp to existing actions.
-Keep touch controls independent of speech recognition. Live audio streaming, Ableton Link
-and additional OSC adapters follow separately.
+Keep touch controls independent of speech recognition. Live audio streaming follows
+separately.
 
 ## Phases
 
@@ -91,9 +91,10 @@ tempo, downbeat and cutting without a set grid (`fx::meter`), the fallback, the 
 
 Guitar Pal on macOS hosts a paired phone through mq-bridge ZeroMQ with CURVE.
 The phone records clean parts and sends completed loops for playback on the Mac.
-The AbletonOSC adapter handles transport, tempo, metronome and numbered Session clips.
-For setup see the [README](../README.md#ableton-live-on-macos).
-Future REAPER and Ardour adapters should share the DAW commands.
+
+Control of Ableton Live was removed: it relied on AbletonOSC, which accepts commands from the whole network
+without a password. It may return once the desktop app can install its own script in Live that opens no network
+port, for example over the `ipc://` transport of mq-bridge. Whether mq-bridge runs inside Live is not tested yet.
 
 Accompaniment is rule-based:
 - drums come from the grid;
@@ -190,7 +191,6 @@ The looper does not need it, which is why it comes after looper, voice and accom
 | BeatNet / BeatNet+ | Online beat, downbeat and meter (CRNN plus particle filter) | CC BY 4.0, PyTorch: the method, perhaps the weights with attribution |
 | madmom | Beat and downbeat | Code BSD, models CC BY-NC-SA: not to be taken over |
 | ChordBert (HF), the Chordonomicon paper | Chord prediction on Chordonomicon | Shows there is enough data even for small transformers |
-| AbletonOSC (MIT), Ardour and Reaper OSC | DAW remote control over OSC | The target protocol for Phase 4 |
 | GuitarSet | Guitar audio with annotations | CC BY 4.0: evaluation set for detection |
 | music-bassline-generator | Rule-based bass lines from chord symbols | Confirms that rules are enough for the bass |
 
