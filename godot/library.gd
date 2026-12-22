@@ -34,18 +34,25 @@ func save_song(name: String) -> String:
 	var error: String = _guitar.save_song(songs_dir(), name)
 	if error == "":
 		_song.name = name
-		_store("songs", name, _song)
+		error = _store("songs", name, _song)
 	return error
 
 
-## Arranges a song whose loops are on disk already: `parts` as slot, times, slot, times, ...
-func add_song(name: String, parts: PackedInt32Array) -> void:
+## Arranges a song whose loops were just written: `parts` as slot, times, slot, times, ...; the error or "".
+## Without its arrangement the song is incomplete: then its loops go again.
+func add_song(name: String, parts: PackedInt32Array) -> String:
 	var song := Song.new()
 	song.name = name
 	for i in range(0, parts.size(), 2):
 		song.add(parts[i])
 		song.arranged.append([parts[i], parts[i + 1]])
-	_store("songs", name, song)
+	var error := _store("songs", name, song)
+	if error != "":
+		var folder := songs_dir().path_join(name)
+		for file in DirAccess.get_files_at(folder):
+			DirAccess.remove_absolute(folder.path_join(file))
+		DirAccess.remove_absolute(folder)
+	return error
 
 
 ## Replaces the loops with the song `name`; the error or "".
@@ -57,17 +64,20 @@ func open_song(name: String) -> String:
 	return error
 
 
+## When saving fails, the session saved before stays the one to restore.
 func save_session() -> void:
-	var kept: bool = not _song.order.is_empty() and _guitar.save_song(session_dir(), SESSION) == ""
-	_mark_session(kept)
-	if kept:
+	if _song.order.is_empty():
+		_mark_session(false)
+	elif _guitar.save_song(session_dir(), SESSION) == "":
+		_mark_session(true)
 		_store("session", SESSION, _song)
 
 
 ## Brings the loops back as the app was left; `false` when there are none, or the session is broken.
 func restore_session() -> bool:
 	var cfg := Settings.arrangements()
-	if not cfg.get_value("session", "kept", false):
+	# Unknown, e.g. when the file can't be read: then the folders decide.
+	if not cfg.get_value("session", "kept", true):
 		return false
 	for name in [SESSION, LEGACY_SESSION]:
 		if _guitar.load_song(session_dir(), name) == "":
@@ -84,7 +94,9 @@ func _mark_session(kept: bool) -> void:
 	cfg.save(Settings.ARRANGEMENTS_PATH)
 
 
-func _store(section: String, name: String, song: Song) -> void:
+## The error or "".
+func _store(section: String, name: String, song: Song) -> String:
 	var cfg := Settings.arrangements()
 	cfg.set_value(section, name, song.to_data())
-	cfg.save(Settings.ARRANGEMENTS_PATH)
+	var error := cfg.save(Settings.ARRANGEMENTS_PATH)
+	return "the arrangement can't be written: " + error_string(error) if error != OK else ""

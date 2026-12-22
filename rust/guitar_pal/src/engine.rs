@@ -37,8 +37,8 @@ const SPEECH_SAMPLES: usize = 2 * fx::listen::RATE as usize;
 /// A quarter second of (microphone, output) pairs for the display; the UI reads it every frame, and drops what
 /// it missed.
 const DISPLAY_SECONDS: f32 = 0.25;
-/// The looper hands out 2 s a callback: a song of 12 minutes takes 4 s, more with large callbacks.
-const EXPORT_WAIT: Duration = Duration::from_secs(20);
+/// The looper hands out 2 s a callback: a part of 30 minutes takes 10 s, more with large callbacks.
+const EXPORT_WAIT: Duration = Duration::from_secs(100);
 // There is one export ring per running engine. Saving and sharing use the same ring.
 static EXPORT: Mutex<()> = Mutex::new(());
 

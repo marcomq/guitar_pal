@@ -311,7 +311,7 @@ impl GuitarNode {
         self.send(Command::TrimTake { slot: slot.max(0) as usize, start: start.max(0) as u32, end: end.max(1) as u32 });
     }
 
-    /// quantize, repeats, beats_per_bar, min_bpm, max_bpm, fallback, bpm; missing keys keep their default.
+    /// quantize, repeats, beats_per_bar, min_bpm, max_bpm, fallback, bpm, take_minutes; missing keys keep their default.
     #[func]
     fn take_settings(&mut self, s: VarDictionary) {
         let d = TakeSettings::default();
@@ -324,6 +324,7 @@ impl GuitarNode {
             max_bpm: get("max_bpm").map_or(d.max_bpm, |v| v.to::<f64>() as f32),
             fallback: get("fallback").map_or(d.fallback, |v| v.to::<bool>()),
             bpm: get("bpm").map_or(d.bpm, |v| v.to::<f64>() as f32),
+            take_minutes: get("take_minutes").map_or(d.take_minutes, |v| v.to::<f64>() as f32),
         };
         self.send(Command::TakeSettings { settings });
     }

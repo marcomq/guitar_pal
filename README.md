@@ -162,7 +162,9 @@ bar of the latest take. **Apply and play** auditions the new range, and the sugg
 trim returns the newer version. It is forgotten when another song is opened or the app is closed.
 Hold a part to set its volume or to export it as WAV; **Songs** exports the whole song in its order.
 **Fade out on Stop** in the settings lets a loop fade away instead of stopping at once.
-A part can be recorded for up to 3 minutes or 128 bars. The looper keeps the clean stereo input in a ring. Loop seams crossfade over 5 ms.
+A part can be recorded for up to 10 minutes; **Longest recording** in the settings changes that to 1-30 minutes.
+Of a longer take, only the end is kept. The looper keeps the clean stereo input in a ring of that length, 23 MB a
+minute at 48 kHz. Loop seams crossfade over 5 ms.
 The Sync control compensates for monitoring latency. In standalone speaker mode, recording over
 a playing loop is restricted to avoid recording the speaker again.
 

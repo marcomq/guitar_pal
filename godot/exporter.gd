@@ -57,8 +57,22 @@ static func _rendered() -> String:
 	return OS.get_user_data_dir().path_join("export.wav")
 
 
-## Copies a file, also to or from a place Android's file dialog gave; the error or "".
+## Copies a file, also to or from a place Android's file dialog gave; the error or "". A file it replaces stays
+## until the copy is complete, except on Android: what its dialog gave can't be renamed.
 static func copy(from: String, to: String) -> String:
+	if to.begins_with("content://") or not FileAccess.file_exists(to):
+		return _write(from, to)
+	var part := to + ".saving"
+	var error := _write(from, part)
+	if error == "":
+		var renamed := DirAccess.rename_absolute(part, to)
+		error = error_string(renamed) if renamed != OK else ""
+	if error != "":
+		DirAccess.remove_absolute(part)
+	return error
+
+
+static func _write(from: String, to: String) -> String:
 	var source := FileAccess.open(from, FileAccess.READ)
 	if source == null:
 		return error_string(FileAccess.get_open_error())

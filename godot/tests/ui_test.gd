@@ -13,6 +13,7 @@ var _failures := 0
 ## Stands in for `GuitarNode`: remembers what it was asked to do.
 class FakeGuitar extends Node:
 	signal voice_event(kind: String, text: String, understood: bool)
+	signal imported(song: Dictionary, error: String)
 	var calls := []
 	var problem := ""
 
@@ -20,6 +21,8 @@ class FakeGuitar extends Node:
 	func has_voice() -> bool: return true
 	func import_parts_problem() -> String: return problem
 	func import_sections(_sections: Array) -> void: pass
+	func import_close() -> void: calls.append(["import_close"])
+	func save_song(_dir: String, _name: String) -> String: return "disk full"
 	func backing_stop() -> void: pass
 	func remote_init(_dir: String) -> String: return ""
 	func remote_status() -> String: return ""
@@ -28,6 +31,15 @@ class FakeGuitar extends Node:
 	func take() -> void: calls.append(["take"])
 	func loop_command(command: String, name: String) -> void: calls.append([command, name])
 	func trim_take(slot: int, first: int, last: int) -> void: calls.append(["trim", slot, first, last])
+
+
+## The songs on disk, with an arrangements.cfg that can't be written.
+class BrokenLibrary extends "res://library.gd":
+	var marks := []
+
+	func names() -> PackedStringArray: return []
+	func _mark_session(kept: bool) -> void: marks.append(kept)
+	func _store(_section: String, _name: String, _with: Song) -> String: return "disk full"
 
 
 func _initialize() -> void:
@@ -46,6 +58,7 @@ func _run() -> void:
 	await _other_dialogs()
 	await _looper_buttons()
 	_copying()
+	await _failed_saves()
 	print("UI tests: ok" if _failures == 0 else "UI tests: %d failed" % _failures)
 	quit(mini(_failures, 1))
 
@@ -173,8 +186,47 @@ func _copying() -> void:
 	_check(exporter.copy(from, to) == "", "a file is copied")
 	_check(FileAccess.get_file_as_bytes(to) == bytes, "the copy is the same")
 	_check(exporter.copy(from, to.path_join("nowhere")) != "", "a copy that can't be written is an error")
+	_check(exporter.copy(from + ".missing", to) != "", "a missing source is an error")
+	_check(FileAccess.get_file_as_bytes(to) == bytes, "a failed copy leaves the file that was there")
+	bytes.fill(7)
+	file = FileAccess.open(from, FileAccess.WRITE)
+	file.store_buffer(bytes)
+	file.close()
+	_check(exporter.copy(from, to) == "", "a file is replaced")
+	_check(FileAccess.get_file_as_bytes(to) == bytes, "the new file is there")
+	_check(not FileAccess.file_exists(to + ".saving"), "nothing else is left behind")
 	DirAccess.remove_absolute(from)
 	DirAccess.remove_absolute(to)
+
+
+func _failed_saves() -> void:
+	var song := preload("res://song.gd").new()
+	var library := BrokenLibrary.new(_guitar, song)
+	song.add(0)
+	library.save_session()
+	_check(library.marks.is_empty(), "a failed save keeps the last session: %s" % [library.marks])
+	song.clear()
+	library.save_session()
+	_check(library.marks == [false], "an empty session is not restored: %s" % [library.marks])
+
+	var importer: Node = preload("res://importer.gd").new()
+	root.add_child(importer)
+	importer.setup(_guitar, library, {})
+	importer._dialog._song = SONG.duplicate(true)
+	var name := "ui_test %d" % OS.get_process_id()
+	var folder := library.songs_dir().path_join(name)
+	DirAccess.make_dir_recursive_absolute(folder)
+	FileAccess.open(folder.path_join("song.json"), FileAccess.WRITE).close()
+	var saved := []
+	importer.saved.connect(func(n: String) -> void: saved.append(n))
+	_guitar.calls.clear()
+	importer._save(name, func(_dir: String, _name: String) -> Dictionary:
+		return {"error": "", "song": PackedInt32Array([0, 2])})
+	await process_frame
+	_check(importer._dialog.visible and importer._dialog._problem.visible, "the review is open again, with the error")
+	_check(saved.is_empty() and _guitar.calls.is_empty(), "the import goes on: %s %s" % [saved, _guitar.calls])
+	_check(not DirAccess.dir_exists_absolute(folder), "no song without its arrangement stays")
+	importer.free()
 
 
 ## The looper's buttons on the main screen, built without the rest of it: that would start the app.

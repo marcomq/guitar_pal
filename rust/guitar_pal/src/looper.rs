@@ -15,7 +15,10 @@ mod tests;
 
 use std::sync::Arc;
 
-use fx::looper::{LoopCommand, LoopState, MAX_FADE_S, SLOTS, SONG_PARTS, Switch, export_buffer, slot_buffer};
+use fx::looper::{
+    DEFAULT_TAKE_S, LoopCommand, LoopState, MAX_FADE_S, SLOTS, SONG_PARTS, Switch, export_buffer, ring_buffer,
+    slot_buffer,
+};
 
 use crate::take::Job;
 
@@ -44,6 +47,8 @@ pub struct Desk {
     switch: Switch,
     /// Seconds a loop fades out over on `LoopAction::Stop`; 0 stops at once.
     stop_fade_s: f32,
+    /// The longest take the looper's ring holds, in seconds.
+    take_s: f32,
     /// The slot last asked to play.
     last: Option<usize>,
     exported: rtrb::Consumer<Exported>,
@@ -73,6 +78,7 @@ impl Desk {
             attached: None,
             switch: Switch::LoopEnd,
             stop_fade_s: 0.0,
+            take_s: DEFAULT_TAKE_S,
             last: None,
             exported,
             captured,
@@ -177,6 +183,21 @@ impl Desk {
         self.stop_fade_s = if seconds.is_finite() { seconds.clamp(0.0, MAX_FADE_S) } else { 0.0 };
     }
 
+    pub(crate) fn take_seconds(&self) -> f32 {
+        self.take_s
+    }
+
+    /// Sets how long a take can be; what was played before is no longer there to cut from.
+    pub(crate) fn set_take_seconds(&mut self, seconds: f32) -> Result<(), String> {
+        if seconds == self.take_s {
+            return Ok(());
+        }
+        let Some((rate, _)) = &self.attached else { return Err("the looper is not running".into()) };
+        self.send(LoopCommand::Ring { buffer: ring_buffer(*rate, seconds) }, 0)?;
+        self.take_s = seconds;
+        Ok(())
+    }
+
     /// The volume of the part in `slot`: 1 as recorded, up to `fx::looper::MAX_GAIN`.
     pub fn volume(&mut self, slot: usize, gain: f32) -> Result<(), String> {
         self.send(LoopCommand::Volume { slot, gain }, 0)
@@ -195,7 +216,8 @@ impl Desk {
             self.slots.find(name).ok_or_else(|| format!("no slot named {name}"))
         };
         let st = state.snapshot();
-        let record = |slot| LoopCommand::Record { slot, buffer: slot_buffer(rate, st.bpm, st.beats_per_bar) };
+        let take_s = self.take_s;
+        let record = |slot| LoopCommand::Record { slot, buffer: slot_buffer(rate, st.bpm, st.beats_per_bar, take_s) };
         let cmd = match action {
             LoopAction::Stop if self.stop_fade_s > 0.0 => LoopCommand::FadeOut { seconds: self.stop_fade_s },
             LoopAction::Stop => LoopCommand::Stop,

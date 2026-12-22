@@ -297,7 +297,7 @@ async fn pair_and_reject_an_unknown_phone() -> Result<()> {
         assert!(status.delete_phone_part);
 
         let replacement = super::Header { revision: 43, name: "Chorus".into(), ..header };
-        c.call(Operation::Begin(replacement), &[]).await?;
+        c.call(Operation::Begin(replacement.clone()), &[]).await?;
         let pcm: Vec<_> = (0..192000).flat_map(|_| 0.25f32.to_le_bytes()).collect();
         for (i, chunk) in pcm.chunks(block).enumerate() {
             c.call(Operation::Data(i * block), chunk).await?;
@@ -312,11 +312,33 @@ async fn pair_and_reject_an_unknown_phone() -> Result<()> {
         assert_eq!(header.name, "Chorus");
         assert_eq!(&audio[..4], &0.25f32.to_le_bytes());
 
-        c.call(Operation::DeletePhonePart(0), &[]).await?;
-        c.call(Operation::DeletePhonePart(0), &[]).await?;
+        // The phone deleted its part while it was offline: after a reconnect it asks again.
+        super::pairing::save(&dir.join("phone/mac.json"), &invite)?;
+        local.uploaded.lock().unwrap().0 = Some(invite.server_key.clone());
+        local.deletes.lock().unwrap()[0] = true;
+        let (_actions, rx) = tokio::sync::mpsc::channel(1);
+        let confirmed = async {
+            while local.deletes.lock().unwrap()[0] {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let phone_dir = dir.join("phone");
+        tokio::select! {
+            r = super::session::connect(&local, &phone_dir, None, rx) => r?,
+            r = tokio::time::timeout(Duration::from_secs(10), confirmed) => r?,
+        }
         tokio::time::sleep(Duration::from_millis(30)).await;
         let status: super::Snapshot = serde_json::from_slice(&c.call(Operation::Status, &[]).await?)?;
         assert_eq!(status.slots, [1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(c.call(Operation::DeletePhonePart(0), &[]).await?, b"null", "Nothing is left to delete");
+
+        c.call(Operation::Begin(super::Header { revision: 44, ..replacement }), &[]).await?;
+        for (i, chunk) in pcm.chunks(block).enumerate() {
+            c.call(Operation::Data(i * block), chunk).await?;
+        }
+        c.call(Operation::Commit, &[]).await?;
+        desk.lock().unwrap().rename("Chorus", "Mine").map_err(anyhow::Error::msg)?;
+        assert_eq!(c.call(Operation::DeletePhonePart(0), &[]).await?, b"1", "A part changed on the Mac stays");
         let mut stop = serde_json::to_vec(&(VERSION, nonce()?, Operation::Stop))?;
         stop.push(b'\n');
         c.send(stop.clone()).await?;

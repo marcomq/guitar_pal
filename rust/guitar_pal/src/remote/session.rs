@@ -1,4 +1,4 @@
-//! A single paired peer. Reconnect for status only, never replay a stale command.
+//! A single paired peer. Reconnect for status and unconfirmed deletes only, never replay another stale command.
 use super::{
     Action, Operation, Shared, Snapshot,
     pairing::{Invitation, Keys, nonce, save},
@@ -116,19 +116,25 @@ async fn delete_part(s: &Shared, client: &Client, peer: &str, slot: usize) -> Re
         s.view.lock().unwrap().status.delete_phone_part,
         "Update Guitar Pal on the Mac to sync deleted parts"
     );
-    client.call(Operation::DeletePhonePart(slot), &[]).await?;
+    let reply = client.call(Operation::DeletePhonePart(slot), &[]).await?;
     set_uploaded(s, peer, slot, None);
+    s.deletes.lock().unwrap()[slot] = false;
+    // Older versions answer nothing.
+    if let Ok(Some(kept)) = serde_json::from_slice::<Option<usize>>(&reply) {
+        s.message(format!("Mac slot {} was changed on the Mac and stays. Delete it there", kept + 1));
+    }
     Ok(())
 }
 
 async fn session(s: &Shared, client: &Client, rx: &mut mpsc::Receiver<Action>, peer: &str) -> Result<()> {
-    let (tx, mut uploads) = mpsc::channel(SLOTS);
+    let (tx, mut uploads) = mpsc::channel(SLOTS + 1);
     let stopped = AtomicU64::new(0);
     // Keep measuring the Mac grid while other requests upload a long loop.
     let poll = async {
         let mut tick = tokio::time::interval(Duration::from_millis(350));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut sync_pending = true;
+        let mut unconfirmed = *s.deletes.lock().unwrap();
         loop {
             tick.tick().await;
             let start = Instant::now();
@@ -143,6 +149,11 @@ async fn session(s: &Shared, client: &Client, rx: &mut mpsc::Receiver<Action>, p
                 && tx.try_send((Action::SyncSession, stopped.load(Relaxed))).is_ok()
             {
                 sync_pending = false;
+            }
+            if status.delete_phone_part {
+                for (slot, _) in std::mem::take(&mut unconfirmed).iter().enumerate().filter(|(_, pending)| **pending) {
+                    let _ = tx.try_send((Action::Delete(slot), stopped.load(Relaxed)));
+                }
             }
             let mut v = s.view.lock().unwrap();
             v.status = status;
@@ -226,6 +237,7 @@ pub(super) async fn connect(
         let mut uploaded = s.uploaded.lock().unwrap();
         if uploaded.0.as_ref() != Some(&invite.server_key) {
             *uploaded = (Some(invite.server_key.clone()), Default::default());
+            *s.deletes.lock().unwrap() = Default::default();
         }
     }
     loop {

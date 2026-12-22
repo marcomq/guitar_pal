@@ -99,7 +99,10 @@ func _save(name: String, write: Callable) -> void:
 	if result.error != "":
 		_failed(result.error)
 		return
-	_library.add_song(name, result.song)
+	var error := _library.add_song(name, result.song)
+	if error != "":
+		_dialog.reopen("Not saved: " + error)
+		return
 	_guitar.import_close()
 	_drop_copy()
 	saved.emit(name)

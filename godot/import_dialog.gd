@@ -63,6 +63,13 @@ func open(name: String, song: Dictionary) -> void:
 	popup_centered_clamped(Vector2i(640, 940), 0.95)
 
 
+## Shows the sections again as they were left, with what went wrong.
+func reopen(problem: String) -> void:
+	_problem.text = problem
+	_problem.show()
+	popup_centered_clamped(Vector2i(640, 940), 0.95)
+
+
 func sections() -> Array:
 	return _song.sections
 

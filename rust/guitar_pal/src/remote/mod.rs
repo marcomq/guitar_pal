@@ -114,6 +114,8 @@ struct Shared {
     incoming: Mutex<Option<Incoming>>,
     received: Mutex<(u64, [Option<Received>; SLOTS])>,
     uploaded: Mutex<(Option<String>, [Option<PartVersion>; SLOTS])>,
+    /// Parts deleted here whose copies the Mac has not confirmed to be gone: asked again after a reconnect.
+    deletes: Mutex<[bool; SLOTS]>,
     recent: Mutex<VecDeque<String>>,
     ableton: Mutex<Option<daw::Ableton>>,
 }
@@ -197,7 +199,9 @@ impl Shared {
                 self.incoming.lock().unwrap().as_mut().ok_or_else(|| anyhow!("No transfer"))?.append(offset, bytes)?
             }
             Operation::Commit => return self.commit(peer_epoch),
-            Operation::DeletePhonePart(slot) => self.delete_phone_part(slot, peer_epoch)?,
+            Operation::DeletePhonePart(slot) => {
+                return Ok(serde_json::to_vec(&self.delete_phone_part(slot, peer_epoch)?)?);
+            }
             Operation::Play(slot) => self.play_slot(slot)?,
             Operation::PlayPhonePart(slot) => {
                 return Ok(serde_json::to_vec(&self.play_phone_part(slot, peer_epoch)?)?);
@@ -236,18 +240,24 @@ impl Shared {
         desk.act(LoopAction::Play, Some(&name)).map_err(anyhow::Error::msg)?;
         Ok(())
     }
-    fn delete_phone_part(&self, slot: usize, peer_epoch: Option<u64>) -> Result<()> {
+    /// Clears the copy of the phone's part; the slot it stays in when it was changed here since.
+    fn delete_phone_part(&self, slot: usize, peer_epoch: Option<u64>) -> Result<Option<usize>> {
         let desk = self.desk()?;
         let mut desk = desk.lock().unwrap();
         let mut received = self.received.lock().unwrap();
         ensure!(slot < SLOTS, "Invalid phone slot");
         ensure!(peer_epoch == Some(received.0), "Pairing changed");
-        if let Some(part) = received.1[slot].as_ref().filter(|part| part.matches(&desk)) {
-            desk.command(LoopCommand::ClearReceived { slot: part.destination, revision: part.revision() })
+        let Some(part) = &received.1[slot] else { return Ok(None) };
+        let destination = part.destination;
+        let mut kept = None;
+        if part.matches(&desk) {
+            desk.command(LoopCommand::ClearReceived { slot: destination, revision: part.revision() })
                 .map_err(anyhow::Error::msg)?;
+        } else if desk.attached().is_some_and(|(_, state)| state.snapshot().slot_bars[destination] > 0) {
+            kept = Some(destination);
         }
         received.1[slot] = None;
-        Ok(())
+        Ok(kept)
     }
     /// `false` when the phone's part is no longer in the looper as it was sent.
     fn play_phone_part(&self, slot: usize, peer_epoch: Option<u64>) -> Result<bool> {
@@ -430,6 +440,15 @@ impl Remote {
         self.sender.as_ref().ok_or_else(|| anyhow!("No Mac"))?.try_send(action).map_err(|_| anyhow!("Connection busy"))
     }
     pub fn event(&self, event: &LoopStatus) {
+        match *event {
+            LoopStatus::Deleted { slot } if self.muted() => self.state.deletes.lock().unwrap()[slot] = true,
+            // The slot is in use again: what is sent from it next replaces the old copy.
+            LoopStatus::Recorded { slot, .. }
+            | LoopStatus::Took { slot, .. }
+            | LoopStatus::Loaded { slot, .. }
+            | LoopStatus::Restored { slot, .. } => self.state.deletes.lock().unwrap()[slot] = false,
+            _ => {}
+        }
         if !self.muted() {
             return;
         }
@@ -483,6 +502,7 @@ impl Remote {
                 if name == "forget" {
                     self.state.clear_received();
                     *self.state.uploaded.lock().unwrap() = Default::default();
+                    *self.state.deletes.lock().unwrap() = Default::default();
                 }
                 for file in ["sharing", "connecting", "phone.json", "mac.json", "identity.key"] {
                     let p = self.dir.join(file);

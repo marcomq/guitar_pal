@@ -13,6 +13,7 @@ const DEFAULTS := {
 	"max_bpm": 160.0,
 	"fallback": false,
 	"bpm": 120.0,
+	"take_minutes": 10.0,
 	"monitor": false,
 	"endless": false,
 	"metronome": false,

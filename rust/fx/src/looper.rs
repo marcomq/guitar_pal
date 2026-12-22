@@ -49,21 +49,24 @@ pub use api::{LoopCommand, LoopEvent, Refusal, Sink, Switch};
 pub use state::{LoopSnapshot, LoopState};
 
 pub const SLOTS: usize = 8;
-pub const MAX_BARS: u64 = 128;
-/// Upper bound for a recorded slot, whatever the tempo: 3 minutes of stereo are 69 MB at 48 kHz.
-pub const MAX_SLOT_S: f32 = 180.0;
-/// A loop that is loaded instead of recorded can be a whole song: 12 minutes, filled up to whole bars.
-pub const MAX_LOADED_S: f32 = 780.0;
-/// The longest take, and room for what is played while it is copied out.
-pub const RING_S: f32 = MAX_SLOT_S + 4.0;
+/// 30 minutes of 2/4 at 240 BPM.
+pub const MAX_BARS: u64 = 3600;
+/// The longest take until `LoopCommand::Ring` sets another: 10 minutes of stereo are 230 MB at 48 kHz.
+pub const DEFAULT_TAKE_S: f32 = 600.0;
+/// The longest take that can be set.
+pub const MAX_TAKE_S: f32 = 1800.0;
+/// A loop that comes in instead of being recorded: the longest take, filled up to whole bars.
+pub const MAX_LOADED_S: f32 = MAX_TAKE_S + 60.0;
+/// Room in the ring for what is played while a take is copied out.
+const RING_MARGIN_S: f32 = 4.0;
 const SEAM_S: f32 = 0.005;
 /// The first pass of a voice fades in this fast, against a click when the take starts mid-wave.
 const ENTRY_S: f32 = 0.001;
 const CLICK_S: f32 = 0.03;
 const CLICK_GAIN: f32 = 0.25;
-/// Audio an export copies per callback: 0.8 MB at 48 kHz, a song of 3 minutes in 90 callbacks.
+/// Audio an export copies per callback: 0.8 MB at 48 kHz, 10 minutes in 300 callbacks.
 const EXPORT_S: f32 = 2.0;
-/// Audio a capture copies per callback: 0.8 MB at 48 kHz, a full ring in 92 callbacks.
+/// Audio a capture copies per callback: 0.8 MB at 48 kHz, 10 minutes in 300 callbacks.
 const CAPTURE_S: f32 = 2.0;
 /// The loudest a part can be set to, relative to how it was recorded.
 pub const MAX_GAIN: f32 = 2.0;
@@ -74,22 +77,27 @@ const GAIN_MS: f32 = 10.0;
 /// Parts of a song.
 pub const SONG_PARTS: usize = 64;
 
-/// A buffer for one slot at this tempo: `MAX_BARS` bars or `MAX_SLOT_S`, whichever is shorter, plus the seam.
-/// Allocate it off the audio thread.
-pub fn slot_buffer(rate: f32, bpm: f32, beats_per_bar: u32) -> Box<[f32]> {
-    vec![0.0; 2 * capacity_frames(&BarClock::new(rate, bpm, beats_per_bar)) as usize].into_boxed_slice()
+/// A buffer for one slot at this tempo: `MAX_BARS` bars or `take_s` seconds, whichever is shorter, plus the seam.
+/// Allocate it off the audio thread. The system backs it with memory only as far as it is recorded into.
+pub fn slot_buffer(rate: f32, bpm: f32, beats_per_bar: u32, take_s: f32) -> Box<[f32]> {
+    vec![0.0; 2 * capacity_frames(&BarClock::new(rate, bpm, beats_per_bar), take_s) as usize].into_boxed_slice()
+}
+
+/// A ring for takes of up to `take_s` seconds, for `LoopCommand::Ring`. Allocate it off the audio thread.
+pub fn ring_buffer(rate: f32, take_s: f32) -> Box<[f32]> {
+    vec![0.0; 2 * ((take_s + RING_MARGIN_S) * rate) as usize].into_boxed_slice()
 }
 
 /// A buffer an export of `bars` bars fits in.
 pub fn export_buffer(rate: f32, bpm: f32, beats_per_bar: u32, bars: u32) -> Box<[f32]> {
     let clock = BarClock::new(rate, bpm, beats_per_bar);
-    let frames = capacity_frames(&clock).max(bars as u64 * clock.samples_per_bar() + seam_frames(rate));
+    let frames = capacity_frames(&clock, DEFAULT_TAKE_S).max(bars as u64 * clock.samples_per_bar() + seam_frames(rate));
     vec![0.0; 2 * frames as usize].into_boxed_slice()
 }
 
-fn capacity_frames(clock: &BarClock) -> u64 {
+fn capacity_frames(clock: &BarClock, take_s: f32) -> u64 {
     let bar = clock.samples_per_bar();
-    let bars = MAX_BARS.min((MAX_SLOT_S * clock.rate) as u64 / bar).max(1);
+    let bars = MAX_BARS.min((take_s * clock.rate) as u64 / bar).max(1);
     bars * bar + seam_frames(clock.rate)
 }
 
@@ -132,6 +140,7 @@ struct Undo {
     before: Before,
 }
 
+#[allow(clippy::large_enum_variant, reason = "a box would be allocated on the audio thread")]
 enum Before {
     Loop {
         held: Slot,
@@ -232,6 +241,8 @@ pub struct Looper {
     /// The frame of bar 0 while running.
     origin: Option<u64>,
     ring: Box<[f32]>,
+    /// Takes the place of `ring` once nothing is being copied out of that one.
+    next_ring: Option<Box<[f32]>>,
     slots: [Slot; SLOTS],
     /// An emptied slot keeps its volume, so `Undo` brings it back too; a new part starts at 1.
     gains: [Gain; SLOTS],
@@ -261,15 +272,15 @@ pub struct Looper {
 }
 
 impl Looper {
-    /// Allocates the ring: 184 s of stereo, 71 MB at 48 kHz.
+    /// Allocates the ring, for takes of up to `DEFAULT_TAKE_S`.
     pub fn new(rate: f32) -> Self {
-        let ring_frames = (RING_S * rate) as usize;
         Self {
             rate,
             clock: BarClock::new(rate, 120.0, 4),
             now: 0,
             origin: None,
-            ring: vec![0.0; 2 * ring_frames].into_boxed_slice(),
+            ring: ring_buffer(rate, DEFAULT_TAKE_S),
+            next_ring: None,
             slots: Default::default(),
             gains: std::array::from_fn(|_| Gain { set: 1.0, now: Smoothed::new(rate, GAIN_MS, 1.0) }),
             take: None,
@@ -399,6 +410,11 @@ impl Looper {
                 self.place(slot, audio, bars, tempo, anchor, adjust, sink)
             }
             LoopCommand::Song { parts, len, again } => self.song(parts, len, again, sink),
+            LoopCommand::Ring { buffer } => {
+                if let Some(unused) = self.next_ring.replace(buffer) {
+                    sink.free(unused);
+                }
+            }
             LoopCommand::Reset => self.reset(sink),
         }
     }
@@ -420,8 +436,20 @@ impl Looper {
         sink.event(LoopEvent::Tempo { bpm: self.clock.bpm, beats_per_bar: self.clock.beats_per_bar });
     }
 
+    /// Puts the ring from `LoopCommand::Ring` in place, unless a take or a capture still needs the old one.
+    fn change_ring(&mut self, sink: &mut impl Sink) {
+        if self.take.is_none()
+            && self.finishing.is_none()
+            && self.capture.is_none()
+            && let Some(next) = self.next_ring.take()
+        {
+            sink.free(std::mem::replace(&mut self.ring, next));
+        }
+    }
+
     /// Records `left`/`right` and adds the loop and the clicks to them, in place.
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32], sink: &mut impl Sink) {
+        self.change_ring(sink);
         let ring_frames = self.ring_frames();
         let entry = ((ENTRY_S * self.rate) as u64).max(1);
         let seam = self.seam();

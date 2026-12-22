@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use fx::clock::BarClock;
-use fx::looper::{LoopCommand, LoopSnapshot, MAX_BARS, RING_S, SLOTS, seam_frames};
+use fx::looper::{DEFAULT_TAKE_S, LoopCommand, LoopSnapshot, MAX_BARS, MAX_TAKE_S, SLOTS, seam_frames};
 use fx::repeat::{self, Analysis, Choice, POST_ROLL_S, Search};
 use mq_bridge::Publisher;
 use serde::{Deserialize, Serialize};
@@ -31,10 +31,9 @@ const SNAP_BARS: f32 = 0.15;
 const HEARING_EVERY: Duration = Duration::from_secs(2);
 /// Live detection begins once this much is played: two passes of the shortest loop.
 const HEARING_FROM_S: f32 = 3.0;
-/// How long a capture may take to come back: the ring copies 2 s a callback.
+/// How long a capture may take to come back, and more per second of it: the ring copies 2 s a callback.
 const CAPTURE_WAIT: Duration = Duration::from_secs(3);
-/// The ring is overwritten while it is copied: a take reaches back at most this far.
-const MAX_TAKE_S: f32 = RING_S - 4.0;
+const CAPTURE_WAIT_PER_S: f32 = 0.05;
 /// While listening, only this much is looked at: it is copied and analysed again every `HEARING_EVERY`.
 const HEARING_S: f32 = 58.0;
 const POLL: Duration = Duration::from_millis(5);
@@ -54,6 +53,14 @@ pub struct TakeSettings {
     pub fallback: bool,
     /// The tempo of the fallback mode's first loop.
     pub bpm: f32,
+    /// The longest take, 1 to 30: of a longer one, only the end is kept. A minute costs 23 MB at 48 kHz.
+    pub take_minutes: f32,
+}
+
+impl TakeSettings {
+    fn take_seconds(&self) -> f32 {
+        if self.take_minutes.is_finite() { (self.take_minutes * 60.0).clamp(60.0, MAX_TAKE_S) } else { DEFAULT_TAKE_S }
+    }
 }
 
 impl Default for TakeSettings {
@@ -66,6 +73,7 @@ impl Default for TakeSettings {
             max_bpm: 160.0,
             fallback: false,
             bpm: 120.0,
+            take_minutes: DEFAULT_TAKE_S / 60.0,
         }
     }
 }
@@ -88,7 +96,6 @@ pub(crate) enum Job {
 /// The last take, kept for `Job::Choose`.
 struct Kept {
     slot: usize,
-    mono: Vec<f32>,
     stereo: Vec<f32>,
     from: u64,
     end: usize,
@@ -161,7 +168,15 @@ impl Worker {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
+            self.fit_ring();
             self.hear();
+        }
+    }
+
+    /// Brings the looper's ring to the length in the settings, but not under a take that is being listened to.
+    fn fit_ring(&self) {
+        if !matches!(self.armed, Some(Armed::Listening { .. })) {
+            let _ = lock(&self.desk).set_take_seconds(self.settings.take_seconds());
         }
     }
 
@@ -223,7 +238,7 @@ impl Worker {
                 && let Some((rate, _)) = desk.attached()
             {
                 let _ = desk.tempo(bpm, meter);
-                let buffer = fx::looper::slot_buffer(rate, bpm, meter);
+                let buffer = fx::looper::slot_buffer(rate, bpm, meter, desk.take_seconds());
                 let record = match downbeat {
                     Some(downbeat) => LoopCommand::RecordAligned { slot, buffer, downbeat },
                     None => LoopCommand::Record { slot, buffer },
@@ -271,7 +286,8 @@ impl Worker {
             return None;
         }
         lock(&self.desk).command(LoopCommand::Capture { from, into: vec![0.0; 2 * frames].into() }).ok()?;
-        let wait = CAPTURE_WAIT + Duration::from_secs_f32(to.saturating_sub(self.state()?.1.frame) as f32 / rate);
+        let unplayed = to.saturating_sub(self.state()?.1.frame) as f32;
+        let wait = CAPTURE_WAIT + Duration::from_secs_f32((unplayed + frames as f32 * CAPTURE_WAIT_PER_S) / rate);
         let start = Instant::now();
         while start.elapsed() < wait {
             // A capture that timed out earlier may come back first: only this one counts.
@@ -289,7 +305,8 @@ impl Worker {
     fn finish(&mut self, rate: f32, from: u64, end: u64, into: Option<usize>, generation: u64) {
         self.say(LoopStatus::Cutting);
         let to = end + (POST_ROLL_S * rate) as u64;
-        let from = from.max(to.saturating_sub((MAX_TAKE_S * rate) as u64));
+        let longest = lock(&self.desk).take_seconds();
+        let from = from.max(to.saturating_sub((longest * rate) as u64));
         let Some(stereo) = self.capture(rate, from, to) else {
             return self.say(LoopStatus::Missed { why: "busy".into() });
         };
@@ -312,19 +329,8 @@ impl Worker {
             lock(&self.desk).name_new_part(slot, &st.slot_bars);
         }
         let edits = lock(&self.desk).slot_edits(slot);
-        self.kept = Some(Kept {
-            slot,
-            mono,
-            stereo,
-            from,
-            end,
-            analysis,
-            first,
-            choices,
-            beats_per_bar: bpb,
-            generation,
-            edits,
-        });
+        self.kept =
+            Some(Kept { slot, stereo, from, end, analysis, first, choices, beats_per_bar: bpb, generation, edits });
         self.place_choice(rate, 0, false);
     }
 
@@ -361,7 +367,7 @@ impl Worker {
     fn place_choice(&mut self, rate: f32, i: usize, adjust: bool) {
         let Some(k) = &self.kept else { return };
         let c = k.choices[i];
-        let (start, len) = k.analysis.cut(&k.mono, rate, &c, k.end);
+        let (start, len) = k.analysis.cut(&mono(&k.stereo), rate, &c, k.end);
         self.place(rate, c, start, len, adjust);
     }
 

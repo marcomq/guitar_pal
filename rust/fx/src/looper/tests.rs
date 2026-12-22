@@ -44,7 +44,7 @@ fn a_capture_copies_the_ring_once_it_is_played() {
 #[test]
 fn done_on_the_grid_drops_the_quiet_bar_and_trim_keeps_the_original_audio() {
     let (mut l, mut c) = looper();
-    l.command(LoopCommand::Record { slot: 0, buffer: slot_buffer(RATE, 120.0, 4) }, &mut c);
+    l.command(LoopCommand::Record { slot: 0, buffer: slot_buffer(RATE, 120.0, 4, DEFAULT_TAKE_S) }, &mut c);
     run_in(&mut l, &mut c, 18 * BAR, 256, |frame| {
         if frame < (2 * BAR) as u64 {
             0.25
@@ -67,7 +67,7 @@ fn done_on_the_grid_drops_the_quiet_bar_and_trim_keeps_the_original_audio() {
     }));
 
     l.command(LoopCommand::TrimRecorded { slot: 0, start: 1, end: 2 }, &mut c);
-    l.command(LoopCommand::Export { slot: 0, into: slot_buffer(RATE, 120.0, 4) }, &mut c);
+    l.command(LoopCommand::Export { slot: 0, into: slot_buffer(RATE, 120.0, 4, DEFAULT_TAKE_S) }, &mut c);
     run_in(&mut l, &mut c, 2048, 256, |_| 0.0);
     assert_eq!(l.state().snapshot().slot_bars[0], 1);
     assert_eq!(c.exported.take().unwrap().1[0], 0.5);
@@ -137,7 +137,7 @@ fn looper() -> (Looper, Collect) {
 }
 
 fn buffer() -> Box<[f32]> {
-    slot_buffer(RATE, 120.0, 4)
+    slot_buffer(RATE, 120.0, 4, DEFAULT_TAKE_S)
 }
 
 /// Feeds `frames` of `input(frame)` one frame at a time, so every event carries its exact frame.
@@ -426,7 +426,10 @@ fn an_exported_loop_loads_back_and_plays_the_same() {
 
 fn record(l: &mut Looper, c: &mut Collect, slot: usize, bars: usize, input: fn(u64) -> f32) {
     let bar = l.clock.samples_per_bar() as usize;
-    l.command(LoopCommand::Record { slot, buffer: slot_buffer(RATE, l.clock.bpm, l.clock.beats_per_bar) }, c);
+    l.command(
+        LoopCommand::Record { slot, buffer: slot_buffer(RATE, l.clock.bpm, l.clock.beats_per_bar, DEFAULT_TAKE_S) },
+        c,
+    );
     let until_start = l.take.unwrap().start - l.now;
     run(l, c, until_start as usize + (bars - 1) * bar + 1, input);
     l.command(LoopCommand::Record { slot, buffer: buffer() }, c);
@@ -708,4 +711,22 @@ fn a_retake_by_count_in_can_be_undone_even_when_it_was_given_up() {
         l.command(LoopCommand::Play { slot: 0, switch: Switch::NextBar }, &mut c);
         assert_eq!(level(&mut l, &mut c), 0.25, "finished: {finish}");
     }
+}
+
+#[test]
+fn a_new_ring_waits_for_the_running_take_and_then_bounds_a_capture() {
+    let (mut l, mut c) = looper();
+    let old = l.ring_frames();
+    l.command(LoopCommand::Record { slot: 0, buffer: buffer() }, &mut c);
+    l.command(LoopCommand::Ring { buffer: ring_buffer(RATE, 60.0) }, &mut c);
+    run(&mut l, &mut c, 10, ramp);
+    assert_eq!(l.ring_frames(), old, "the take still needs it");
+    l.command(LoopCommand::Reset, &mut c);
+    run(&mut l, &mut c, 1, ramp);
+    assert_eq!(l.ring_frames(), ((60.0 + RING_MARGIN_S) * RATE) as u64);
+    let from = l.state().snapshot().frame;
+    l.command(LoopCommand::Capture { from, into: vec![0.0; 8].into() }, &mut c);
+    run(&mut l, &mut c, 5, ramp);
+    let want: Vec<f32> = (from..from + 4).flat_map(|f| [ramp(f); 2]).collect();
+    assert_eq!(c.captured.as_ref().map(|(f, pcm)| (*f, pcm.to_vec())), Some((from, want)));
 }

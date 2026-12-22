@@ -22,7 +22,7 @@ use features::{DECIMATE, Features, HOP, autocorr, chords_at, envelope, features,
 
 /// The shortest pass: one bar of 4/4 at 160 BPM.
 const MIN_PASS_S: f32 = 1.5;
-/// The longest pass: half of the longest take.
+/// The longest pass that is looked for.
 const MAX_PASS_S: f32 = 90.0;
 /// A multiple of the best lag counts as the period when it matches this well relative to the best.
 const MULTIPLE: f32 = 0.9;
@@ -39,6 +39,8 @@ const SNAP_BARS: f32 = 0.15;
 /// How far, in beats, a pass may be from whole bars of the take's beat.
 const ON_THE_BEAT: f32 = 0.25;
 const BAR_COUNTS: [u32; 7] = [1, 2, 4, 8, 16, 32, 64];
+/// A take without a beat has a power of two of bars, up to 2^11: 30 minutes of 2/4 at 137 BPM.
+const MAX_LENGTH_LOG2: u32 = 11;
 /// How far a pass may lie from where the one before puts it: after the first, whose guess is the mean length,
 /// a part of it; later, from the passes before.
 const ALIGN_DRIFT: f32 = 0.02;
@@ -399,9 +401,8 @@ fn by_length(rate: f32, start: usize, end: usize, s: &Search) -> Analysis {
     let len = end.saturating_sub(start);
     let seconds = len as f32 / rate;
     let bpm = |bars: u32| 60.0 * (bars * s.beats_per_bar) as f32 / seconds;
-    let bars = BAR_COUNTS
-        .iter()
-        .copied()
+    let bars = (0..=MAX_LENGTH_LOG2)
+        .map(|n| 1 << n)
         .max_by(|&a, &b| prior(bpm(a), s).total_cmp(&prior(bpm(b), s)).then(b.cmp(&a)))
         .unwrap_or(1);
     Analysis { start, end, choices: vec![Choice { len, bars, bpm: bpm(bars) }], passes: 1 }
@@ -496,6 +497,8 @@ mod tests {
         let a = analyse(&take, SR, take.len(), &once).unwrap();
         assert!((87..=88).contains(&a.best().bars) && (a.best().bpm - 120.0).abs() < 1.0, "{a:?}");
         let a = by_length(SR, 0, 180 * SR as usize, &Search::default());
+        assert!((80.0..160.0).contains(&a.best().bpm), "{a:?}");
+        let a = by_length(SR, 0, 1800 * SR as usize, &Search::default());
         assert!((80.0..160.0).contains(&a.best().bpm), "{a:?}");
     }
 

@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use guitar_pal::looper::{LoopAction, LoopStatus};
-use guitar_pal::{BackingCommand, Command, Export, Import, Params, Status};
+use guitar_pal::{BackingCommand, Command, Export, Import, Params, Status, TakeSettings};
 
 /// Samples at or above this count as clipped.
 const CLIP: f32 = 0.99;
@@ -357,7 +357,40 @@ fn a_part_longer_than_a_minute_is_recorded_whole() {
     assert!(rms(&run.left()[played.audio.len() + (4.0 * SR) as usize..]) > 0.005, "it plays");
 }
 
-/// Longer than a part can be recorded: it still loads, plays, exports and comes back when it is saved.
+/// `bars` chords in an order that does not repeat.
+fn wandering(bars: usize) -> Vec<&'static [f32]> {
+    let chords = [G, D, EM, C, AM, F];
+    let mut x = 7u32;
+    (0..bars)
+        .map(|_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            chords[(x >> 16) as usize % chords.len()]
+        })
+        .collect()
+}
+
+/// Longest recording: 10 minutes unless set, and of a longer take only its end.
+#[test]
+fn a_take_is_as_long_as_the_settings_allow() {
+    for (minutes, played_bars, want) in [(None, 100, 100..=100), (Some(1.0), 40, 20..=25)] {
+        let player = Player { bpm: 100.0, progression: wandering(played_bars), repeats: 1, ..Player::default() };
+        let played = player.play();
+        let (first, last) = (played.downbeats[0] as f32 / SR, *played.downbeats.last().unwrap() as f32 / SR);
+        let session = Session::start(Params::default(), 12.0);
+        if let Some(take_minutes) = minutes {
+            let settings = TakeSettings { take_minutes, ..TakeSettings::default() };
+            session.guitar.send(&Command::TakeSettings { settings }).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let run = session.run(&played.audio, &[take(first - 0.5), take(last + 0.1)], 60.0);
+        report(&format!("{played_bars} bars at 100 BPM, longest recording {minutes:?}"), &played, &run);
+        let (_, bars, bpm, _) = took(&run).expect("a loop");
+        assert!(want.contains(&bars), "{bars} bars");
+        assert!((bpm - 100.0).abs() < 0.5, "{bpm}");
+    }
+}
+
+/// A whole song as one loop: it loads, plays, exports and comes back when it is saved.
 #[test]
 fn an_imported_song_becomes_one_loop_that_is_saved_again() {
     let session = Session::start(Params::default(), 3.0);

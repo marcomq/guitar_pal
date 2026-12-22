@@ -51,6 +51,12 @@ func setup(guitar: Node, settings: Dictionary) -> void:
 	Ui.row_label(bpm_row, "Fallback tempo").size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_spin(bpm_row, "bpm", 40, 240)
 
+	var length_row := HBoxContainer.new()
+	box.add_child(length_row)
+	Ui.row_label(length_row, "Longest recording").size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_spin(length_row, "take_minutes", 1, 30, "min")
+	Ui.label(box, "Uses 23 MB of memory per minute. Of a longer take, only the end is kept.", 20)
+
 	_build_pedal(box)
 	if _guitar.has_voice():
 		_build_voice(box)
@@ -136,11 +142,11 @@ func _check(parent: Node, key: String, text: String) -> void:
 	_controls[key] = c
 
 
-func _spin(parent: Node, key: String, lo: float, hi: float) -> void:
+func _spin(parent: Node, key: String, lo: float, hi: float, unit := "BPM") -> void:
 	var s := SpinBox.new()
 	s.min_value = lo
 	s.max_value = hi
-	s.suffix = "BPM"
+	s.suffix = unit
 	s.custom_minimum_size = Vector2(170, Ui.CONTROL_HEIGHT)
 	s.value_changed.connect(func(v: float) -> void: changed.emit(key, v))
 	parent.add_child(s)

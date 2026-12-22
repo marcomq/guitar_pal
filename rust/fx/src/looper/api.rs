@@ -100,6 +100,11 @@ pub enum LoopCommand {
         bars: u32,
     },
     Metronome(bool),
+    /// Another ring, from `ring_buffer`: it bounds the length of a take. What the old one holds is gone; it stays
+    /// until a running take or capture is through.
+    Ring {
+        buffer: Box<[f32]>,
+    },
     /// Stops at once and empties every slot.
     Reset,
     /// Copies the ring from frame `from` (`LoopSnapshot::frame`) into `into`, stereo, and hands it to

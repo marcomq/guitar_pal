@@ -159,7 +159,7 @@ func _put(key: String, value: Variant) -> void:
 ## Hands the settings to the engine.
 func _apply_settings() -> void:
 	var take := {}
-	for key in ["quantize", "repeats", "beats_per_bar", "min_bpm", "max_bpm", "fallback", "bpm"]:
+	for key in ["quantize", "repeats", "beats_per_bar", "min_bpm", "max_bpm", "fallback", "bpm", "take_minutes"]:
 		take[key] = _settings[key]
 	guitar.take_settings(take)
 	guitar.set_knob("monitor", 1.0 if _settings.monitor else 0.0)
