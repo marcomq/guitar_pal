@@ -16,6 +16,7 @@ class FakeGuitar extends Node:
 	signal imported(song: Dictionary, error: String)
 	var calls := []
 	var problem := ""
+	var remote := ""
 
 	func part_names() -> PackedStringArray: return ["Intro", "Verse", "Chorus", "Bridge", "Solo"]
 	func has_voice() -> bool: return true
@@ -25,7 +26,10 @@ class FakeGuitar extends Node:
 	func save_song(_dir: String, _name: String) -> String: return "disk full"
 	func backing_stop() -> void: pass
 	func remote_init(_dir: String) -> String: return ""
-	func remote_status() -> String: return ""
+	func remote_status() -> String: return remote
+	func remote_action(action: String, _arg: String, value: int) -> String:
+		calls.append([action, value])
+		return ""
 	func retake(slot: int) -> void: calls.append(["retake", slot])
 	func undo() -> void: calls.append(["undo"])
 	func take() -> void: calls.append(["take"])
@@ -56,6 +60,7 @@ func _run() -> void:
 	await _song_menu()
 	await _songs_menu()
 	await _other_dialogs()
+	await _mac_found()
 	await _looper_buttons()
 	_copying()
 	await _failed_saves()
@@ -163,6 +168,48 @@ func _other_dialogs() -> void:
 	_guitar.calls.clear()
 	_button(trim, "Apply and play").pressed.emit()
 	_check(_guitar.calls == [["trim", 2, 0, 4]], "Apply and play trims: %s" % [_guitar.calls])
+
+
+## Connected in the background: one question, not during a take, and none after "Not now".
+func _mac_found() -> void:
+	var badge := Button.new()
+	var remote: AcceptDialog = preload("res://remote.gd").new()
+	root.add_child(remote)
+	remote.setup(_guitar, badge)
+	var poll := func(connected: bool, shared := false) -> void:
+		_guitar.remote = JSON.stringify({"connection": "", "invitation": "", "message": "", "connected": connected,
+			"shared": shared, "host": false, "live": false, "status": {"error": "", "playing": null, "daw": null}})
+		remote._process(1.0)
+	poll.call(false)
+	_check(remote.question == null and badge.text == "DAW", "no Mac, no question")
+	remote.busy = func() -> bool: return true
+	poll.call(true)
+	_check(remote.question == null and badge.text == "DAW ●", "no question during a take")
+	remote.busy = func() -> bool: return false
+	poll.call(true)
+	for frame in 3:
+		await process_frame
+	var place := Rect2i(remote.question.position, remote.question.size)
+	_check(remote.question.visible and Rect2i(Vector2i.ZERO, SCREEN).encloses(place), "Mac found fits: %s" % place)
+	poll.call(false)
+	await process_frame
+	_check(not is_instance_valid(remote.question), "the question goes with the connection")
+	poll.call(true)
+	_guitar.calls.clear()
+	_button(remote.question, "Not now").pressed.emit()
+	await process_frame
+	poll.call(true)
+	_check(not is_instance_valid(remote.question) and _guitar.calls.is_empty(), "Not now asks no more")
+	remote.asked = false
+	poll.call(true)
+	_button(remote.question, "Yes").pressed.emit()
+	_check(_guitar.calls == [["share", 1]], "Yes shares: %s" % [_guitar.calls])
+	await process_frame
+	poll.call(true, true)
+	_check(badge.text == "MAC", "shared shows MAC")
+	_guitar.remote = ""
+	remote.free()
+	badge.free()
 
 
 func _one_key_at_a_time(settings: AcceptDialog) -> void:

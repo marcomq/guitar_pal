@@ -116,13 +116,17 @@ func _process(delta: float) -> void:
 	if _session_in >= 0.0:
 		_session_in -= delta
 		if _session_in < 0.0:
-			if _take != "" or _song.is_loading() or _loop.get("recording", -1) >= 0:
+			if _is_busy():
 				_session_in = 1.0
 			else:
 				_save_session()
 	_parts.refresh(_loop, _slot_names, _blink)
 	_show_buttons()
 	_fit_pedal()
+
+
+func _is_busy() -> bool:
+	return _take != "" or _song.is_loading() or _loop.get("recording", -1) >= 0
 
 
 func _on_permission_result(permission: String, granted: bool) -> void:
@@ -288,6 +292,7 @@ func _build_header(parent: Node, remote: Window) -> void:
 	var badge := _header_button(head, "DAW", 20, "Looper & Ableton", Ui.PEDAL.darkened(0.35), func() -> void:
 		remote.popup_centered_clamped(Vector2i(640, 1050), 0.96))
 	remote.setup(guitar, badge)
+	remote.busy = _is_busy
 	_header_button(head, "⚙", 32, "Settings", Color(0.15, 0.2, 0.2), _settings_menu.open)
 
 

@@ -51,6 +51,7 @@ build_desktop() {
             ditto -c -k --keepParent "$app" build/guitar_pal-macos-arm64.zip ;;
         linux)
             (cd godot && "$GODOT" --headless --export-release Linux)
+            strip --strip-debug "build/linux/$file"
             tar -czf build/guitar_pal-linux-x86_64.tar.gz -C build/linux guitar_pal.x86_64 "$file" ;;
         windows)
             (cd godot && "$GODOT" --headless --export-release Windows)

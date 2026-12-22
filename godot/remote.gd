@@ -25,6 +25,10 @@ var invitation := ""
 var elapsed := 0.0
 var submitted_invitation := ""
 var badge: Button
+## Whether a take or a loading song must not be disturbed by a question.
+var busy := func() -> bool: return false
+var question: ConfirmationDialog
+var asked := false
 signal transfer_status(text: String)
 
 
@@ -163,6 +167,38 @@ func _forget() -> void:
 	confirm.popup_centered()
 
 
+## Once per start, as soon as the Mac is found: play there? Waits until nothing else needs the screen.
+func _offer_share(view: Dictionary) -> void:
+	if not view.connected:
+		if is_instance_valid(question):
+			question.queue_free()
+			question = null
+			asked = false
+		return
+	if asked:
+		return
+	if view.shared or visible:
+		asked = true
+		return
+	var windows := get_parent().find_children("*", "Window", true, false)
+	if busy.call() or windows.any(func(w: Window) -> bool: return w.visible):
+		return
+	asked = true
+	var dialog := ConfirmationDialog.new()
+	question = dialog
+	dialog.title = "Mac found"
+	dialog.dialog_text = "Record here and play on the Mac?\nThis device is then muted."
+	dialog.ok_button_text = "Yes"
+	dialog.cancel_button_text = "Not now"
+	dialog.confirmed.connect(func(): _act("share", "", 1))
+	dialog.visibility_changed.connect(func():
+		if not dialog.visible:
+			dialog.queue_free())
+	# Next to this dialog, not in it: a child of a hidden window doesn't show.
+	add_sibling(dialog)
+	dialog.popup_centered_clamped(Vector2i(600, 260), 0.95)
+
+
 func _act(action: String, arg := "", value := 0) -> void:
 	feedback.text = guitar.remote_action(action, arg, value)
 
@@ -298,7 +334,11 @@ func _process(delta: float) -> void:
 	transfer_status.emit(view.message if view.shared else "")
 	share.set_pressed_no_signal(view.shared)
 	live.set_pressed_no_signal(view.live)
-	badge.text = "MAC" if view.shared and view.connected else ("OFFLINE" if view.shared else "DAW")
+	if view.shared:
+		badge.text = "MAC" if view.connected else "OFFLINE"
+	else:
+		badge.text = "DAW ●" if view.connected else "DAW"
+	_offer_share(view)
 	if view.connected and not submitted_invitation.is_empty():
 		if code.text.strip_edges() == submitted_invitation:
 			code.clear()

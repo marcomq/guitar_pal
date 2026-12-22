@@ -39,7 +39,8 @@ The adjacent **Stop** controls the Mac looper independently of Live.
 Stopping Ableton leaves loop transfers running.
 
 If Wi-Fi drops, the Mac can keep playing transferred parts. New recordings stay on the phone.
-Turn off shared playback to hear them locally. The phone reconnects to its saved address.
+Turn off shared playback to hear them locally. The phone reconnects to its saved address, also when the app starts, unless you chose **Disconnect**. Once the Mac
+is found, the phone asks whether to record here and play on the Mac. **DAW ●** means connected.
 Pair again after an address change. **Disconnect** ends the current connection and stops hosting
 on the Mac. **Forget paired device** deletes the local pairing and device keys. To revoke access
 on the Mac, use **Forget paired device** there.
