@@ -110,6 +110,7 @@ the Mac's bar phase between takes using status replies. This is approximate Wi-F
 ./build.sh test-ui   # the screens only: dialogs fit a phone, buttons work (seconds, needs Godot)
 ./build.sh demo      # renders build/demo-*.wav from synthetic chords, to listen to
 ./build.sh godot     # macOS: builds the extension and starts the app
+./build.sh desktop   # packs the app for this computer in build/: macOS arm64, Linux or Windows x86_64 (Git Bash)
 ./build.sh install   # Android arm64: builds the APK and installs it over adb
 ./build.sh log       # Android logcat of the app
 ```
@@ -117,7 +118,19 @@ the Mac's bar phase between takes using status replies. This is approximate Wi-F
 Own recordings: `cd rust && cargo run --release -p fx --example render -- in.wav out.wav --reverb_mix 0.4 --room 0.7`
 (knobs: `fx::params::KNOBS`).
 
-Needs Godot 4.7, and for Android cargo-ndk and the NDK (`ANDROID_NDK_HOME`).
+Needs Godot 4.7, its export templates for `desktop` and `install`, and for Android cargo-ndk and the NDK
+(`ANDROID_NDK_HOME`). Linux also needs `libasound2-dev`.
+
+### Releases
+
+The GitHub workflow **Release** builds the Android, Linux, Windows and macOS apps. Started by hand, it keeps them
+as artifacts of the run; a tag `v<version>` that matches `rust/Cargo.toml` publishes them as a release. It also
+checks that the extension compiles for iOS; there is no iOS app yet. The APK is signed with the repository secrets
+`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_ALIAS` and `ANDROID_KEYSTORE_PASSWORD`.
+
+The macOS app is not notarized. After unpacking a download, run
+`xattr -dr com.apple.quarantine "Guitar Pal.app"` once. On Linux and Windows, keep the library next to the program.
+Hosting a paired phone and Ableton Live control work only on macOS.
 
 ## Feedback guard
 
