@@ -54,10 +54,8 @@ var _songs_menu := preload("res://songs_menu.gd").new()
 var _settings_menu := preload("res://settings_menu.gd").new()
 var _exporter := preload("res://exporter.gd").new()
 var _importer := preload("res://importer.gd").new()
-var _backing := preload("res://backing_bar.gd").new()
 var _pedal := preload("res://pedal.gd").new()
 var _effects := preload("res://effects.gd").new()
-var _actions: HBoxContainer
 var _rename_button: Button
 var _undo_button: Button
 var _retake_button: Button
@@ -185,9 +183,6 @@ func _build_ui() -> void:
 	var remote := preload("res://remote.gd").new()
 	add_child(remote)
 	_build_header(body, remote)
-	_backing.setup(guitar)
-	_backing.started.connect(_stop_loops)
-	body.add_child(_backing)
 	_build_looper(body)
 	_build_transfer_status(body, remote)
 	_build_effects(body)
@@ -227,13 +222,10 @@ func _build_menus() -> void:
 	add_child(_songs_menu)
 
 	_songs_menu.import_requested.connect(_importer.choose)
-	_songs_menu.play_along_requested.connect(_importer.reopen)
 
 	_importer.setup(guitar, _library, _settings)
 	_importer.message.connect(func(text: String) -> void: _msg.text = text)
-	_importer.opening.connect(_backing.close)
-	_importer.opened.connect(_backing.open)
-	_importer.parts_saved.connect(_open)
+	_importer.saved.connect(_open)
 	_importer.listening.connect(_stop_loops)
 	add_child(_importer)
 
@@ -351,22 +343,17 @@ func _build_looper(parent: Node) -> void:
 	box.add_child(_parts)
 	_parts.selected.connect(_on_part_released)
 	var edit_row := Ui.row(box)
-	_rename_button = Ui.big(edit_row, "Rename part", Ui.PEDAL.darkened(0.35), func() -> void:
+	_rename_button = Ui.big(edit_row, "Rename", Ui.PEDAL.darkened(0.35), func() -> void:
 		var current: int = _loop.get("playing", -1)
 		if current < 0 and not _song.order.is_empty():
 			current = _song.order.back()
 		if current >= 0:
 			_open_part_menu(current))
+	_retake_button = Ui.big(edit_row, "↻ Retake", Ui.PEDAL.darkened(0.35), func() -> void: _retake(_loop.get("playing", -1)))
+	_delete_button = Ui.big(edit_row, "✕ Delete", Ui.PEDAL.darkened(0.35), func() -> void: _delete(_loop.get("playing", -1)))
 	_undo_button = Ui.big(edit_row, "↶ Undo", Ui.PEDAL.darkened(0.35), func() -> void: guitar.undo())
-	for b in [_rename_button, _undo_button]:
+	for b in [_rename_button, _retake_button, _delete_button, _undo_button]:
 		b.custom_minimum_size.y = 68
-
-	_actions = Ui.row(box)
-	_actions.visible = false
-	_retake_button = Ui.big(_actions, "", Ui.PEDAL.darkened(0.35), func() -> void: _retake(_loop.get("playing", -1)))
-	_delete_button = Ui.big(_actions, "", Ui.PEDAL.darkened(0.35), func() -> void: _delete(_loop.get("playing", -1)))
-	for b in [_retake_button, _delete_button]:
-		b.custom_minimum_size = Vector2(0, 76)
 
 	var main := Ui.row(box)
 	_rec = Ui.big(main, "● Record", Ui.ALARM.darkened(0.2), _record)
@@ -378,7 +365,7 @@ func _build_looper(parent: Node) -> void:
 	var song_row := Ui.row(box)
 	_song_label = Ui.label(song_row, "", 20)
 	_song_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	Ui.button(song_row, "Songs", func() -> void: _songs_menu.open(_song.name, _song.order.is_empty(), _library.names(), _importer.names()))
+	Ui.button(song_row, "Songs", func() -> void: _songs_menu.open(_song.name, _song.order.is_empty(), _library.names()))
 	Ui.button(song_row, "Order ✎", func() -> void: _song_menu.open(_settings.endless))
 	_show_song()
 
@@ -521,8 +508,13 @@ func _stop_loops() -> void:
 		guitar.loop_command("stop", "")
 
 
+## A part that fades out still sounds: Stop then ends it sooner.
+func _sounds() -> bool:
+	return _loop.get("playing", -1) >= 0 or _loop.get("fading", false)
+
+
 func _play_or_stop() -> void:
-	if _loop.get("playing", -1) >= 0:
+	if _sounds():
 		guitar.loop_command("stop", "")
 	else:
 		_play_song()
@@ -534,10 +526,7 @@ func _on_pedal(action: String) -> void:
 			if not _rec.disabled:
 				_record()
 		"pedal_play":
-			if _backing.is_playing():
-				_backing.stop()
-			else:
-				_play_or_stop()
+			_play_or_stop()
 		"pedal_next":
 			_play_next()
 
@@ -588,14 +577,12 @@ func _show_buttons() -> void:
 	var playing: bool = _loop.get("playing", -1) >= 0
 	_rename_button.visible = (playing or not _song.order.is_empty()) and _take == ""
 	_undo_button.visible = _loop.get("undo", -1) >= 0 and _take == ""
-	_actions.visible = playing and _take == ""
-	if _actions.visible:
-		var name := _name(_loop.get("playing", -1))
-		_retake_button.text = "↻ %s again" % name
-		_delete_button.text = "✕ Delete %s" % name
-	_song_button.disabled = not playing and _song.entries().is_empty()
-	_song_button.text = "■ Stop" if playing else "▶ Song"
-	Ui.paint(_song_button, Color(0.2, 0.22, 0.22) if playing else Ui.PEDAL.lightened(0.25))
+	for b in [_retake_button, _delete_button]:
+		b.visible = playing and _take == ""
+	var sounds := _sounds()
+	_song_button.disabled = not sounds and _song.entries().is_empty()
+	_song_button.text = "■ Stop" if sounds else "▶ Song"
+	Ui.paint(_song_button, Color(0.2, 0.22, 0.22) if sounds else Ui.PEDAL.lightened(0.25))
 
 
 func _on_take_event(kind: String, slot: int, bars: int, bpm: float, passes: int, choices: PackedInt32Array,
@@ -635,10 +622,10 @@ func _on_take_event(kind: String, slot: int, bars: int, bpm: float, passes: int,
 			_msg.text = reasons.get(why, why)
 
 
-## Through the loudspeaker, the song to play along with would be in the recording.
+## Through the loudspeaker, the preview of a song being imported would be in the recording.
 func _quiet_for_take() -> void:
 	if guitar.get_knob("speaker") > 0.5:
-		_backing.stop()
+		guitar.backing_stop()
 
 
 func _show_choices(choices: PackedInt32Array, start: int, bars: int, available: int, grid: bool) -> void:
@@ -682,7 +669,7 @@ func _on_loop_event(kind: String, slot: int, bars: int, why: String) -> void:
 				_msg.text = _opened
 			_show_song()
 		"playing":
-			_backing.stop()
+			guitar.backing_stop()
 		"queued":
 			_msg.text = "%s comes at the loop end" % _name(slot)
 		"stopped":
@@ -737,11 +724,7 @@ func _on_started(mic: String, sample_rate: int, bluetooth: bool) -> void:
 	_show_song()
 	if _library.restore_session():
 		_on_song_loading()
-	# The audio was opened again: the song to play along with has to go in again too.
-	if _backing.visible:
-		_importer.reopen(_backing.song_name)
-	else:
-		_importer.on_audio_restarted()
+	_importer.on_audio_restarted()
 
 
 ## The flower takes the colour of the part playing (red while recording, its rim pulsing on the beat).

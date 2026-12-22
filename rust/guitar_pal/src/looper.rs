@@ -15,7 +15,7 @@ mod tests;
 
 use std::sync::Arc;
 
-use fx::looper::{LoopCommand, LoopState, MAX_FADE_S, SLOTS, SONG_PARTS, Switch, slot_buffer};
+use fx::looper::{LoopCommand, LoopState, MAX_FADE_S, SLOTS, SONG_PARTS, Switch, export_buffer, slot_buffer};
 
 use crate::take::Job;
 
@@ -30,7 +30,7 @@ pub use status::{LoopAction, LoopStatus};
 const COMMANDS: usize = 32;
 /// Events and returned buffers: room for more than the commands can cause between two looks.
 const EVENTS: usize = 256;
-/// The most a command may reach back: speech takes 1-2 s, far less than the ring's 30 s.
+/// The most a command may reach back: speech takes 1-2 s, far less than what the ring holds.
 const MAX_LATE_MS: u32 = 4000;
 
 /// Where `Command::Loop` goes: names to slots, allocation, the queue to the audio thread.
@@ -53,8 +53,9 @@ pub struct Desk {
     /// Counts `LoopAction::Reset`s: a take begun before one belongs to parts that are gone.
     generation: u64,
     slot_edits: [u64; SLOTS],
-    /// The part deleted last and its name, for `undo`: another part may take the name meanwhile.
-    deleted: Option<(usize, String)>,
+    /// The name each slot's loop had before it was deleted or replaced, for `undo`: another part may take the
+    /// name meanwhile.
+    deleted: [Option<String>; SLOTS],
 }
 
 impl Desk {
@@ -78,7 +79,7 @@ impl Desk {
             jobs: None,
             generation: 0,
             slot_edits: [0; SLOTS],
-            deleted: None,
+            deleted: Default::default(),
         };
         let audio = LoopAudio {
             commands: commands_rx,
@@ -150,10 +151,11 @@ impl Desk {
     }
 
     /// Plays `parts` (slot, times) in turn, over and over: from the start, or `endless` without a leading intro.
+    /// An error for more than `SONG_PARTS`.
     pub fn song(&mut self, parts: &[(usize, u32)], endless: bool) -> Result<(), String> {
-        let len = parts.len().min(SONG_PARTS);
+        let len = parts.len();
         let mut song = [(0, 0); SONG_PARTS];
-        song[..len].copy_from_slice(&parts[..len]);
+        song.get_mut(..len).ok_or(format!("a song holds {SONG_PARTS} parts, not {len}"))?.copy_from_slice(parts);
         let intro =
             |&(s, _): &(usize, u32)| self.slots.names.get(s).is_some_and(|n| n.to_lowercase().starts_with("intro"));
         let again = if endless { song[..len].iter().position(|p| !intro(p)).unwrap_or(0) } else { 0 };
@@ -236,7 +238,7 @@ impl Desk {
         let slot = st.undo.ok_or("nothing to undo")?;
         self.send(LoopCommand::Undo { slot }, 0)?;
         if st.slot_bars[slot] == 0
-            && let Some((_, name)) = self.deleted.take_if(|d| d.0 == slot)
+            && let Some(name) = self.deleted[slot].take()
         {
             self.name_part(slot, &name, &st.slot_bars)?;
         }
@@ -247,7 +249,8 @@ impl Desk {
     pub fn export(&mut self, slot: usize) -> Result<(), String> {
         let Some((rate, state)) = &self.attached else { return Err("the looper is not running".into()) };
         let st = state.snapshot();
-        self.send(LoopCommand::Export { slot, into: slot_buffer(*rate, st.bpm, st.beats_per_bar) }, 0)
+        let bars = st.slot_bars.get(slot).copied().unwrap_or(0);
+        self.send(LoopCommand::Export { slot, into: export_buffer(*rate, st.bpm, st.beats_per_bar, bars) }, 0)
     }
 
     pub fn take_export(&mut self) -> Option<Exported> {
@@ -306,9 +309,11 @@ impl Desk {
             self.generation += 1;
         }
         if let Some(slot) = held {
-            self.deleted = Some((slot, self.slots.names[slot].clone()));
-        } else if reset || loaded && edit == self.deleted.as_ref().map(|d| d.0) {
-            self.deleted = None;
+            self.deleted[slot] = Some(self.slots.names[slot].clone());
+        } else if reset {
+            self.deleted = Default::default();
+        } else if loaded && let Some(name) = edit.and_then(|slot| self.deleted.get_mut(slot)) {
+            *name = None;
         }
         if let Some(edits) = edit.and_then(|slot| self.slot_edits.get_mut(slot)) {
             *edits += 1;

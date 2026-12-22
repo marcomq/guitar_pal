@@ -1,6 +1,6 @@
 extends ConfirmationDialog
 ## What was found in a song before it is imported: its sections, to listen to, rename or join. Then the choice:
-## one song to play along with, or parts for the looper.
+## the whole song as a single loop, or a loop for every different part.
 
 const Ui = preload("res://ui.gd")
 const Parts = preload("res://parts.gd")
@@ -19,7 +19,7 @@ var _menu := PopupMenu.new()
 ## The section the menu is open for.
 var _at := -1
 
-signal one_song(name: String, song: Dictionary)
+signal one_song(name: String)
 signal as_parts(name: String)
 signal given_up
 signal listening
@@ -29,26 +29,26 @@ func setup(guitar: Node) -> void:
 	_guitar = guitar
 	title = "Import song"
 	ok_button_text = "As one song"
-	_parts_button = add_button("As parts", true)
+	_parts_button = add_button("As parts", true, "parts")
 	# Three buttons in a row have to fit a phone.
 	add_theme_constant_override("buttons_min_width", 180)
 	var box := Ui.column(self, 12)
 	_edit = LineEdit.new()
 	_edit.placeholder_text = "Song name"
 	box.add_child(_edit)
-	_found = Ui.label(box, "", 20)
+	_found = Ui.dialog_label(box, "", 20)
 	var scroll := ScrollContainer.new()
 	scroll.custom_minimum_size = Vector2(0, 520)
 	box.add_child(scroll)
 	_list = Ui.column(scroll, 8)
 	_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	Ui.label(box, "As one song: stays whole, to play along with. As parts: every different section becomes a loop.", 20)
-	_problem = Ui.label(box, "", 20)
+	Ui.dialog_label(box, "As one song: a single loop with everything in it. As parts: every different section becomes a loop.", 20)
+	_problem = Ui.dialog_label(box, "", 20)
 	_problem.add_theme_color_override("font_color", Ui.GOLD)
 	_menu.hide_on_checkable_item_selection = false
 	_menu.id_pressed.connect(_on_menu)
 	add_child(_menu)
-	confirmed.connect(func() -> void: one_song.emit(song_name(), _song))
+	confirmed.connect(func() -> void: one_song.emit(song_name()))
 	custom_action.connect(func(_action: String) -> void:
 		hide()
 		as_parts.emit(song_name()))
@@ -79,7 +79,7 @@ func _refresh() -> void:
 	if _song.bpm > 0.0:
 		_found.text = "%s, %d BPM. The names are guesses: tap a section to change it." % [length, roundi(_song.bpm)]
 	else:
-		_found.text = "%s. No beat was found, so there are no sections." % length
+		_found.text = "%s. No beat was found: it can only become a single loop." % length
 	for c in _list.get_children():
 		c.queue_free()
 	var names := []
@@ -162,6 +162,22 @@ func _join(k: int) -> void:
 	section.bars += next.bars
 	section.group = _new_group()
 	_song.sections.remove_at(k + 1)
+	section.name = _own_name(k)
+
+
+## The name of the `k`th section, numbered when another has it: sections of one name become one loop.
+func _own_name(k: int) -> String:
+	var others := []
+	for i in _song.sections.size():
+		if i != k:
+			others.append(_song.sections[i].name)
+	var name: String = _song.sections[k].name
+	var base := name.rstrip("0123456789").strip_edges()
+	var n := 2
+	while name in others:
+		name = "%s %d" % [base, n]
+		n += 1
+	return name
 
 
 func _new_group() -> int:

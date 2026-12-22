@@ -29,7 +29,7 @@ The phone keeps the original part. The Mac receives clean stereo audio, includin
 and applies its own effects. If the matching slot is occupied, the Mac uses a free slot.
 If the Mac is full or the existing parts use a different tempo or meter, the phone keeps the take.
 To retry, select the phone slot under **Shared looper** and tap **Send**.
-Use **Rename part** for the current part or hold any part to rename it. Renames made on the
+Use **Rename** for the current part or hold any part to rename it. Renames made on the
 phone in shared mode also update its transferred copy on the Mac. Recording a part again or trimming it
 updates the same copy. Deleting the part on the phone removes its matching copy from the open Mac session.
 Tap a part on the phone to play it on the Mac. Guitar Pal sends the part again if the Mac
@@ -107,6 +107,7 @@ the Mac's bar phase between takes using status replies. This is approximate Wi-F
 
 ```sh
 ./build.sh test      # all tests; `cd rust && cargo test -p fx` for the DSP only (seconds)
+./build.sh test-ui   # the screens only: dialogs fit a phone, buttons work (seconds, needs Godot)
 ./build.sh demo      # renders build/demo-*.wav from synthetic chords, to listen to
 ./build.sh godot     # macOS: builds the extension and starts the app
 ./build.sh install   # Android arm64: builds the APK and installs it over adb
@@ -161,7 +162,7 @@ bar of the latest take. **Apply and play** auditions the new range, and the sugg
 trim returns the newer version. It is forgotten when another song is opened or the app is closed.
 Hold a part to set its volume or to export it as WAV; **Songs** exports the whole song in its order.
 **Fade out on Stop** in the settings lets a loop fade away instead of stopping at once.
-The looper keeps 60 seconds of clean stereo input in a ring. Loop seams crossfade over 5 ms.
+A part can be recorded for up to 3 minutes or 128 bars. The looper keeps the clean stereo input in a ring. Loop seams crossfade over 5 ms.
 The Sync control compensates for monitoring latency. In standalone speaker mode, recording over
 a playing loop is restricted to avoid recording the speaker again.
 
@@ -188,19 +189,21 @@ Bluetooth pedals and page turners act as keyboards. By default Page Down records
 Page Up plays and stops the song, and → plays the next part. The settings change the keys.
 Tested with simulated key presses, not yet with a real pedal.
 
-### Play along with a song
+### Import a song
 
 **Songs → Import a song** opens a WAV or MP3 file of up to 12 minutes, finds its beat and its sections and
 shows them before anything is saved. The names (verse, chorus, bridge, ...) are guesses: ▶ plays a section,
-a tap renames it, renames all that sound like it, or joins it with the next.
+a tap renames it, renames all that sound like it, or joins it with the next. The song becomes loops, shown
+and used like recorded parts:
 
-- **As one song** keeps the file whole. Tap a section to go there on the next bar line, or repeat it. It plays
-  beside the effects, not through them, and never into a take, unless the microphone hears it.
-- **As parts** makes a loop of every different section and an arrangement of their order. Up to eight parts of
-  at most 32 bars or 60 seconds; the dialog says why when a song doesn't fit.
+- **As one song** makes a single loop of everything.
+- **As parts** makes a loop of every different section and an arrangement of their order, up to eight parts
+  of any length. When there are more, neighbouring sections that come only once are joined; the dialog says
+  why when a song still doesn't fit.
 
 The song needs a steady beat, in the meter chosen in the settings. The detection has been measured with
-synthetic songs only. When a voice is louder than the band, verses may not be recognised as the same part.
+synthetic songs and one real recording. When a voice is louder than the band, verses may not be recognised as
+the same part.
 
 ## Voice
 

@@ -22,8 +22,8 @@ use features::{DECIMATE, Features, HOP, autocorr, chords_at, envelope, features,
 
 /// The shortest pass: one bar of 4/4 at 160 BPM.
 const MIN_PASS_S: f32 = 1.5;
-/// The longest pass: 16 bars of 4/4 at 80 BPM.
-const MAX_PASS_S: f32 = 48.0;
+/// The longest pass: half of the longest take.
+const MAX_PASS_S: f32 = 90.0;
 /// A multiple of the best lag counts as the period when it matches this well relative to the best.
 const MULTIPLE: f32 = 0.9;
 /// And its chords match this well relative to those of the best lag.
@@ -38,7 +38,7 @@ const FIRST_STRUM: f32 = 0.15;
 const SNAP_BARS: f32 = 0.15;
 /// How far, in beats, a pass may be from whole bars of the take's beat.
 const ON_THE_BEAT: f32 = 0.25;
-const BAR_COUNTS: [u32; 5] = [1, 2, 4, 8, 16];
+const BAR_COUNTS: [u32; 7] = [1, 2, 4, 8, 16, 32, 64];
 /// How far a pass may lie from where the one before puts it: after the first, whose guess is the mean length,
 /// a part of it; later, from the passes before.
 const ALIGN_DRIFT: f32 = 0.02;
@@ -390,7 +390,7 @@ fn end_of_playing(f: &Features, first: usize, start: usize, end: usize, beat: f3
     if end as f32 - last_sound <= beat * f.hop * 1.25 {
         return end;
     }
-    let beats = ((last_sound - start as f32) / (bar_len / s.beats_per_bar as f32)).ceil();
+    let beats = ((last_sound - start as f32) / (bar_len / s.beats_per_bar as f32)).floor() + 1.0;
     (start + (beats * bar_len / s.beats_per_bar as f32).round() as usize).min(end)
 }
 
@@ -484,5 +484,37 @@ mod tests {
         assert_eq!(c.bars, 2, "{a:?}");
         assert!((c.bpm - 120.0).abs() < 1.0, "{a:?}");
         assert!(a.passes >= 3, "{a:?}");
+    }
+
+    /// Three minutes: longer than a tempo guessed from 16 bars could be.
+    #[test]
+    fn a_long_take_is_cut_like_a_short_one() {
+        let take = click_track(120.0, 350, 8, 0.5);
+        let a = analyse(&take, SR, take.len(), &Search::default()).unwrap();
+        assert_eq!(a.best().bars, 2, "{a:?}");
+        let once = Search { repeats: false, ..Search::default() };
+        let a = analyse(&take, SR, take.len(), &once).unwrap();
+        assert!((87..=88).contains(&a.best().bars) && (a.best().bpm - 120.0).abs() < 1.0, "{a:?}");
+        let a = by_length(SR, 0, 180 * SR as usize, &Search::default());
+        assert!((80.0..160.0).contains(&a.best().bpm), "{a:?}");
+    }
+
+    /// The last strum heard exactly on a beat: that beat is played too.
+    #[test]
+    fn a_final_strum_on_a_beat_owns_it() {
+        let (last, beat) = (160, 40.0);
+        let hop = sample_of(1.0);
+        let mut energy = vec![1.0; last + 1];
+        energy.resize(400, 0.0);
+        let f = Features {
+            flux: vec![0.0; 400],
+            chroma: Vec::new(),
+            energy,
+            envelope: Vec::new(),
+            hop,
+            hops_per_min: 60.0 * SR / hop,
+        };
+        let end = end_of_playing(&f, 0, 0, sample_of(399.0) as usize, beat, 4.0 * beat * hop, &Search::default());
+        assert_eq!(end, sample_of(last as f32 + beat) as usize);
     }
 }

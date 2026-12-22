@@ -304,6 +304,98 @@ fn a_part_and_the_song_are_exported_while_the_part_plays() {
 }
 
 #[test]
+fn an_imported_song_becomes_parts_that_play() {
+    let session = Session::start(Params::default(), 3.0);
+    let dir = std::env::temp_dir().join(format!("guitar_pal_parts_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("song.wav");
+    let song = Player { repeats: 3, level: 0.3, jitter_s: 0.0, ..Player::default() }.play();
+    let stereo: Vec<f32> = song.audio.iter().flat_map(|&s| [s, s]).collect();
+    guitar_pal::song::write_wav(&path, SR as u32, &stereo).unwrap();
+    let mut import = Import::open(&path, SR as u32, 4).unwrap();
+    let line = |bar: usize| song.downbeats[bar] as f64 / SR as f64;
+    let section = |name: &str, from: usize, to: usize| {
+        let (name, bars) = (name.to_string(), (to - from) as u32);
+        guitar_pal::import::Part { name, group: from, start_s: line(from), end_s: line(to), bars }
+    };
+    import.sheet.sections = vec![section("Verse", 0, 4), section("Bridge", 4, 6), section("Verse", 6, 10)];
+    assert_eq!(import.write_parts(&dir, "Mine").unwrap(), [(0, 1), (1, 1), (0, 1)]);
+
+    session.guitar.load_song(&dir, "Mine").unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let silence = vec![0.0; 2 * SR as usize];
+    session.run(&silence, &[], 0.0);
+    assert_eq!(session.guitar.loop_state().slot_bars[..3], [4, 2, 0]);
+    assert_eq!(session.guitar.slot_names()[..2], ["Verse", "Bridge"]);
+    for (slot, name) in ["Verse", "Bridge"].into_iter().enumerate() {
+        session.guitar.looper(LoopAction::Stop, None).unwrap();
+        session.run(&silence, &[], 0.0);
+        session.guitar.looper(LoopAction::Play, Some(name)).unwrap();
+        let heard = rms(&session.run(&silence, &[], 0.0).left());
+        assert_eq!(session.guitar.loop_state().playing, Some(slot));
+        assert!(heard > 0.01, "{name} sounds: {heard}");
+    }
+}
+
+/// A part may be a whole minute and more, without a repetition in it.
+#[test]
+fn a_part_longer_than_a_minute_is_recorded_whole() {
+    // No bar line but the last where the chords so far come again.
+    let progression =
+        vec![G, D, EM, C, AM, F, C, G, AM, AM, D, G, F, F, C, EM, D, C, G, G, EM, AM, F, D, C, D, D, EM, F, G, AM, C];
+    let player = Player { bpm: 100.0, progression, repeats: 1, ..Player::default() };
+    let played = player.play();
+    let (first, last) = (played.downbeats[0] as f32 / SR, *played.downbeats.last().unwrap() as f32 / SR);
+    let session = Session::start(Params::default(), 6.0);
+    let run = session.run(&played.audio, &[take(first - 0.5), take(last + 0.1)], 12.0);
+    report("record button: 32 bars at 100 BPM", &played, &run);
+    let (_, bars, bpm, _) = took(&run).expect("a loop");
+    assert_eq!(bars, 32);
+    assert!((bpm - 100.0).abs() < 0.5, "{bpm}");
+    assert_eq!(session.guitar.loop_state().slot_bars[0], 32);
+    assert!(rms(&run.left()[played.audio.len() + (4.0 * SR) as usize..]) > 0.005, "it plays");
+}
+
+/// Longer than a part can be recorded: it still loads, plays, exports and comes back when it is saved.
+#[test]
+fn an_imported_song_becomes_one_loop_that_is_saved_again() {
+    let session = Session::start(Params::default(), 3.0);
+    let dir = std::env::temp_dir().join(format!("guitar_pal_whole_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("song.wav");
+    let song = Player { repeats: 9, level: 0.3, jitter_s: 0.0, ..Player::default() }.play();
+    let stereo: Vec<f32> = song.audio.iter().flat_map(|&s| [s, s]).collect();
+    guitar_pal::song::write_wav(&path, SR as u32, &stereo).unwrap();
+    let import = Import::open(&path, SR as u32, 4).unwrap();
+    assert_eq!(import.write_whole(&dir, "Mine").unwrap(), [(0, 1)]);
+    let written = guitar_pal::song::read(&dir.join("Mine")).unwrap();
+    println!("   {:.1} BPM, {:?}", written.bpm, written.loops);
+    assert!(written.loops[0].bars > 32, "{}", written.loops[0].bars);
+
+    let silence = vec![0.0; SR as usize];
+    for name in ["Mine", "Again"] {
+        session.guitar.load_song(&dir, name).unwrap();
+        session.run(&silence, &[], 0.0);
+        assert_eq!(session.guitar.loop_state().slot_bars[..2], [written.loops[0].bars, 0]);
+        session.guitar.looper(LoopAction::Play, None).unwrap();
+        let heard = rms(&session.run(&vec![0.0; 4 * SR as usize], &[], 0.0).left());
+        assert!(heard > 0.01, "{name} sounds: {heard}");
+        if name == "Mine" {
+            // The loop is copied out in the callbacks of the device, which only runs while there is input.
+            std::thread::scope(|s| {
+                s.spawn(|| feed_silence(2.0));
+                session.guitar.save_song(&dir, "Again").unwrap();
+            });
+        }
+    }
+    let wav = |name: &str| guitar_pal::song::read_wav(&dir.join(name).join(&written.loops[0].file)).unwrap();
+    assert!(wav("Mine") == wav("Again"), "saved as it was imported");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn an_imported_song_plays_beside_a_loop() {
     let session = Session::start(Params::default(), 3.0);
     let dir = std::env::temp_dir().join(format!("guitar_pal_backing_{}", std::process::id()));

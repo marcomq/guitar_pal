@@ -8,6 +8,7 @@ var _slot := -1
 var _gain := 1.0
 var _edit: LineEdit
 var _volume: HSlider
+var _shown_volume: Label
 
 signal name_changed(slot: int, name: String)
 signal volume(slot: int, gain: float)
@@ -47,8 +48,8 @@ func open(slot: int, name: String, gain: float) -> void:
 	_slot = slot
 	_gain = gain
 	_edit.text = name
-	_volume.value = gain
-	_volume.value_changed.emit(_volume.value)
+	_volume.set_value_no_signal(gain)
+	_show_volume(gain)
 	title = "Rename " + name
 	popup_centered_clamped(Vector2i(600, 420), 0.95)
 
@@ -62,13 +63,17 @@ func _build_volume(parent: Node) -> void:
 	_volume.custom_minimum_size.y = Ui.CONTROL_HEIGHT
 	_volume.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	row.add_child(_volume)
-	var shown := Ui.row_label(row, "")
-	shown.custom_minimum_size.x = 80
+	_shown_volume = Ui.row_label(row, "")
+	_shown_volume.custom_minimum_size.x = 80
 	_volume.value_changed.connect(func(gain: float) -> void:
-		shown.text = "%d %%" % roundi(100.0 * gain)
+		_show_volume(gain)
 		if _slot >= 0 and not is_equal_approx(gain, _gain):
 			_gain = gain
 			volume.emit(_slot, gain))
+
+
+func _show_volume(gain: float) -> void:
+	_shown_volume.text = "%d %%" % roundi(100.0 * gain)
 
 
 func _name_it(name: String) -> void:

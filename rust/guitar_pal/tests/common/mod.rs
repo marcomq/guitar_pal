@@ -225,6 +225,15 @@ impl Run {
     }
 }
 
+/// Keeps the emulated device running in real time for `seconds`, while the test waits for the `Guitar`.
+pub fn feed_silence(seconds: f32) {
+    let inp = get_or_create_channel(&MemoryConfig::new(audio::IN, Some(audio::memory::CAPACITY)));
+    for _ in 0..(seconds * SR) as usize / BLOCK {
+        inp.sender.send_blocking(vec![audio::memory::pcm(&[0.0; BLOCK])]).expect("feed the emulated mic");
+        std::thread::sleep(Duration::from_secs_f32(BLOCK as f32 / SR));
+    }
+}
+
 /// Held by each `Session` while it lives: the emulated device's topics are process-wide.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 

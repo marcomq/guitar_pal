@@ -490,6 +490,67 @@ fn the_volume_stays_with_the_part_through_retake_delete_and_undo() {
     let now = l.now;
     l.command(place(0, 1, BAR, 0.25, 120.0, now, false), &mut c);
     assert_eq!(level(&mut l, &mut c), 0.25, "a new part");
+
+    l.command(LoopCommand::Volume { slot: 0, gain: 0.5 }, &mut c);
+    l.command(LoopCommand::Stop, &mut c);
+    run(&mut l, &mut c, BAR / 4, |_| 0.0);
+    l.command(LoopCommand::Clear { slot: 0 }, &mut c);
+    l.command(LoopCommand::Record { slot: 0, buffer: buffer() }, &mut c);
+    run(&mut l, &mut c, 1, |_| 0.0);
+    assert_eq!(l.state().snapshot().slot_gain[0], 0.5, "a retake by count-in");
+}
+
+#[test]
+fn a_part_recorded_while_the_deleted_one_fades_is_a_new_one() {
+    let (mut l, mut c) = looper();
+    l.command(place(0, 1, BAR, 0.5, 120.0, 0, false), &mut c);
+    l.command(LoopCommand::Volume { slot: 0, gain: 0.5 }, &mut c);
+    run(&mut l, &mut c, 1_000, |_| 0.0);
+    l.command(LoopCommand::Delete { slot: 0 }, &mut c);
+    let now = l.now;
+    l.command(place(0, 1, BAR, 0.25, 120.0, now, false), &mut c);
+    assert_eq!(level(&mut l, &mut c), 0.25, "at its own volume");
+    assert_eq!((l.state().snapshot().undo, c.freed), (None, 1), "the deleted part is not its past");
+}
+
+#[test]
+fn another_cut_of_the_first_take_fits_beside_a_newer_part() {
+    let (mut l, mut c) = looper();
+    l.command(place(0, 2, BAR, 0.5, 120.0, 0, false), &mut c);
+    l.command(LoopCommand::Load { slot: 1, audio: vec![0.1; 2 * (BAR + 40)].into(), bars: 1 }, &mut c);
+    l.command(place(0, 1, BAR, 0.25, 120.0, 0, true), &mut c);
+    assert_eq!(level(&mut l, &mut c), 0.25);
+    l.command(place(0, 1, BAR, 0.75, 130.0, 0, true), &mut c);
+    assert_eq!(events(&c).last(), Some(&LoopEvent::Refused { slot: Some(0), why: Refusal::Tempo }));
+}
+
+/// The input arrives later than the grid: the end of the last bar is still missing when the take ends.
+#[test]
+fn a_last_bar_played_only_at_its_end_is_not_dropped_as_quiet() {
+    let (mut l, mut c) = looper();
+    l.set_offset_ms(100.0);
+    l.command(LoopCommand::Record { slot: 0, buffer: buffer() }, &mut c);
+    let playing = |f: u64| if f < (2 * BAR) as u64 || f >= (3 * BAR) as u64 { 0.5 } else { 0.0 };
+    run_in(&mut l, &mut c, 3 * BAR - 100, 64, playing);
+    l.command(LoopCommand::FinishTake { slot: 0 }, &mut c);
+    run_in(&mut l, &mut c, 2_000, 64, playing);
+    let take = events(&c).into_iter().find(|e| matches!(e, LoopEvent::GridTake { .. }));
+    assert!(matches!(take, Some(LoopEvent::GridTake { bars: 2, available: 2, suggested: 2, .. })), "{take:?}");
+    assert_eq!(l.state().snapshot().slot_bars[0], 2);
+}
+
+#[test]
+fn a_received_part_is_cleared_once_its_export_is_through_even_during_a_take() {
+    let (mut l, mut c) = looper();
+    l.command(LoopCommand::Load { slot: 0, audio: vec![0.5; 2 * (BAR + 40)].into(), bars: 1 }, &mut c);
+    l.command(LoopCommand::Record { slot: 1, buffer: buffer() }, &mut c);
+    run(&mut l, &mut c, 100, |_| 0.0);
+    l.command(LoopCommand::Export { slot: 0, into: buffer() }, &mut c);
+    let revision = l.state().slot_revision[0].load(Relaxed);
+    l.command(LoopCommand::ClearReceived { slot: 0, revision }, &mut c);
+    run(&mut l, &mut c, 4, |_| 0.0);
+    assert!(c.exported.is_some());
+    assert_eq!(events(&c).last(), Some(&LoopEvent::Cleared { slot: 0 }), "{:?}", events(&c));
 }
 
 #[test]

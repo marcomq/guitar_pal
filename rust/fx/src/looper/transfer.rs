@@ -12,6 +12,7 @@ impl Looper {
         bars: u32,
         bpm: f32,
         meter: u32,
+        gain: f32,
         revision: u64,
         replace: Option<u64>,
         sink: &mut impl Sink,
@@ -33,6 +34,7 @@ impl Looper {
         if !self.load(slot, audio, bars, sink) {
             return;
         }
+        self.set_volume(slot, gain, sink);
         self.state.received[slot].store(revision, Relaxed);
         if let Some(start) = resume {
             (self.queued, self.stop_at) = (None, None);
@@ -108,7 +110,7 @@ impl Looper {
             Some(Refusal::Slot)
         } else if self.taking(slot) || (self.speaker && self.take.is_some()) {
             Some(Refusal::Busy)
-        } else if tempo.is_some() && self.tempo_fixed(slot) {
+        } else if clock != self.clock && self.tempo_fixed(slot) {
             Some(Refusal::Tempo)
         } else {
             None

@@ -71,4 +71,10 @@ static func copy(from: String, to: String) -> String:
 			return "the file can't be read to its end"
 		if not target.store_buffer(chunk):
 			return error_string(target.get_error())
+	var size := source.get_length()
+	target.close()
+	# What didn't fit on the device may only show once the file is closed.
+	var written := FileAccess.open(to, FileAccess.READ)
+	if written == null or written.get_length() != size:
+		return "the file was not written completely"
 	return ""

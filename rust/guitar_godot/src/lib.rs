@@ -195,7 +195,7 @@ impl GuitarNode {
     #[signal]
     fn exported(error: GString);
 
-    /// The song of `import_open` or `import_reopen` is open: `song` holds bpm (0: no beat found), seconds and
+    /// The song of `import_open` is open: `song` holds bpm (0: no beat found), seconds and
     /// sections, each with name, group, start and end (s) and bars; or `error` says why not.
     #[signal]
     fn imported(song: VarDictionary, error: GString);
@@ -401,7 +401,7 @@ impl GuitarNode {
         self.guitar.as_ref().map(|g| g.slot_names().iter().map(GString::from).collect()).unwrap_or_default()
     }
 
-    /// running, counting_in, recording / playing / queued (slot or -1), bar, bars, beat, beat_phase,
+    /// running, counting_in, recording / playing / queued (slot or -1), fading (a loop on its way out), bar, bars, beat, beat_phase,
     /// switch_in_beats (-1 for none), bpm, beats_per_bar, metronome, slot_bars (bars per slot, 0 = empty),
     /// slot_gain (volume per slot).
     #[func]
@@ -415,6 +415,7 @@ impl GuitarNode {
             "counting_in" => st.counting_in,
             "recording" => slot(st.recording),
             "playing" => slot(st.playing),
+            "fading" => st.fading,
             "queued" => slot(st.queued),
             "bar" => st.bar as i64,
             "bars" => st.bars as i64,

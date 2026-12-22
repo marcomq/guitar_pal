@@ -31,7 +31,7 @@ impl Looper {
             return refuse(sink, slot, Refusal::Slot, buffer);
         }
         if self.origin.is_none() && self.fades(slot) {
-            (self.fading, self.clearing[slot]) = (None, None);
+            self.fading = None;
         }
         let playing = self.voice.is_some_and(|v| v.slot == slot) || self.fades(slot);
         let exporting = self.export.as_ref().is_some_and(|e| e.slot == slot);
@@ -52,7 +52,7 @@ impl Looper {
         // Record over another take: that one ends where this one begins.
         if let Some(t) = self.take.take() {
             let t = Take { end: Some(self.end_of(&t, t.end().min(start))), ..t };
-            if t.end() < self.now { self.end_past(t, false, sink) } else { self.finish(t) }
+            if t.end() < self.now { self.end_past(t, false, sink) } else { self.finish(t, sink) }
         }
         if self.queued.is_some_and(|(s, _)| s == slot) {
             self.queued = None;
@@ -109,7 +109,7 @@ impl Looper {
 
     /// A take ended on a bar line that is past: what `on_bar_line` would have done there, at once.
     fn end_past(&mut self, t: Take, switch: bool, sink: &mut impl Sink) {
-        self.finish(t);
+        self.finish(t, sink);
         self.copy(t, self.now);
         self.recorded(t, switch, sink);
     }
@@ -119,14 +119,9 @@ impl Looper {
         let bar = self.clock.samples_per_bar();
         let bars = (len / bar) as u32;
         if t.trim_quiet {
-            self.copy(t, self.now);
+            // Its last bar is still on its way in: `drop_quiet_bars` looks at it once it is there.
             let s = &mut self.slots[t.slot];
-            let energy = &s.bar_energy[..bars as usize];
-            let peak = energy.iter().copied().fold(0.0, f32::max);
-            let suggested = energy.iter().rposition(|&e| e > peak * 0.0004).map_or(bars, |i| i as u32 + 1);
-            s.len = suggested as u64 * bar;
-            s.recorded_bars = bars;
-            s.suggested_bars = suggested;
+            (s.len, s.recorded_bars) = (len, bars);
         } else {
             self.slots[t.slot].len = len;
             sink.event(LoopEvent::Recorded { slot: t.slot, bars });
@@ -134,6 +129,20 @@ impl Looper {
         if switch && !t.keep_playing {
             self.switch_to(t.slot, t.end(), sink);
         }
+    }
+
+    /// A take that `FinishTake` ended is in completely: the quiet bars at its end go.
+    pub(super) fn drop_quiet_bars(&mut self, t: Take, sink: &mut impl Sink) {
+        let bar = self.clock.samples_per_bar();
+        let s = &mut self.slots[t.slot];
+        if !t.trim_quiet || s.recorded_bars == 0 {
+            return;
+        }
+        let energy = &s.bar_energy[..s.recorded_bars as usize];
+        let peak = energy.iter().copied().fold(0.0, f32::max);
+        s.suggested_bars = energy.iter().rposition(|&e| e > peak * 0.0004).map_or(s.recorded_bars, |i| i as u32 + 1);
+        s.len = s.suggested_bars as u64 * bar;
+        self.grid_take_event(t.slot, sink);
     }
 
     pub(super) fn began(&mut self, t: Take, sink: &mut impl Sink) {
@@ -144,9 +153,10 @@ impl Looper {
     }
 
     /// Moves an ended take to `finishing`; one still finishing there gets what the ring holds by now.
-    pub(super) fn finish(&mut self, t: Take) {
+    pub(super) fn finish(&mut self, t: Take, sink: &mut impl Sink) {
         if let Some(old) = self.finishing.take() {
             self.copy(old, u64::MAX);
+            self.drop_quiet_bars(old, sink);
         }
         self.finishing = Some(t);
     }
@@ -194,7 +204,7 @@ impl Looper {
         self.play(slot, Switch::NextBar, 0, sink);
     }
 
-    pub(super) fn grid_take_event(&self, slot: usize, sink: &mut impl Sink) {
+    fn grid_take_event(&self, slot: usize, sink: &mut impl Sink) {
         let s = &self.slots[slot];
         let bar = self.clock.samples_per_bar();
         sink.event(LoopEvent::GridTake {

@@ -168,9 +168,11 @@ impl Looper {
         }
     }
 
-    /// A new part in `slot` is as loud as it was played; one that replaces another there keeps the volume.
+    /// A new part in `slot` is as loud as it was played; one that replaces another there, even one cleared
+    /// just to be recorded again, keeps the volume.
     pub(super) fn reset_volume_of_new_part(&mut self, slot: usize) {
-        if !self.holds(slot) {
+        let retaken = |u: &Undo| u.slot == slot && matches!(u.before, Before::Loop { deleted: false, .. });
+        if !self.holds(slot) && !self.undo.as_ref().is_some_and(retaken) {
             self.gains[slot].set = 1.0;
             self.gains[slot].now.reset(1.0);
         }

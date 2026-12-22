@@ -24,6 +24,8 @@ pub enum LoopCommand {
         bars: u32,
         bpm: f32,
         meter: u32,
+        /// As for `Volume`.
+        gain: f32,
         revision: u64,
         replace: Option<u64>,
     },
@@ -107,8 +109,8 @@ pub enum LoopCommand {
         into: Box<[f32]>,
     },
     /// Puts a loop of `bars` bars into `slot` and plays it as if it had begun at frame `anchor`, bar 0 there:
-    /// the loop goes on where the player is. With `tempo` (bpm, beats per bar), that tempo first; refused while
-    /// another slot holds a loop or a take runs. `adjust`: another cut of the take placed there before, so
+    /// the loop goes on where the player is. With `tempo` (bpm, beats per bar), that tempo first; another one than
+    /// now is refused while another slot holds a loop or a take runs. `adjust`: another cut of the take placed there before, so
     /// `Undo` still goes back to the loop from before that take.
     Place {
         slot: usize,

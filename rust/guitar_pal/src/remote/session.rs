@@ -51,7 +51,7 @@ fn uploaded_part(s: &Shared, peer: &str, slot: usize) -> bool {
     let desk = desk.lock().unwrap();
     let uploaded = s.uploaded.lock().unwrap();
     uploaded.0.as_deref() == Some(peer)
-        && uploaded.1.get(slot).and_then(Option::as_ref).is_some_and(|version| version.matches(&desk, slot))
+        && uploaded.1.get(slot).and_then(Option::as_ref).is_some_and(|version| version.is_current(&desk, slot))
 }
 
 /// Notes which version of `slot` the Mac has now, unless another one was paired meanwhile.

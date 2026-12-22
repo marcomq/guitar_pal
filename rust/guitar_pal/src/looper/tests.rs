@@ -110,6 +110,32 @@ fn undo_does_not_give_a_new_part_the_name_of_one_deleted_before() {
 }
 
 #[test]
+fn a_delete_that_is_refused_does_not_cost_the_deleted_part_its_name() {
+    let (mut desk, _audio, _) = Desk::new();
+    let state = Arc::new(LoopState::default());
+    desk.attach(8_000.0, state.clone());
+    for slot in [1, 2] {
+        state.slot_bars[slot].store(4, Ordering::Relaxed);
+    }
+    desk.act(LoopAction::Clear, Some("Verse")).unwrap();
+    state.slot_bars[1].store(0, Ordering::Relaxed);
+    state.undo.store(1, Ordering::Relaxed);
+    desk.rename("Verse", "Free").unwrap();
+    desk.act(LoopAction::Clear, Some("Chorus")).unwrap();
+    desk.undo().unwrap();
+    assert_eq!(desk.slots().names()[1], "Verse");
+}
+
+#[test]
+fn a_song_of_too_many_parts_is_refused_whole() {
+    let (mut desk, mut audio, _) = Desk::new();
+    assert!(desk.song(&[(0, 1); SONG_PARTS + 1], false).is_err());
+    assert!(audio.next_command().is_none());
+    desk.song(&[(0, 1); SONG_PARTS], false).unwrap();
+    assert!(matches!(audio.next_command(), Some((LoopCommand::Song { len: SONG_PARTS, .. }, 0))));
+}
+
+#[test]
 fn a_loaded_loop_comes_back_as_an_export() {
     let (mut desk, mut audio, _reports) = Desk::new();
     let mut looper = fx::looper::Looper::new(8_000.0);

@@ -12,6 +12,8 @@ const SECTION_COST: f32 = 0.3;
 const CLOSE: f32 = 0.12;
 /// Two sections whose bars match this well on average are the same part.
 const SAME: f32 = 0.55;
+/// Between the same neighbours, sections that match this well are the same part too.
+const SAME_BETWEEN: f32 = 0.3;
 /// Chords match at least this well where a part comes back, or nothing comes back.
 const LEAST_REPEAT: f32 = 0.35;
 /// Differences that are clearly heard: 4 dB louder or brighter (natural logarithm), half as many attacks again.
@@ -163,22 +165,72 @@ pub(super) fn groups(bars: &[Bar], bounds: &[usize]) -> Vec<usize> {
             .max_by(|a, b| a.1.total_cmp(&b.1));
         groups.push(same.map_or(found, |(g, _)| g));
     }
+    same_between_neighbours(bars, bounds, &mut groups);
     groups
 }
 
-/// How well two sections match bar by bar; of a much shorter one, too little is known.
-fn match_of(a: &[Bar], b: &[Bar]) -> f32 {
-    let (short, long) = (a.len().min(b.len()), a.len().max(b.len()));
-    if 2 * short < long {
-        return 0.0;
+/// Verse, x, chorus and later verse, y, chorus: x and y may sound less alike and still be the same part.
+fn same_between_neighbours(bars: &[Bar], bounds: &[usize], groups: &mut [usize]) {
+    let section = |s: usize| &bars[bounds[s]..bounds[s + 1]];
+    for b in 1..groups.len().saturating_sub(1) {
+        let alike = |&a: &usize| {
+            groups[a] != groups[b]
+                && (groups[a - 1], groups[a + 1]) == (groups[b - 1], groups[b + 1])
+                && match_of(section(a), section(b)) >= SAME_BETWEEN
+        };
+        if let Some(a) = (1..b).find(alike) {
+            let (to, from) = (groups[a], groups[b]);
+            groups.iter_mut().filter(|g| **g == from).for_each(|g| *g = to);
+        }
     }
-    a.iter().zip(b).map(|(a, b)| alike(a, b)).sum::<f32>() / short as f32
+    let mut order: Vec<usize> = Vec::new();
+    for g in groups {
+        let known = order.iter().position(|o| o == g);
+        *g = known.unwrap_or_else(|| {
+            order.push(*g);
+            order.len() - 1
+        });
+    }
 }
 
-/// A name for each section, one per group.
-pub(super) fn names(bars: &[Bar], bounds: &[usize], groups: &[usize]) -> Vec<String> {
+/// Joins what always follows the verse, and never comes without it, to the verse: that is its second half, not a
+/// bridge. No section gets longer than `most` bars.
+pub(super) fn complete_verse(bars: &[Bar], bounds: &mut Vec<usize>, groups: &mut Vec<usize>, most: usize) {
+    loop {
+        let kinds = kinds(bars, bounds, groups);
+        let Some(verse) = kinds.iter().position(|&k| k == Some("Verse")) else { return };
+        let at: Vec<usize> = (0..groups.len()).filter(|&s| groups[s] == verse).collect();
+        let Some(&next) = groups.get(at[0] + 1) else { return };
+        let together = at.iter().all(|&s| groups.get(s + 1) == Some(&next) && bounds[s + 2] - bounds[s] <= most);
+        let as_often = groups.iter().filter(|&&g| g == next).count() == at.len();
+        if at.len() < 2 || kinds[next].is_some() || !together || !as_often {
+            return;
+        }
+        for &s in at.iter().rev() {
+            bounds.remove(s + 1);
+            groups.remove(s + 1);
+        }
+        groups.iter_mut().filter(|g| **g > next).for_each(|g| *g -= 1);
+    }
+}
+
+/// How well two sections match bar by bar; a much shorter one has to match all the way when it is played over and over.
+fn match_of(a: &[Bar], b: &[Bar]) -> f32 {
+    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    let much_shorter = 2 * short.len() < long.len();
+    let round = if much_shorter { short.len() / REACH * REACH } else { short.len() };
+    if round == 0 {
+        return 0.0;
+    }
+    let compared = if much_shorter { long.len() } else { round };
+    long[..compared].iter().zip(short[..round].iter().cycle()).map(|(a, b)| alike(a, b)).sum::<f32>() / compared as f32
+}
+
+/// What each group is, as far as that can be told: the rest are bridges.
+fn kinds(bars: &[Bar], bounds: &[usize], groups: &[usize]) -> Vec<Option<&'static str>> {
     let count = groups.iter().copied().max().map_or(0, |g| g + 1);
-    let times = |g: usize| groups.iter().filter(|&&x| x == g).count();
+    // Sections of one group in a row are one time.
+    let times = |g: usize| groups.chunk_by(|a, b| a == b).filter(|run| run[0] == g).count();
     let loudness = |g: usize| {
         let of: Vec<f32> = (0..groups.len())
             .filter(|&s| groups[s] == g)
@@ -186,7 +238,7 @@ pub(super) fn names(bars: &[Bar], bounds: &[usize], groups: &[usize]) -> Vec<Str
             .collect();
         of.iter().sum::<f32>() / of.len() as f32
     };
-    let mut kinds: Vec<Option<&str>> = vec![None; count];
+    let mut kinds: Vec<Option<&'static str>> = vec![None; count];
     // Groups count in the order they first come: of two equally loud ones, the later is the chorus.
     let returning: Vec<usize> = (0..count).filter(|&g| times(g) > 1).collect();
     if returning.len() > 1 {
@@ -207,8 +259,13 @@ pub(super) fn names(bars: &[Bar], bounds: &[usize], groups: &[usize]) -> Vec<Str
     if let Some(g) = verse.or_else(|| (0..count).find(|&g| kinds[g].is_none())) {
         kinds[g] = Some("Verse");
     }
+    kinds
+}
+
+/// A name for each section, one per group.
+pub(super) fn names(bars: &[Bar], bounds: &[usize], groups: &[usize]) -> Vec<String> {
     let mut bridges = 0;
-    let names: Vec<String> = kinds
+    let names: Vec<String> = kinds(bars, bounds, groups)
         .iter()
         .map(|kind| {
             if let Some(kind) = kind {

@@ -110,6 +110,9 @@ func _build_pedal(parent: Node) -> void:
 		Ui.row_label(row, Pedal.ACTIONS[action]).size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		var button := KeyButton.new()
 		button.key_chosen.connect(func(key: Key) -> void: _choose_key(action, key))
+		button.waiting.connect(func() -> void:
+			for other in Pedal.ACTIONS:
+				_controls[other].give_up())
 		row.add_child(button)
 		_controls[action] = button
 

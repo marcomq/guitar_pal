@@ -91,14 +91,15 @@ impl Recording {
     }
 
     fn write_song(self, parts: &[(usize, u32)], params: &Params, path: &Path) -> Result<()> {
-        let len = parts.len().min(SONG_PARTS);
+        let len = parts.len();
         if len == 0 {
             return Err(Error::Song("nothing recorded yet".into()));
         }
         let mut song = [(0, 0); SONG_PARTS];
-        song[..len].copy_from_slice(&parts[..len]);
+        let all = song.get_mut(..len).ok_or_else(|| Error::Song(format!("a song holds {SONG_PARTS} parts")))?;
+        all.copy_from_slice(parts);
         let mut frames = 0;
-        for &(slot, times) in &song[..len] {
+        for &(slot, times) in parts {
             frames += self.frames(slot)? * times.max(1) as usize;
         }
         let rate = self.rate as f32;
@@ -298,6 +299,8 @@ mod tests {
         let path = std::env::temp_dir().join("guitar_pal_export_never.wav");
         assert!(recording(vec![]).write(&Export::Part(0), &dry(), &path).is_err());
         assert!(recording(vec![]).write(&Export::Song(vec![]), &dry(), &path).is_err());
+        let many = Export::Song(vec![(0, 1); SONG_PARTS + 1]);
+        assert!(recording(vec![flat(0, 1, 0.5, 1.0)]).write(&many, &dry(), &path).is_err(), "none is left out");
         assert!(!path.exists());
     }
 }

@@ -158,6 +158,27 @@ fn a_voice_that_never_sings_the_same_twice_changes_nothing() {
 }
 
 #[test]
+fn what_always_follows_the_verse_belongs_to_it() {
+    let lift = Part { chords: &[DM, EM, F, G], bars: 4, level: 0.7, ..VERSE };
+    // Without drums the second time.
+    let softer = Part { drums: false, ..lift };
+    let parts = [INTRO, VERSE, lift, CHORUS, VERSE, softer, CHORUS, BRIDGE, CHORUS, OUTRO];
+    let song = play(&parts, 112.0, 4, 0.7, 0.0, 3);
+    let s = structure(&song.audio, RATE, 4).unwrap();
+    assert_eq!(shown(&s), "Intro 4 | Verse 12 | Chorus 8 | Verse 12 | Chorus 8 | Bridge 8 | Chorus 8 | Outro 4");
+}
+
+#[test]
+fn a_verse_is_not_completed_beyond_what_a_loop_holds() {
+    let long = Part { bars: 16, ..VERSE };
+    let lift = Part { chords: &[DM, EM, F, G], bars: 8, level: 0.7, ..VERSE };
+    let song = play(&[long, lift, CHORUS, long, lift, CHORUS], 84.0, 4, 0.7, 0.0, 3);
+    let s = structure(&song.audio, RATE, 4).unwrap();
+    assert!(s.sections.iter().all(|s| s.end - s.start <= (60.0 * RATE) as usize), "{}", shown(&s));
+    assert!(s.sections.len() >= 6, "{}", shown(&s));
+}
+
+#[test]
 fn a_drifting_tempo_is_followed() {
     let song = play(&POP, 100.0, 4, 0.2, 0.05, 5);
     let s = structure(&song.audio, RATE, 4).unwrap();

@@ -79,6 +79,14 @@ static func label(parent: Node, text: String, size := 0) -> Label:
 	return l
 
 
+## A label right in a dialog. Without a width, its wrapped text counts as one letter wide when the dialog first
+## opens, which makes the dialog taller than the screen.
+static func dialog_label(parent: Node, text: String, size := 0) -> Label:
+	var l := label(parent, text, size)
+	l.custom_minimum_size.x = 560
+	return l
+
+
 static func style_label(l: Label) -> void:
 	l.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.7))
 	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART

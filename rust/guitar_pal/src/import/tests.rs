@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::PathBuf;
 
 use super::*;
@@ -17,7 +18,7 @@ fn sheet(sections: &[(&str, u32)]) -> Sheet {
         at += 2.0 * bars as f64;
         part(name, from, at, bars)
     });
-    Sheet { bpm: 120.0, beats_per_bar: 4, sections: parts.collect(), file: "song.wav".into() }
+    Sheet { bpm: 120.0, beats_per_bar: 4, sections: parts.collect() }
 }
 
 fn folder(name: &str) -> PathBuf {
@@ -43,17 +44,43 @@ fn says_why_a_song_can_not_become_parts() {
     let names: Vec<String> = (0..9).map(|i| format!("P{i}")).collect();
     let many: Vec<(&str, u32)> = names.iter().map(|n| (n.as_str(), 4)).collect();
     assert!(problem(&sheet(&many)).contains("9 different parts"));
-    let long: Vec<(&str, u32)> = (0..18).map(|i| (["Verse", "Chorus"][i % 2], 4)).collect();
-    assert!(problem(&sheet(&long)).contains("18 sections"));
-    assert!(problem(&sheet(&[("Verse", 33)])).contains("Verse is too long"));
+    let long: Vec<(&str, u32)> = (0..70).map(|i| (["Verse", "Chorus"][i % 2], 4)).collect();
+    assert!(problem(&sheet(&long)).contains("70 sections"));
+    assert_eq!(problem(&sheet(&[("Verse", 100)])), "", "a part may be long");
     assert!(problem(&sheet(&[("Song", 0)])).contains("No bars"));
-    // 29 bars at 116 BPM are exactly 60 s, and these were played a little faster.
-    let mut close = sheet(&[("Verse", 29)]);
-    (close.bpm, close.sections[0].end_s) = (115.5, 60.3);
-    assert!(problem(&close).contains("too long"), "{}", problem(&close));
     let mut uneven = sheet(&[("Verse", 8), ("Chorus", 8)]);
     uneven.sections[1].end_s += 1.0;
     assert!(problem(&uneven).contains("Chorus"));
+}
+
+#[test]
+fn a_song_of_too_many_parts_has_its_single_ones_joined() {
+    let mut song = sheet(&[
+        ("Intro", 4),
+        ("Verse", 8),
+        ("Chorus", 8),
+        ("Bridge", 8),
+        ("Bridge 2", 4),
+        ("Bridge 3", 4),
+        ("Verse", 8),
+        ("Bridge 4", 8),
+        ("Chorus", 8),
+        ("Bridge 5", 24),
+        ("Outro", 4),
+    ]);
+    let end = song.sections[10].end_s;
+    assert!(song.plan().is_err());
+    song.join_until_it_fits();
+    let shown: Vec<_> = song.sections.iter().map(|s| (s.name.as_str(), s.bars)).collect();
+    assert_eq!(shown[3..6], [("Bridge", 8), ("Bridge 2", 8), ("Verse", 8)]);
+    assert_eq!((shown.len(), song.plan().unwrap().slots.len()), (10, 8));
+    assert_eq!(song.sections[9].end_s, end);
+}
+
+#[test]
+fn a_part_of_a_numbered_name_gets_the_next_number() {
+    let names = parts::slot_names(["Bridge", "Bridge 2", "Bridge 2", "7"].into_iter());
+    assert_eq!(names[..4], ["Bridge", "Bridge 2", "Bridge 3", "7"]);
 }
 
 #[test]
@@ -79,35 +106,71 @@ fn parts_are_cut_to_their_bars_and_named_apart() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The one loop of `import` as it was written: the song, and the loop's frames without the seam.
+fn whole(import: &Import, name: &str) -> (song::Song, Vec<[f32; 2]>) {
+    let dir = folder(name);
+    assert_eq!(import.write_whole(&dir, "Mine").unwrap(), [(0, 1)]);
+    assert!(import.write_whole(&dir, "Mine").is_err(), "never over another song");
+    let song = song::read(&dir.join("Mine")).unwrap();
+    let (_, audio) = song::read_wav(&dir.join("Mine").join(&song.loops[0].file)).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!((song.loops.len(), song.names[0].as_str()), (1, WHOLE));
+    let mut frames = audio.as_chunks::<2>().0.to_vec();
+    frames.truncate(frames.len() - 240);
+    (song, frames)
+}
+
+/// Sound from `from` to `to`, silence around it; every frame differs from the next.
+fn sounding(from: f64, to: f64, seconds: f64) -> Arc<[i16]> {
+    let at = |s: f64| (s * RATE as f64) as usize;
+    let sample = |i: usize| if (at(from)..at(to)).contains(&i) { 1000 + (i % 20_000) as i16 } else { 0 };
+    (0..at(seconds)).flat_map(|i| [sample(i), -sample(i)]).collect()
+}
+
 #[test]
-fn a_song_is_kept_whole_and_opened_again() {
-    let dir = folder("keep");
+fn a_whole_song_is_one_loop_with_nothing_cut_off() {
+    // 40 bars, 80 s, are more than a part can be recorded; half a second before them and one after them sound too.
+    let sheet = sheet(&[("Verse", 16), ("Chorus", 24)]);
+    let import = Import { sheet, rate: RATE, audio: sounding(0.1, 81.5, 83.0) };
+    let (song, frames) = whole(&import, "whole");
+    assert!((song.bpm - 120.0).abs() < 0.001, "{}", song.bpm);
+    // The bars of the song, and one filled up at either end.
+    assert_eq!((song.loops[0].bars, frames.len()), (42, 84 * RATE as usize));
+    // The first bar line of the song, at 0.5 s, is the second one of the loop.
+    let shift = 3 * RATE as usize / 2;
+    let same = import.audio.as_chunks::<2>().0.iter().enumerate().take(frames.len() - shift);
+    assert!(same.into_iter().all(|(i, s)| frames[i + shift] == s.map(|x| x as f32 / 32_768.0)));
+    assert!(frames[..shift].iter().all(|f| *f == [0.0; 2]));
+}
+
+#[test]
+fn a_song_that_starts_and_ends_on_its_bar_lines_gets_no_empty_bar() {
+    let sheet = sheet(&[("Verse", 8)]);
+    // The beat was found a little late, and the last sound rings a little over.
+    let import = Import { sheet, rate: RATE, audio: sounding(0.46, 16.52, 18.0) };
+    let (song, frames) = whole(&import, "tight");
+    assert_eq!((song.loops[0].bars, frames.len()), (8, 16 * RATE as usize));
+    assert!(frames[0][0] > 0.03, "it starts with the first sound: {}", frames[0][0]);
+}
+
+#[test]
+fn a_song_without_a_beat_is_one_loop_too() {
+    let dir = folder("no_beat");
     let original = dir.join("My Tune.WAV");
     let tone = |i: usize| 0.5 * (i as f32 * 0.05).sin();
-    let stereo: Vec<f32> = (0..44_100).flat_map(|i| [tone(i), -tone(i)]).collect();
+    let stereo: Vec<f32> = (0..5 * 44_100).flat_map(|i| [tone(i), -tone(i)]).collect();
     song::write_wav(&original, 44_100, &stereo).unwrap();
-    let mut import = Import::open(&original, RATE, 4).unwrap();
+    let import = Import::open(&original, RATE, 4).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
     let seconds = import.seconds();
-    assert!((seconds - 1.0).abs() < 0.001, "{seconds} s");
+    assert!((seconds - 5.0).abs() < 0.001, "{seconds} s");
     assert_eq!(import.sheet.bpm, 0.0);
     assert_eq!(import.sheet.sections, [part(WHOLE, 0.0, seconds, 0)]);
-    import.sheet.sections[0].name = "Riff".into();
-    let imports = dir.join("imports");
-    import.keep(&original, &imports, "My Tune").unwrap();
-    assert_eq!(list(&imports), ["My Tune"]);
-    let again = Import::reopen(&imports, "My Tune", RATE).unwrap();
-    assert_eq!(again.sheet, import.sheet);
-    assert_eq!(again.audio, import.audio);
-    // Saved over itself, and with a sheet that leads out of its folder.
-    let at = imports.join("My Tune");
-    again.keep(&at.join("song.wav"), &imports, "My Tune").unwrap();
-    let sheet = fs::read_to_string(at.join(FILE)).unwrap();
-    fs::write(at.join(FILE), sheet.replace("song.wav", "../../song.wav")).unwrap();
-    let again = Import::reopen(&imports, "My Tune", RATE).unwrap();
-    assert_eq!((again.sheet.file.as_str(), &again.audio), ("song.wav", &import.audio));
-    let track = again.track();
-    assert_eq!(track.sections[..], [Span { start: 0, end: import.audio.len() / 2, bars: 0 }]);
-    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(import.track().sections[..], [Span { start: 0, end: import.audio.len() / 2, bars: 0 }]);
+    let (song, frames) = whole(&import, "no_beat_loop");
+    assert_eq!(song.loops[0].bars, 3);
+    assert!((song.bpm - 144.0).abs() < 0.1, "{}", song.bpm);
+    assert!((frames.len() as f64 / RATE as f64 - 5.0).abs() < 0.001);
 }
 
 /// `tone.mp3`: two seconds at 44.1 kHz, 440 Hz left and 880 Hz right.

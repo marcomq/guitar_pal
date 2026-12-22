@@ -6,6 +6,7 @@
 //!     bars       every nth beat, from the one where chords change and strums are loudest
 //!     sections   where the bars before differ from the bars after, preferring lengths of 4 and 8 bars
 //!     groups     sections whose bars match one by one are the same part
+//!     verse      what always follows it belongs to it
 //!     names      the loudest part that comes back is the chorus, another one the verse, a single one the bridge
 //! ```
 //!
@@ -20,6 +21,9 @@ use crate::repeat::features::{envelope, features};
 
 /// Shorter than this, there is no structure to find.
 const MIN_BARS: usize = 4;
+/// A part does not grow beyond this when what follows it is joined to it.
+const MAX_PART_BARS: f32 = 32.0;
+const MAX_PART_S: f32 = 58.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Section {
@@ -49,8 +53,11 @@ pub fn structure(song: &[f32], rate: f32, beats_per_bar: u32) -> Option<Structur
     let downbeats = beats::downbeats(&f, &beats, meter);
     let bars = downbeats.len().checked_sub(1).filter(|&bars| bars >= MIN_BARS)?;
     let described = sections::describe_bars(&f, song, &downbeats);
-    let bounds = sections::boundaries(&described);
-    let groups = sections::groups(&described, &bounds);
+    let mut bounds = sections::boundaries(&described);
+    let mut groups = sections::groups(&described, &bounds);
+    let seconds = (downbeats[bars] - downbeats[0]) * f.hop / rate;
+    let most = (MAX_PART_S * bars as f32 / seconds).min(MAX_PART_BARS) as usize;
+    sections::complete_verse(&described, &mut bounds, &mut groups, most);
     let names = sections::names(&described, &bounds, &groups);
 
     let env = envelope(song);
@@ -60,6 +67,5 @@ pub fn structure(song: &[f32], rate: f32, beats_per_bar: u32) -> Option<Structur
         .zip(groups.iter().zip(names))
         .map(|(b, (&group, name))| Section { start: at(b[0]), end: at(b[1]), bars: (b[1] - b[0]) as u32, group, name })
         .collect();
-    let seconds = (downbeats[bars] - downbeats[0]) * f.hop / rate;
     Some(Structure { bpm: 60.0 * (bars * meter) as f32 / seconds, beats_per_bar: meter as u32, sections })
 }

@@ -3,7 +3,7 @@ use crate::{Guitar, looper::Desk, song};
 use anyhow::{Result, anyhow, ensure};
 use fx::{
     clock::BarClock,
-    looper::{LoopCommand, LoopState, MAX_BARS, MAX_GAIN, MAX_SLOT_S, SLOTS, seam_frames},
+    looper::{LoopCommand, LoopState, MAX_GAIN, MAX_LOADED_S, SLOTS, seam_frames},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, Weak, atomic::Ordering::Relaxed};
@@ -49,6 +49,7 @@ pub(super) struct PartVersion {
     generation: u64,
     edits: u64,
     revision: u64,
+    gain: f32,
 }
 
 impl PartVersion {
@@ -58,7 +59,13 @@ impl PartVersion {
             generation: desk.generation(),
             edits: desk.slot_edits(slot),
             revision: state.slot_revision[slot].load(Relaxed),
+            gain: state.slot_gain[slot].get(),
         }
+    }
+
+    /// As `matches`, and at the same volume: the other device has the part exactly as it is now.
+    pub fn is_current(&self, desk: &Desk, slot: usize) -> bool {
+        self.matches(desk, slot) && desk.attached().is_some_and(|(_, state)| state.slot_gain[slot].get() == self.gain)
     }
 
     pub fn matches(&self, desk: &Desk, slot: usize) -> bool {
@@ -80,14 +87,14 @@ impl Header {
                 && (1..=16).contains(&self.meter)
                 && (30.0..=300.0).contains(&self.bpm)
                 && (0.0..=MAX_GAIN).contains(&self.gain)
-                && (1..=MAX_BARS).contains(&(self.bars as u64))
+                && self.bars > 0
                 && !self.name.trim().is_empty()
                 && self.name.len() <= 256,
             "Invalid loop"
         );
         let frames = BarClock::new(self.rate as f32, self.bpm, self.meter).samples_per_bar() * self.bars as u64;
         ensure!(
-            frames <= self.rate as u64 * MAX_SLOT_S as u64
+            frames <= self.rate as u64 * MAX_LOADED_S as u64
                 && (frames..=frames + seam_frames(self.rate as f32)).contains(&(self.bytes as u64 / 8))
                 && self.bytes.is_multiple_of(8),
             "Invalid loop length"
@@ -130,7 +137,7 @@ pub(super) fn export(desk: &Mutex<Desk>, slot: usize) -> Result<(Header, Vec<u8>
         bpm: state.bpm,
         meter: state.beats_per_bar,
         bytes: frames as usize * 8,
-        gain: state.slot_gain[slot],
+        gain: version.gain,
     };
     header.validate()?;
     let data = pcm[..frames as usize * 2].iter().flat_map(|f| f.to_le_bytes()).collect();
@@ -197,6 +204,7 @@ impl Incoming {
                 bars: h.bars,
                 bpm: h.bpm,
                 meter: h.meter,
+                gain: h.gain,
             })
             .map_err(anyhow::Error::msg)?;
             (destination, d.generation(), d.slot_edits(destination), before)
@@ -213,7 +221,6 @@ impl Incoming {
                 && version.matches(&d, destination)
             {
                 let name = d.name_part(destination, &h.name, &bars).map_err(anyhow::Error::msg)?;
-                d.volume(destination, h.gain).map_err(anyhow::Error::msg)?;
                 return Ok(Received { source: h.slot, destination, name, version });
             }
         }
@@ -265,11 +272,9 @@ fn transfer_resamples_checks_chunks_and_preserves_existing_loops() -> Result<()>
                     looper.command(cmd, &mut io);
                     let mut l = [0.; 2048];
                     looper.process(&mut l, &mut [0.; 2048], &mut io);
-                    assert!(l.iter().any(|s| s.abs() > 0.1));
-                    // The volume comes last.
-                    if looper.state().snapshot().slot_gain[0] == 0.5 {
-                        return;
-                    }
+                    assert!(l.iter().any(|s| s.abs() > 0.05));
+                    assert_eq!(looper.state().snapshot().slot_gain[0], 0.5, "from its first note");
+                    return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
@@ -278,6 +283,24 @@ fn transfer_resamples_checks_chunks_and_preserves_existing_loops() -> Result<()>
     })?;
     assert_eq!((state.snapshot().playing, state.snapshot().slot_gain[0]), (Some(0), 0.5));
     assert_eq!(desk.lock().unwrap().slots().find("Verse"), Some(0));
+    Ok(())
+}
+
+#[test]
+fn a_part_with_another_volume_is_sent_again_but_stays_the_same_part() -> Result<()> {
+    use fx::looper::Looper;
+
+    let (mut desk, mut io, _reports) = Desk::new();
+    let mut looper = Looper::new(8000.);
+    let state = looper.state();
+    desk.attach(8000., state.clone());
+    let sent = PartVersion::new(&desk, &state, 0);
+    assert!(sent.is_current(&desk, 0));
+    desk.volume(0, 0.5).map_err(anyhow::Error::msg)?;
+    looper.command(io.next_command().unwrap().0, &mut io);
+    looper.process(&mut [0.; 128], &mut [0.; 128], &mut io);
+    assert!(!sent.is_current(&desk, 0));
+    assert!(sent.matches(&desk, 0));
     Ok(())
 }
 

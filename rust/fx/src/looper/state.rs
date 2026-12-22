@@ -16,6 +16,8 @@ pub struct LoopState {
     pub counting_in: AtomicBool,
     pub recording: AtomicI32,
     pub playing: AtomicI32,
+    /// A loop is still heard on its way out.
+    pub fading: AtomicBool,
     pub queued: AtomicI32,
     /// Bar within the playing loop, or since the take began.
     pub bar: AtomicU32,
@@ -47,6 +49,7 @@ pub struct LoopSnapshot {
     pub counting_in: bool,
     pub recording: Option<usize>,
     pub playing: Option<usize>,
+    pub fading: bool,
     pub queued: Option<usize>,
     pub bar: u32,
     pub bars: u32,
@@ -72,6 +75,7 @@ impl Default for LoopState {
             counting_in: AtomicBool::new(false),
             recording: AtomicI32::new(-1),
             playing: AtomicI32::new(-1),
+            fading: AtomicBool::new(false),
             queued: AtomicI32::new(-1),
             bar: AtomicU32::new(0),
             bars: AtomicU32::new(0),
@@ -98,6 +102,7 @@ impl LoopState {
             counting_in: self.counting_in.load(Relaxed),
             recording: slot(&self.recording),
             playing: slot(&self.playing),
+            fading: self.fading.load(Relaxed),
             queued: slot(&self.queued),
             bar: self.bar.load(Relaxed),
             bars: self.bars.load(Relaxed),
@@ -126,6 +131,7 @@ impl Looper {
         let recording = self.take.filter(|t| t.start <= self.now).or(self.finishing.filter(|t| t.end() > self.now));
         st.recording.store(slot(recording.map(|t| t.slot)), Relaxed);
         st.playing.store(slot(self.voice.map(|v| v.slot)), Relaxed);
+        st.fading.store(self.fading.is_some(), Relaxed);
         st.queued.store(slot(self.queued.map(|q| q.0)), Relaxed);
         let (bar_in, bars) = match (self.voice, recording) {
             (Some(v), _) if self.slots[v.slot].len > 0 => {
@@ -147,7 +153,7 @@ impl Looper {
         st.beats_per_bar.store(self.clock.beats_per_bar, Relaxed);
         st.metronome.store(self.metronome, Relaxed);
         st.frame.store(self.now, Relaxed);
-        st.song_part.store(slot(self.song.and_then(|s| s.at)), Relaxed);
+        st.song_part.store(slot(self.song.as_ref().and_then(|s| s.at)), Relaxed);
         let undo = self.undo.as_ref().filter(|u| self.undo_refusal(u).is_none());
         st.undo.store(slot(undo.map(|u| u.slot)), Relaxed);
         for (i, s) in self.slots.iter().enumerate() {

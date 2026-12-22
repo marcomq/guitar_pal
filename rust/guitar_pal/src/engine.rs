@@ -37,8 +37,8 @@ const SPEECH_SAMPLES: usize = 2 * fx::listen::RATE as usize;
 /// A quarter second of (microphone, output) pairs for the display; the UI reads it every frame, and drops what
 /// it missed.
 const DISPLAY_SECONDS: f32 = 0.25;
-/// A loop of 60 s goes out in a fraction of this.
-const EXPORT_WAIT: Duration = Duration::from_secs(5);
+/// The looper hands out 2 s a callback: a song of 12 minutes takes 4 s, more with large callbacks.
+const EXPORT_WAIT: Duration = Duration::from_secs(20);
 // There is one export ring per running engine. Saving and sharing use the same ring.
 static EXPORT: Mutex<()> = Mutex::new(());
 
@@ -271,7 +271,7 @@ impl Guitar {
                 if revision != revisions[slot] || now.slot_bars[slot] != bars || !same_grid {
                     return Err(Error::Song("a part changed meanwhile, please export again".into()));
                 }
-                Ok(LoopCopy { slot, audio: pcm[..2 * frames as usize].into(), bars, gain: st.slot_gain[slot] })
+                Ok(LoopCopy { slot, audio: pcm[..2 * frames as usize].into(), bars, gain: now.slot_gain[slot] })
             };
             let loops: Result<Vec<LoopCopy>> = what.slots().into_iter().map(copy).collect();
             let written = loops.and_then(|loops| {

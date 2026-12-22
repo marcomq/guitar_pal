@@ -34,7 +34,9 @@ const HEARING_FROM_S: f32 = 3.0;
 /// How long a capture may take to come back: the ring copies 2 s a callback.
 const CAPTURE_WAIT: Duration = Duration::from_secs(3);
 /// The ring is overwritten while it is copied: a take reaches back at most this far.
-const MAX_TAKE_S: f32 = RING_S - 2.0;
+const MAX_TAKE_S: f32 = RING_S - 4.0;
+/// While listening, only this much is looked at: it is copied and analysed again every `HEARING_EVERY`.
+const HEARING_S: f32 = 58.0;
 const POLL: Duration = Duration::from_millis(5);
 
 /// What the record button does; the UI keeps these (settings.cfg) and sends them on start.
@@ -203,7 +205,6 @@ impl Worker {
     }
 
     fn record_fallback(&mut self, st: &LoopSnapshot, into: Option<usize>) {
-        self.kept = None;
         let Some(slot) = into.or_else(|| free_slot(st)) else {
             return self.say(LoopStatus::Missed { why: "full".into() });
         };
@@ -228,14 +229,14 @@ impl Worker {
                     None => LoopCommand::Record { slot, buffer },
                 };
                 if desk.command(record).is_ok() {
-                    self.armed = Some(Armed::Recording { slot });
+                    (self.armed, self.kept) = (Some(Armed::Recording { slot }), None);
                 }
                 return;
             }
             let _ = desk.tempo(self.settings.bpm, self.settings.beats_per_bar);
         }
         if desk.act(LoopAction::Record, Some(&name)).is_ok() {
-            self.armed = Some(Armed::Recording { slot });
+            (self.armed, self.kept) = (Some(Armed::Recording { slot }), None);
         }
     }
 
@@ -248,7 +249,7 @@ impl Worker {
         }
         self.armed = Some(Armed::Listening { from, heard_at: Instant::now(), into, generation });
         let bpb = if alone(&st, into) { self.settings.beats_per_bar } else { st.beats_per_bar };
-        let from = from.max(st.frame.saturating_sub((MAX_TAKE_S * rate) as u64));
+        let from = from.max(st.frame.saturating_sub((HEARING_S * rate) as u64));
         let Some(stereo) = self.capture(rate, from, st.frame) else { return };
         let mono = mono(&stereo);
         if let Some(a) = repeat::analyse(&mono, rate, mono.len(), &self.search(bpb)) {

@@ -1,32 +1,23 @@
-//! A finished song to play along with, from a WAV or MP3 file: decoded, with its sections found
-//! (`fx::structure`), kept whole, or turned into parts for the looper.
-//!
-//! ```text
-//!   imports/My Song/song.mp3        the file as it was
-//!   imports/My Song/sections.json   tempo, meter, and the sections as the player named them
-//! ```
+//! A finished song from a WAV or MP3 file: decoded, with its sections found (`fx::structure`), and turned into
+//! loops for the looper: the whole song as one, or every different section.
 
 mod decode;
 mod parts;
 #[cfg(test)]
 mod tests;
 
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
 use fx::backing::{Span, Track};
-use serde::{Deserialize, Serialize};
 
 use crate::Result;
-use crate::song::{err, folder, io};
 
-const FILE: &str = "sections.json";
 /// The name of the only section when none were found.
 const WHOLE: &str = "Song";
 
 /// A section as it is shown and may be renamed; sections of one name are the same part.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Part {
     pub name: String,
     /// Sections that sound the same have the same number.
@@ -37,13 +28,11 @@ pub struct Part {
     pub bars: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Sheet {
     /// 0 when no beat was found.
     pub bpm: f32,
     pub beats_per_bar: u32,
-    /// The song's file, beside this one.
-    pub file: String,
     pub sections: Vec<Part>,
 }
 
@@ -79,37 +68,9 @@ impl Import {
                 (0.0, vec![whole])
             }
         };
-        let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let file = if extension.is_empty() { "song".into() } else { format!("song.{extension}") };
-        Ok(Self { sheet: Sheet { bpm, beats_per_bar, file, sections }, rate, audio })
-    }
-
-    /// The song kept as `name` in `dir`, with the sections as they were saved.
-    pub fn reopen(dir: &Path, name: &str, rate: u32) -> Result<Self> {
-        let at = folder(dir, name)?;
-        let text = fs::read_to_string(at.join(FILE)).map_err(io)?;
-        let mut sheet: Sheet = serde_json::from_str(&text).map_err(|e| err(format!("{name}: {e}")))?;
-        // The file is a plain name: a sheet must not lead out of its folder.
-        let file = Path::new(&sheet.file).file_name().ok_or_else(|| err(format!("{name}: no song file")))?;
-        let file = file.to_string_lossy().into_owned();
-        let audio = to_i16(&decode::decode(&at.join(&file), rate)?);
-        sheet.file = file;
+        let mut sheet = Sheet { bpm, beats_per_bar, sections };
+        sheet.join_until_it_fits();
         Ok(Self { sheet, rate, audio })
-    }
-
-    /// Keeps the song whole as `name` in `dir`: a copy of `original` and the sections.
-    pub fn keep(&self, original: &Path, dir: &Path, name: &str) -> Result<()> {
-        let at = folder(dir, name)?;
-        fs::create_dir_all(&at).map_err(io)?;
-        let file = at.join(&self.sheet.file);
-        // Copying a file onto itself would empty it.
-        let same = matches!((original.canonicalize(), file.canonicalize()), (Ok(a), Ok(b)) if a == b);
-        if !same {
-            fs::copy(original, file).map_err(io)?;
-        }
-        let text = serde_json::to_string_pretty(&self.sheet).map_err(|e| err(e.to_string()))?;
-        // Last: only a folder with this file counts as a song.
-        fs::write(at.join(FILE), text).map_err(io)
     }
 
     pub fn seconds(&self) -> f64 {
@@ -130,15 +91,6 @@ impl Import {
         let sections = self.sheet.sections.iter().map(|p| self.span(p)).collect();
         Box::new(Track { audio: self.audio.clone(), sections })
     }
-}
-
-/// The songs kept in `dir`, sorted by name.
-pub fn list(dir: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
-    let kept = entries.flatten().filter(|e| e.path().join(FILE).is_file());
-    let mut names: Vec<String> = kept.filter_map(|e| e.file_name().into_string().ok()).collect();
-    names.sort_by_key(|n| n.to_lowercase());
-    names
 }
 
 fn to_i16(audio: &[f32]) -> Arc<[i16]> {

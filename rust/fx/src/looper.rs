@@ -2,7 +2,7 @@
 //! switched on bar lines. Names live on the control side; here a slot is an index.
 //!
 //! ```text
-//!   input ──► ring (last 60 s, always) ──copy [start + offset, end + seam)──► slot buffer
+//!   input ──► ring (last 3 min, always) ──copy [start + offset, end + seam)──► slot buffer
 //!   slot buffer ──► voice (one playing, one fading out) ──► + output     metronome clicks ──► + output
 //! ```
 //!
@@ -49,19 +49,21 @@ pub use api::{LoopCommand, LoopEvent, Refusal, Sink, Switch};
 pub use state::{LoopSnapshot, LoopState};
 
 pub const SLOTS: usize = 8;
-pub const MAX_BARS: u64 = 32;
-/// Upper bound for one slot, whatever the tempo: 60 s of stereo are 23 MB at 48 kHz.
-pub const MAX_SLOT_S: f32 = 60.0;
-/// 16 bars of 4/4 at 90 BPM are 43 s.
-pub const RING_S: f32 = 60.0;
+pub const MAX_BARS: u64 = 128;
+/// Upper bound for a recorded slot, whatever the tempo: 3 minutes of stereo are 69 MB at 48 kHz.
+pub const MAX_SLOT_S: f32 = 180.0;
+/// A loop that is loaded instead of recorded can be a whole song: 12 minutes, filled up to whole bars.
+pub const MAX_LOADED_S: f32 = 780.0;
+/// The longest take, and room for what is played while it is copied out.
+pub const RING_S: f32 = MAX_SLOT_S + 4.0;
 const SEAM_S: f32 = 0.005;
 /// The first pass of a voice fades in this fast, against a click when the take starts mid-wave.
 const ENTRY_S: f32 = 0.001;
 const CLICK_S: f32 = 0.03;
 const CLICK_GAIN: f32 = 0.25;
-/// Audio an export copies per callback: 0.2 MB at 48 kHz, so a 30 s loop is out in 60 callbacks.
-const EXPORT_S: f32 = 0.5;
-/// Audio a capture copies per callback: 0.8 MB at 48 kHz, a full ring in 30 callbacks.
+/// Audio an export copies per callback: 0.8 MB at 48 kHz, a song of 3 minutes in 90 callbacks.
+const EXPORT_S: f32 = 2.0;
+/// Audio a capture copies per callback: 0.8 MB at 48 kHz, a full ring in 92 callbacks.
 const CAPTURE_S: f32 = 2.0;
 /// The loudest a part can be set to, relative to how it was recorded.
 pub const MAX_GAIN: f32 = 2.0;
@@ -70,12 +72,19 @@ pub const MAX_FADE_S: f32 = 30.0;
 /// Time constant of a part's volume on its way to a new setting.
 const GAIN_MS: f32 = 10.0;
 /// Parts of a song.
-pub const SONG_PARTS: usize = 16;
+pub const SONG_PARTS: usize = 64;
 
 /// A buffer for one slot at this tempo: `MAX_BARS` bars or `MAX_SLOT_S`, whichever is shorter, plus the seam.
 /// Allocate it off the audio thread.
 pub fn slot_buffer(rate: f32, bpm: f32, beats_per_bar: u32) -> Box<[f32]> {
     vec![0.0; 2 * capacity_frames(&BarClock::new(rate, bpm, beats_per_bar)) as usize].into_boxed_slice()
+}
+
+/// A buffer an export of `bars` bars fits in.
+pub fn export_buffer(rate: f32, bpm: f32, beats_per_bar: u32, bars: u32) -> Box<[f32]> {
+    let clock = BarClock::new(rate, bpm, beats_per_bar);
+    let frames = capacity_frames(&clock).max(bars as u64 * clock.samples_per_bar() + seam_frames(rate));
+    vec![0.0; 2 * frames as usize].into_boxed_slice()
 }
 
 fn capacity_frames(clock: &BarClock) -> u64 {
@@ -89,7 +98,6 @@ pub fn seam_frames(rate: f32) -> u64 {
     (SEAM_S * rate) as u64
 }
 
-#[derive(Default)]
 struct Slot {
     buffer: Option<Box<[f32]>>,
     /// Loop length in frames; 0 while empty or recording.
@@ -101,6 +109,20 @@ struct Slot {
     recorded_bars: u32,
     suggested_bars: u32,
     bar_energy: [f32; MAX_BARS as usize],
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            buffer: None,
+            len: 0,
+            copied: 0,
+            start: 0,
+            recorded_bars: 0,
+            suggested_bars: 0,
+            bar_energy: [0.0; MAX_BARS as usize],
+        }
+    }
 }
 
 /// What `LoopCommand::Undo` brings back into `slot`, at the tempo it was recorded in.
@@ -239,7 +261,7 @@ pub struct Looper {
 }
 
 impl Looper {
-    /// Allocates the ring: 60 s of stereo, 23 MB at 48 kHz.
+    /// Allocates the ring: 184 s of stereo, 71 MB at 48 kHz.
     pub fn new(rate: f32) -> Self {
         let ring_frames = (RING_S * rate) as usize;
         Self {
@@ -334,8 +356,8 @@ impl Looper {
     pub fn command_late(&mut self, cmd: LoopCommand, late: u64, sink: &mut impl Sink) {
         match cmd {
             LoopCommand::Align { downbeat } => self.align(downbeat),
-            LoopCommand::Receive { slot, audio, bars, bpm, meter, revision, replace } => {
-                self.receive(slot, audio, bars, bpm, meter, revision, replace, sink)
+            LoopCommand::Receive { slot, audio, bars, bpm, meter, gain, revision, replace } => {
+                self.receive(slot, audio, bars, bpm, meter, gain, revision, replace, sink)
             }
             LoopCommand::Tempo { bpm, beats_per_bar } => self.set_tempo(bpm, beats_per_bar, sink),
             LoopCommand::Record { slot, buffer } => self.record(slot, buffer, late, None, sink),
@@ -413,7 +435,7 @@ impl Looper {
             if self.origin.is_some() {
                 self.on_bar_line(sink);
             }
-            if self.song.is_some_and(|s| s.next == self.now) {
+            if self.song.as_ref().is_some_and(|s| s.next == self.now) {
                 self.next_part(sink);
             }
             let (mut pl, mut pr) = (0.0, 0.0);
@@ -447,9 +469,7 @@ impl Looper {
             && self.copy(t, self.now)
         {
             self.finishing = None;
-            if t.trim_quiet {
-                self.grid_take_event(t.slot, sink);
-            }
+            self.drop_quiet_bars(t, sink);
         }
         if let Some(t) = self.take {
             self.copy(t, self.now);
@@ -465,7 +485,7 @@ impl Looper {
         let new_take = self.take.is_some_and(|t| t.start == now);
         if let Some(t) = self.take.filter(|t| t.end() == now) {
             self.take = None;
-            self.finish(t);
+            self.finish(t, sink);
         }
         if let Some(t) = self.finishing.filter(|t| t.end() == now) {
             self.recorded(t, self.stop_at != Some(now) && !new_take, sink);

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage: ./build.sh test | demo | godot | android | release | install | log | version
+# Usage: ./build.sh test | test-ui | demo | godot | android | release | install | log | version
 # android: debug APK in build/; install: also installs it. demo: renders build/demo-*.wav to listen to.
 # release: signed with GODOT_ANDROID_KEYSTORE_RELEASE_PATH / _USER / _PASSWORD. The version comes from
 # rust/Cargo.toml; bump it, then tag the release as v<version>. version/code is major*10000 + minor*100 + patch,
@@ -20,6 +20,17 @@ run_godot() {
     cp "rust/target/release/$LIB.dylib" godot/bin/macos/
     (cd godot && "$GODOT" --headless --import)
     "$GODOT" --path godot
+}
+
+# The screens, without a window or the audio engine. A script error doesn't fail Godot, hence the look at its output.
+test_ui() {
+    (cd godot && "$GODOT" --headless --import > /dev/null 2>&1) || true
+    out=$("$GODOT" --headless --path godot --script res://tests/ui_test.gd --quit-after 5000 2>&1) || true
+    if ! echo "$out" | grep -q '^UI tests: ok$' || echo "$out" | grep -q 'SCRIPT ERROR'; then
+        echo "$out" >&2
+        exit 1
+    fi
+    echo "UI tests: ok"
 }
 
 demo() {
@@ -63,7 +74,8 @@ build_android() {
 }
 
 case "${1:-}" in
-    test) (cd rust && cargo test --workspace) ;;
+    test) test_ui && (cd rust && cargo test --workspace) ;;
+    test-ui) test_ui ;;
     demo) demo ;;
     godot) run_godot ;;
     android) build_android ;;
@@ -72,5 +84,5 @@ case "${1:-}" in
     # A standalone call, so `set -e` stops on a failed build instead of installing an old APK.
     install) build_android && adb install -r "$APK" ;;
     log) adb logcat -s guitar_pal godot ;;
-    *) echo "usage: $0 test | demo | godot | android | release | install | log | version" >&2; exit 1 ;;
+    *) echo "usage: $0 test | test-ui | demo | godot | android | release | install | log | version" >&2; exit 1 ;;
 esac

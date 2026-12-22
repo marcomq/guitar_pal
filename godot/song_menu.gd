@@ -22,10 +22,10 @@ func setup(song: Song, name_of: Callable) -> void:
 	title = "Song order"
 	ok_button_text = "Done"
 	var box := Ui.column(self, 14)
-	Ui.label(box, "Tap: more often (×1 … ×4).  Hold: remove.", 20)
+	Ui.dialog_label(box, "Tap: more often (×1 … ×4).  Hold: remove.", 20)
 	_entries = HFlowContainer.new()
 	box.add_child(_entries)
-	Ui.label(box, "Add:", 20)
+	Ui.dialog_label(box, "Add:", 20)
 	_add = HFlowContainer.new()
 	box.add_child(_add)
 	Ui.button(box, "As recorded", func() -> void:

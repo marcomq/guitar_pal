@@ -9,7 +9,8 @@ impl Looper {
             return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Slot });
         }
         let received = matches!(why, Clearing::Forgotten);
-        if self.taking(slot) && (!received || self.take.is_some() || self.finishing.is_some()) {
+        let recording = [self.take, self.finishing].iter().flatten().any(|t| t.slot == slot);
+        if recording || (self.taking(slot) && !received) {
             return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Busy });
         }
         if matches!(why, Clearing::Deleted) && self.holds(slot) {
@@ -88,6 +89,11 @@ impl Looper {
 
     /// A new recording is about to go into `slot`: the loop there is kept, but one deleted earlier is not its past.
     pub(super) fn make_room(&mut self, slot: usize, sink: &mut impl Sink) {
+        if let Some(why) = self.clearing[slot].take()
+            && why != Clearing::ToRecord
+        {
+            self.clear(slot, why, sink);
+        }
         self.reset_volume_of_new_part(slot);
         let deleted = |u: &Undo| u.slot == slot && matches!(u.before, Before::Loop { deleted: true, .. });
         if self.undo.as_ref().is_some_and(deleted) {
