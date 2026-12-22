@@ -36,6 +36,7 @@ async fn listen(keys: &Keys, peer: Option<&str>, port: u16) -> Result<ZeroMqOmqC
     .await
 }
 
+/// Replies with a JSON status line followed by the raw result bytes.
 async fn answer(
     server: &mut ZeroMqOmqConsumer,
     handle: impl FnOnce(&[u8]) -> Result<Vec<u8>> + Send + 'static,
@@ -43,9 +44,16 @@ async fn answer(
     let batch = server.receive_batch(1).await?;
     let request = batch.messages.into_iter().next().context("Empty ZeroMQ batch")?;
     let result = tokio::task::spawn_blocking(move || handle(&request.payload)).await?.map_err(|e| e.to_string());
-    let response = CanonicalMessage::from_vec(serde_json::to_vec(&result)?);
-    (batch.commit)(vec![MessageDisposition::Reply(response)]).await?;
-    Ok(result.is_ok())
+    let ok = result.is_ok();
+    let (status, body) = match result {
+        Ok(body) => (Ok(()), body),
+        Err(error) => (Err(error), vec![]),
+    };
+    let mut frame = serde_json::to_vec::<Result<(), String>>(&status)?;
+    frame.push(b'\n');
+    frame.extend_from_slice(&body);
+    (batch.commit)(vec![MessageDisposition::Reply(CanonicalMessage::from_vec(frame))]).await?;
+    Ok(ok)
 }
 
 pub(super) async fn serve(shared: Arc<Shared>, keys: &Keys, peer: &str) -> Result<()> {
@@ -138,8 +146,10 @@ impl Client {
         let sent = self.publisher.send_batch(vec![CanonicalMessage::from_vec(data)]).await?;
         let SentBatch::Partial { responses: Some(messages), failed } = sent else { bail!("Mac did not reply") };
         ensure!(failed.is_empty() && messages.len() == 1, "Mac did not confirm request");
-        serde_json::from_slice::<Result<Vec<u8>, String>>(&messages[0].payload)?
-            .map_err(|error| PeerRejected(error).into())
+        let reply = &messages[0].payload;
+        let end = reply.iter().position(|b| *b == b'\n').context("Missing reply header")?;
+        serde_json::from_slice::<Result<(), String>>(&reply[..end])?.map_err(PeerRejected)?;
+        Ok(reply[end + 1..].to_vec())
     }
 }
 
