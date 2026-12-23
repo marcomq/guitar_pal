@@ -5,10 +5,12 @@
 # release: signed with GODOT_ANDROID_KEYSTORE_RELEASE_PATH / _USER / _PASSWORD. The version comes from
 # rust/Cargo.toml; bump it, then tag the release as v<version>. version/code is major*10000 + minor*100 + patch,
 # so minor and patch must stay below 100.
+# FEATURES="share voice" in the environment builds these optional features into the app, see README.md.
 set -eu
 cd "$(dirname "$0")"
 GODOT="${GODOT:-godot}"
 NDK="${ANDROID_NDK_HOME:-/opt/homebrew/share/android-commandlinetools/ndk/29.0.14206865}"
+FEATURES="${FEATURES:-}"
 APK=build/guitar_pal.apk
 LIB=libguitar_pal_godot
 
@@ -20,7 +22,7 @@ build_lib() {
         MINGW* | MSYS*) os=windows; file=${LIB#lib}.dll ;;
         *) echo "unsupported OS: $(uname -s)" >&2; exit 1 ;;
     esac
-    (cd rust && cargo build --release -p guitar_godot)
+    (cd rust && cargo build --release -p guitar_godot --features "$FEATURES")
     mkdir -p "godot/bin/$os"
     # A new file, not an overwrite: macOS kills a process that maps a signed library changed in place.
     rm -f "godot/bin/$os/$file"
@@ -99,11 +101,21 @@ sync_version() {
     mv godot/export_presets.cfg.tmp godot/export_presets.cfg
 }
 
+# Android permissions only for what is built in: the network for share and voice, the camera for share's QR code.
+sync_permissions() {
+    internet=false camera=false
+    case "$FEATURES" in *share*) internet=true camera=true ;; *voice*) internet=true ;; esac
+    sed -E "s/^(permissions\/internet)=.*/\1=$internet/; s/^(permissions\/camera)=.*/\1=$camera/" \
+        godot/export_presets.cfg > godot/export_presets.cfg.tmp
+    mv godot/export_presets.cfg.tmp godot/export_presets.cfg
+}
+
 # Godot extension for arm64 Android, then the APK.
 build_android() {
     sync_version
+    sync_permissions
     export ANDROID_NDK_HOME="$NDK"
-    (cd rust && cargo ndk -t arm64-v8a --platform 26 build --release -p guitar_godot)
+    (cd rust && cargo ndk -t arm64-v8a --platform 26 build --release -p guitar_godot --features "$FEATURES")
     mkdir -p godot/bin/android build
     out=rust/target/aarch64-linux-android/release
     # The unstripped library stays in $out, for ndk-stack.
@@ -113,7 +125,7 @@ build_android() {
 }
 
 case "${1:-}" in
-    test) test_ui && (cd rust && cargo test --workspace) ;;
+    test) test_ui && (cd rust && cargo test --workspace --features guitar_pal/share) ;;
     test-ui) test_ui ;;
     demo) demo ;;
     godot) run_godot ;;

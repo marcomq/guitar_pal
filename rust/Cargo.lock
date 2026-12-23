@@ -1165,7 +1165,6 @@ dependencies = [
  "mq-bridge",
  "mq-bridge-onnx",
  "ndk-context",
- "omq-tokio",
  "ort",
  "qrcode",
  "rqrr",
@@ -1623,9 +1622,9 @@ dependencies = [
 
 [[package]]
 name = "mq-bridge"
-version = "2.1.0"
+version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6051543b0b2ffa96efcedf7447e2773508529f0a07283f9b0468f2f6cc4516ab"
+checksum = "8977f6c78898ee013ceac9895e17c73e8fe38b2b3f3c7c9eb9590ff3f8f54130"
 dependencies = [
  "anyhow",
  "async-channel",

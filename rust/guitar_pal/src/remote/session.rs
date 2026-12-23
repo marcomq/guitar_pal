@@ -272,7 +272,7 @@ pub(super) async fn host(s: Arc<Shared>, dir: &Path, address: Option<std::net::I
         let invite = Invitation {
             version: Some(VERSION),
             address: std::net::SocketAddrV4::new(address, 50051),
-            server_key: keys.public(),
+            server_key: keys.public.clone(),
             token: nonce()?,
         };
         s.view.lock().unwrap().invitation = serde_json::to_string(&invite)?;

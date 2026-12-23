@@ -8,7 +8,7 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use mq_bridge::{
     CanonicalMessage,
-    endpoints::zeromq::{ZeroMqOmqConsumer, ZeroMqOmqPublisher},
+    endpoints::zeromq::{ZeroMqOmqConsumer, ZeroMqOmqPublisher, curve},
     models::{ZeroMqConfig, ZeroMqCurveConfig, ZeroMqFormat, ZeroMqSocketType},
     traits::{MessageConsumer, MessageDisposition, MessagePublisher, SentBatch},
 };
@@ -26,7 +26,7 @@ async fn listen(keys: &Keys, peer: Option<&str>, port: u16) -> Result<ZeroMqOmqC
         socket_type: Some(ZeroMqSocketType::Rep),
         format: ZeroMqFormat::Raw,
         curve: Some(ZeroMqCurveConfig {
-            secret_key: keys.0.to_z85(),
+            secret_key: keys.secret.clone(),
             allowed_clients: peer.into_iter().map(str::to_owned).collect(),
             ..Default::default()
         }),
@@ -86,7 +86,7 @@ pub(super) async fn enroll(keys: &Keys, token: String) -> Result<String> {
                 let (version, provided, key): (Version, String, String) =
                     serde_json::from_slice(data).context("Invalid or unversioned Guitar Pal pairing request")?;
                 version.check()?;
-                ensure!(provided == secret && omq_tokio::CurvePublicKey::from_z85(&key).is_ok(), "Invalid invitation");
+                ensure!(provided == secret && curve::validate_public_z85(&key).is_ok(), "Invalid invitation");
                 tx.send(key).map_err(|_| anyhow::anyhow!("Pairing expired"))?;
                 Ok(vec![])
             })
@@ -113,7 +113,7 @@ impl Client {
             format: ZeroMqFormat::Raw,
             request_timeout_ms: Some(if cfg!(test) { 1200 } else { 6000 }),
             curve: Some(ZeroMqCurveConfig {
-                secret_key: keys.0.to_z85(),
+                secret_key: keys.secret.clone(),
                 server_key: Some(invite.server_key.clone()),
                 ..Default::default()
             }),
@@ -132,7 +132,7 @@ impl Client {
         let mut pairing = invite.clone();
         pairing.address.set_port(50052);
         let client = Self::connect(keys, &pairing).await?;
-        client.send(serde_json::to_vec(&(V1_0, &invite.token, keys.public()))?).await?;
+        client.send(serde_json::to_vec(&(V1_0, &invite.token, &keys.public))?).await?;
         Ok(())
     }
     pub async fn call(&self, op: Operation, payload: &[u8]) -> Result<Vec<u8>> {
@@ -162,10 +162,10 @@ async fn request_after_timeout_receives_its_own_reply() -> Result<()> {
     let invite = Invitation {
         version: Some(VERSION),
         address: address.to_string().parse()?,
-        server_key: mac.public(),
+        server_key: mac.public.clone(),
         token: String::new(),
     };
-    let mut server = listen(&mac, Some(&phone.public()), address.port()).await?;
+    let mut server = listen(&mac, Some(&phone.public), address.port()).await?;
     let client = Client::connect(&phone, &invite).await?;
     let respond = async {
         answer(&mut server, |_| {
@@ -196,7 +196,7 @@ async fn pair_and_reject_an_unknown_phone() -> Result<()> {
     let invite = Invitation {
         version: Some(VERSION),
         address: "127.0.0.1:50051".parse()?,
-        server_key: mac.public(),
+        server_key: mac.public.clone(),
         token: nonce()?,
     };
     let text = serde_json::to_string(&invite)?;
@@ -210,12 +210,12 @@ async fn pair_and_reject_an_unknown_phone() -> Result<()> {
         endpoint.address.set_port(50052);
         let incompatible = Client::connect(&stranger, &endpoint).await?;
         let version = serde_json::json!({"major": 2, "minor": 0});
-        let request = serde_json::to_vec(&(version, &invite.token, stranger.public()))?;
+        let request = serde_json::to_vec(&(version, &invite.token, &stranger.public))?;
         assert!(incompatible.send(request).await.unwrap_err().to_string().contains("Incompatible"));
         Client::pair(&phone, &invite).await
     };
     let (peer, ()) = tokio::try_join!(enroll(&mac, invite.token.clone()), pairing)?;
-    assert_eq!(peer, phone.public());
+    assert_eq!(peer, phone.public);
     let shared = Arc::new(Shared { songs_dir: dir.join("mac-songs"), ..Shared::default() });
     let (mut desk, mut io, _reports) = crate::looper::Desk::new();
     let mut looper = fx::looper::Looper::new(48000.);

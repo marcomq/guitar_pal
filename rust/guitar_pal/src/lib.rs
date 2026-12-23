@@ -16,6 +16,7 @@
 //! export     a part or the whole song as a WAV file, rendered faster than it plays
 //! import     a finished song from a WAV or MP3 file: its sections, kept whole or turned into parts
 //! backing    plays such a song beside the loops: commands to the audio thread, old songs back
+//! remote     the connection of a phone and a Mac over ZeroMQ, only with the feature `share`
 //! music      the mq-bridge middleware `music`: audio chunks → notes, chords, beats on [music.events]
 //! ```
 //!
@@ -36,6 +37,7 @@ mod listen;
 pub mod looper;
 pub mod music;
 mod platform;
+#[cfg(feature = "share")]
 pub mod remote;
 pub mod song;
 #[cfg(feature = "voice")]

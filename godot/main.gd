@@ -137,7 +137,7 @@ func _on_permission_result(permission: String, granted: bool) -> void:
 		if granted:
 			guitar.start()
 		else:
-			_info.text = "Microphone off. The connection to the Mac still works."
+			_info.text = "Microphone off." + (" The connection to the Mac still works." if guitar.has_share() else "")
 
 
 # --- Settings ---------------------------------------------------------------------------------------------
@@ -187,11 +187,14 @@ func _restore_defaults() -> void:
 func _build_ui() -> void:
 	_build_top()
 	var body := _build_pedal()
-	var remote := preload("res://remote.gd").new()
-	add_child(remote)
+	var remote: Window = null
+	if guitar.has_share():
+		remote = preload("res://remote.gd").new()
+		add_child(remote)
 	_build_header(body, remote)
 	_build_looper(body)
-	_build_transfer_status(body, remote)
+	if remote:
+		_build_transfer_status(body, remote)
 	_build_effects(body)
 	_build_menus()
 	_build_confirm()
@@ -280,7 +283,8 @@ func _build_pedal() -> VBoxContainer:
 	return _pedal_body
 
 
-## Lamp, title with the howl guard below it, and the buttons for the remote and the settings.
+## Lamp, title with the howl guard below it, and the buttons for the remote and the settings; `remote` is null
+## in a build without sharing.
 func _build_header(parent: Node, remote: Window) -> void:
 	var head := Ui.row(parent)
 	_lamp = Panel.new()
@@ -296,10 +300,11 @@ func _build_header(parent: Node, remote: Window) -> void:
 	title.autowrap_mode = TextServer.AUTOWRAP_OFF
 	_guard.setup(guitar)
 	titles.add_child(_guard)
-	var badge := _header_button(head, "LINK", 20, "Looper", Ui.PEDAL.darkened(0.35), func() -> void:
-		remote.popup_centered_clamped(Vector2i(640, 1050), 0.96))
-	remote.setup(guitar, badge)
-	remote.busy = _is_busy
+	if remote:
+		var badge := _header_button(head, "LINK", 20, "Looper", Ui.PEDAL.darkened(0.35), func() -> void:
+			remote.popup_centered_clamped(Vector2i(640, 1050), 0.96))
+		remote.setup(guitar, badge)
+		remote.busy = _is_busy
 	_header_button(head, "⚙", 32, "Settings", Color(0.15, 0.2, 0.2), _settings_menu.open)
 
 
@@ -575,7 +580,7 @@ func _on_part_released(i: int, held: float) -> void:
 		_open_part_menu(i)
 	elif _loop.get("playing", -1) != i:
 		guitar.loop_command("play", _name(i))
-	else:
+	elif guitar.has_share():
 		guitar.replay_shared_part(i)
 
 

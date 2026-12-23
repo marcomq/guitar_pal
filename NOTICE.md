@@ -29,9 +29,9 @@ tracking by dynamic programming", JNMR 2007).
 | godot-rust (gdext) | MPL-2.0 |
 | cpal | Apache-2.0 |
 | symphonia (MP3 decoder) | MPL-2.0 |
-| omq-tokio, omq-proto, omq-shm | ISC |
-| qrcode | MIT OR Apache-2.0 |
-| rqrr | (MIT OR Apache-2.0) AND ISC |
+| omq-tokio, omq-proto, omq-shm (only with the feature `share`) | ISC |
+| qrcode (only with `share`) | MIT OR Apache-2.0 |
+| rqrr (only with `share`) | (MIT OR Apache-2.0) AND ISC |
 | mq-bridge, mq-bridge-onnx, ort, parakeet-rs, tokio, serde, rtrb, realfft/rustfft, rubato, ureq, sha2, async-trait, thiserror and other crates | MIT and/or Apache-2.0 |
 | ONNX Runtime (downloaded by `ort` at build time) | MIT |
 | ring, rustls-webpki, untrusted (TLS for the model download) | ISC and others |

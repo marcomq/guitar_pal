@@ -1,11 +1,15 @@
 //! The QR code pins the Mac's CURVE public key. Private keys stay on their device.
 use super::protocol::Version;
-use anyhow::{Result, ensure};
-use omq_tokio::{CurveKeypair, CurvePublicKey, CurveSecretKey};
+use anyhow::{Context, Result, ensure};
+use mq_bridge::endpoints::zeromq::curve;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub(super) struct Keys(pub CurveSecretKey);
+/// This device's CURVE key pair, as Z85.
+pub(super) struct Keys {
+    pub secret: String,
+    pub public: String,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Invitation {
@@ -48,17 +52,16 @@ impl Keys {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("identity.key");
         if path.try_exists()? {
-            let key = CurveSecretKey::from_z85(&std::fs::read_to_string(path)?)
-                .map_err(|_| anyhow::anyhow!("Invalid device key"))?;
-            return Ok(Self(key));
+            return Self::from_secret(std::fs::read_to_string(path)?);
         }
-        let pair = CurveKeypair::generate();
-        save_bytes(&path, pair.secret.to_z85().as_bytes())?;
-        Ok(Self(pair.secret))
+        let secret = curve::generate_secret_z85();
+        save_bytes(&path, secret.as_bytes())?;
+        Self::from_secret(secret)
     }
 
-    pub fn public(&self) -> String {
-        self.0.derive_public().to_z85()
+    fn from_secret(secret: String) -> Result<Self> {
+        let public = curve::public_from_secret_z85(&secret).context("Invalid device key")?;
+        Ok(Self { secret, public })
     }
 }
 
@@ -91,7 +94,10 @@ impl Invitation {
             .version
             .ok_or_else(|| anyhow::anyhow!("Unversioned invitation. Update the Mac and generate a new QR code"))?
             .check_peer()?;
-        ensure!(invite.token.len() == 32 && CurvePublicKey::from_z85(&invite.server_key).is_ok(), "Invalid invitation");
+        ensure!(
+            invite.token.len() == 32 && curve::validate_public_z85(&invite.server_key).is_ok(),
+            "Invalid invitation"
+        );
         Ok(invite)
     }
 }

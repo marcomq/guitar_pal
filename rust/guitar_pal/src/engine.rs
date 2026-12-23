@@ -378,6 +378,11 @@ impl Guitar {
         cfg!(feature = "voice")
     }
 
+    /// Whether this build can share loops between a phone and a Mac (feature `share`).
+    pub fn has_share() -> bool {
+        cfg!(feature = "share")
+    }
+
     /// What the voice thread reported since the last call, from `[voice.status]`.
     pub fn voice_events(&self) -> Vec<VoiceStatus> {
         self.control.drain_voice()

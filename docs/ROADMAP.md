@@ -89,7 +89,8 @@ tempo, downbeat and cutting without a set grid (`fx::meter`), the fallback, the 
 
 ### Phase 4: DAW and accompaniment
 
-Guitar Pal on macOS hosts a paired phone through mq-bridge ZeroMQ with CURVE.
+With the optional feature `share`, Guitar Pal on macOS hosts a paired phone through mq-bridge ZeroMQ with CURVE.
+It was meant as the way to the DAW and is off by default since the control of Live was removed.
 The phone records clean parts and sends completed loops for playback on the Mac.
 
 Control of Ableton Live was removed: it relied on AbletonOSC, which accepts commands from the whole network

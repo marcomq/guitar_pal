@@ -5,6 +5,8 @@
 
 mod import;
 mod reports;
+#[cfg(feature = "share")]
+mod share;
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -12,8 +14,9 @@ use godot::classes::{INode, Node};
 use godot::prelude::*;
 use guitar_pal::audio::AudioOptions;
 use guitar_pal::looper::PART_NAMES;
-use guitar_pal::remote::{self, Remote};
-use guitar_pal::{Command, Export, Guitar, KNOBS, LoopAction, LoopStatus, TakeSettings};
+#[cfg(feature = "share")]
+use guitar_pal::remote::Remote;
+use guitar_pal::{Command, Export, Guitar, KNOBS, LoopAction, TakeSettings};
 
 struct GuitarExtension;
 
@@ -29,6 +32,7 @@ unsafe impl ExtensionLibrary for GuitarExtension {
 #[derive(GodotClass)]
 #[class(base = Node)]
 pub struct GuitarNode {
+    #[cfg(feature = "share")]
     remote: Option<Remote>,
     guitar: Option<Guitar>,
     /// The models' folder while the voice is on; it comes back when the audio is opened again.
@@ -44,6 +48,7 @@ pub struct GuitarNode {
 impl INode for GuitarNode {
     fn init(base: Base<Node>) -> Self {
         Self {
+            #[cfg(feature = "share")]
             remote: None,
             guitar: None,
             voice: None,
@@ -75,6 +80,7 @@ impl INode for GuitarNode {
             self.emit_music(music);
         }
         for event in looped {
+            #[cfg(feature = "share")]
             if let Some(remote) = &self.remote {
                 remote.event(&event);
             }
@@ -85,62 +91,6 @@ impl INode for GuitarNode {
 
 #[godot_api]
 impl GuitarNode {
-    #[func]
-    fn remote_init(&mut self, path: GString) -> GString {
-        match Remote::new(path.to_string().into()) {
-            Ok(r) => {
-                if let Some(g) = &self.guitar {
-                    r.attach(g);
-                }
-                self.remote = Some(r);
-                GString::new()
-            }
-            Err(e) => GString::from(&e.to_string()),
-        }
-    }
-
-    #[func]
-    fn remote_action(&mut self, action: GString, arg: GString, value: i32) -> GString {
-        let Some(remote) = self.remote.as_mut() else { return "Remote unavailable".into() };
-        let action = action.to_string();
-        let result = remote.action(&action, &arg.to_string(), value);
-        if let Some(g) = &self.guitar {
-            remote.attach(g);
-            if result.is_ok()
-                && action == "share"
-                && value != 0
-                && let Some(slot) = g.loop_state().playing
-            {
-                remote.event(&LoopStatus::Playing { slot });
-            }
-        }
-        result.err().map(|e| GString::from(&e.to_string())).unwrap_or_default()
-    }
-
-    #[func]
-    fn replay_shared_part(&self, slot: i64) {
-        if let Some(remote) = &self.remote
-            && let Ok(slot) = usize::try_from(slot)
-        {
-            remote.event(&LoopStatus::Playing { slot });
-        }
-    }
-
-    #[func]
-    fn remote_status(&self) -> GString {
-        self.remote.as_ref().map(|r| GString::from(&r.status())).unwrap_or_default()
-    }
-
-    #[func]
-    fn pairing_qr(&self, code: GString) -> PackedByteArray {
-        remote::qr(&code.to_string()).as_slice().into()
-    }
-
-    #[func]
-    fn pairing_scan(&self, width: i32, pixels: PackedByteArray) -> GString {
-        GString::from(&remote::scan(width as usize, pixels.as_slice()).unwrap_or_default())
-    }
-
     #[signal]
     fn started(mic: GString, sample_rate: i64, bluetooth: bool);
     #[signal]
@@ -340,9 +290,10 @@ impl GuitarNode {
     fn name_part(&mut self, slot: i64, name: GString) -> GString {
         let Some(guitar) = &self.guitar else { return "Start the looper first".into() };
         match guitar.name_part(slot as usize, &name.to_string()) {
-            Ok(actual) => {
+            Ok(_actual) => {
+                #[cfg(feature = "share")]
                 if let Some(remote) = &self.remote {
-                    remote.rename_part(slot as usize, actual);
+                    remote.rename_part(slot as usize, _actual);
                 }
                 GString::new()
             }
@@ -373,6 +324,12 @@ impl GuitarNode {
     #[func]
     fn has_voice(&self) -> bool {
         Guitar::has_voice()
+    }
+
+    /// Whether this build can share loops with a Mac; without it the functions in `share.rs` don't exist.
+    #[func]
+    fn has_share(&self) -> bool {
+        Guitar::has_share()
     }
 
     /// Microphone samples that arrived clipped since the start: the phone's input is too hot.
@@ -575,6 +532,7 @@ impl GuitarNode {
         match Guitar::start(AudioOptions::default(), params) {
             Ok(g) => {
                 let info = g.info();
+                #[cfg(feature = "share")]
                 if let Some(r) = &self.remote {
                     r.attach(&g);
                 }

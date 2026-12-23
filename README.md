@@ -1,17 +1,22 @@
 # Guitar Pal
 
 An Android and macOS guitar looper with reverb, echo, feedback protection and a display for notes,
-chords and tempo. Play locally, or record on your phone and let the Mac play the finished parts. Everything below works by touch or mouse with voice off.
+chords and tempo. Everything below works by touch or mouse with voice off.
 
 ## First session
 
 1. Build with the [commands below](#build). Allow microphone access for recording. Start at low volume.
 2. Tap **Record**, play a repeating phrase, then tap **Done**. Listen to the detected loop and choose
    another length if needed. Hold a part to rename it. Arrange parts in **Song**.
-3. For standalone use, leave **LINK** closed. No account or network is required for local effects,
-   recording, playback or saved songs.
+3. To get a part or the song onto a computer, export it as a WAV file: hold the part, or open **Songs**.
 
-## Record on the phone and play on the Mac
+No account or network is required.
+
+## Record on the phone and play on the Mac (optional)
+
+This needs a build with the feature `share` on both devices, which is off by default:
+`FEATURES=share ./build.sh install` for the phone, `FEATURES=share ./build.sh godot` for the Mac.
+Without it there is no **LINK** button, no network code and no camera permission.
 
 1. Open Guitar Pal on both devices on the same trusted Wi-Fi. On the Mac open **LINK → Devices**,
    check the displayed Wi-Fi IPv4 address and choose **Pair phone**.
@@ -64,9 +69,8 @@ Treat it as private. Pairing uses TCP 50052. Normal operation uses TCP 50051 wit
 allowed phone public key. Keep these ports on your LAN. If pairing fails, check the selected
 address, macOS firewall and Wi-Fi client isolation. Allow local network access when prompted.
 
-The standard Android export enables Internet access. For an offline APK, uncheck **Internet**
-in the Android export preset before building and restore the setting afterwards. Android grants
-this manifest permission at install time. Offline builds cannot pair or fetch new voice models.
+`build.sh` sets the Android permissions in the export preset to match `FEATURES`: Internet for `share` and
+`voice`, the camera for `share`. The standard APK has neither.
 
 ## Layout
 
@@ -74,13 +78,13 @@ this manifest permission at install time. Offline builds cannot pair or fetch ne
 |---|---|
 | `rust/fx` | DSP, analysis, sample clock and loop processing. No device or network access. |
 | `rust/song_parts` | Finds the parts of a song file: a library for the import, and a command line tool that also marks them in Ableton Live Sets. Also holds the chord and onset detection that `fx` uses. |
-| `rust/guitar_pal` | Device audio, recording, song storage, mq-bridge routes, optional speech and remote sessions. |
+| `rust/guitar_pal` | Device audio, recording, song storage, mq-bridge routes, optional speech and optional remote sessions. |
 | `rust/guitar_godot` | Godot extension. Exposes controls and events and keeps the remote session independent of audio restarts. |
 | `godot/` | Pedal, part buttons, settings and arrangements, analyzer, dial and connection dialog. |
 
 The audio callbacks run the microphone through the clean stage, looper and effects. Local
 mq-bridge topics carry controls, reports and a separate microphone copy for analysis.
-Device communication uses mq-bridge's `zeromq-omq` backend with CURVE and REQ/REP.
+With the feature `share`, devices communicate over mq-bridge's `zeromq-omq` backend with CURVE and REQ/REP.
 Transfers use acknowledged 256 KiB blocks outside the audio callbacks. The phone estimates
 the Mac's bar phase between takes using status replies. This is approximate Wi-Fi timing.
 
@@ -111,7 +115,7 @@ checks that the extension compiles for iOS; there is no iOS app yet. The APK is 
 
 The macOS app is not notarized. After unpacking a download, run
 `xattr -dr com.apple.quarantine "Guitar Pal.app"` once. On Linux and Windows, keep the library next to the program.
-Hosting a paired phone works only on macOS.
+The released apps contain neither `share` nor `voice`. Hosting a paired phone works only on macOS.
 
 ## Feedback guard
 
@@ -220,7 +224,7 @@ is itself a clip in the arrangement is refused when it is warped to another temp
 
 ## Voice
 
-Build the extension with the optional `voice` feature to enable the "Voice" switch. It lets you speak to the looper, in German or English. The first time it downloads the models
+Build with `FEATURES=voice ./build.sh …` to enable the "Voice" switch. It lets you speak to the looper, in German or English. The first time it downloads the models
 into the app's data folder (`OS.get_user_data_dir()/models`, about 700 MB): Silero VAD (MIT) and NVIDIA's
 Parakeet TDT 0.6B v3, int8 (CC-BY-4.0). Each file is checked by sha256. Silero finds where speech starts and
 ends. Parakeet turns the speech into text through mq-bridge-onnx (`transcribe`), and `voice::Grammar` turns

@@ -14,3 +14,4 @@ guitar_pal.workspace = true
 
 [features]
 voice = ["guitar_pal/voice"]
+share = ["guitar_pal/share"]
