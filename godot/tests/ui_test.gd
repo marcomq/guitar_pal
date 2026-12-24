@@ -53,6 +53,7 @@ func _run() -> void:
 	# Headless, the first frame puts the window back to 64 x 64.
 	root.size = SCREEN
 	_scripts_load()
+	_dropouts()
 	await _import_dialog()
 	await _part_menu()
 	await _song_menu()
@@ -71,6 +72,20 @@ func _scripts_load() -> void:
 		if file.get_extension() == "gd":
 			var script: GDScript = load("res://" + file)
 			_check(script != null and script.can_instantiate(), "%s loads" % file)
+
+
+func _dropouts() -> void:
+	var tells := func(bad: Callable) -> bool:
+		var dropouts: RefCounted = preload("res://dropouts.gd").new()
+		var count := 0
+		var told := false
+		for tenth in 300:
+			count += 3 if bad.call(tenth / 10) else 0
+			told = dropouts.update(count, 0.1) or told
+		return told
+	_check(tells.call(func(_s: int) -> bool: return true), "dropouts all the time are too many")
+	_check(not tells.call(func(s: int) -> bool: return s < 3), "those at the start don't count")
+	_check(not tells.call(func(s: int) -> bool: return s % 5 == 0), "nor do single ones")
 
 
 func _import_dialog() -> void:

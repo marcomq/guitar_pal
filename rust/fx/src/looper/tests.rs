@@ -833,11 +833,26 @@ fn a_part_is_not_recorded_over_while_its_layer_still_comes_in() {
 
 #[test]
 fn an_export_of_30_minutes_with_all_layers_takes_no_longer_with_large_callbacks() {
-    for block in [48, 240, 480, 512, 1024, 4096] {
-        let calls = (30 * 60 * 48_000_u64).div_ceil(transfer::export_frames(48_000.0, LAYERS, block));
+    for block in [48, 96, 240, 480, 512, 1024, 4096] {
+        let calls = (30 * 60 * 48_000_u64).div_ceil(transfer::export_frames(LAYERS, block));
         let seconds = calls as f32 * block as f32 / 48_000.0;
         assert!(seconds < 60.0, "callbacks of {block} frames: {seconds} s");
     }
+}
+
+/// Copying 2 s in a callback of 2 ms made the output run dry on a phone.
+#[test]
+fn a_capture_is_spread_over_short_callbacks() {
+    let (mut l, mut c) = (Looper::new(48_000.0), Collect::default());
+    run_in(&mut l, &mut c, 10 * 48_000, 96, |i| (i % 1000) as f32 / 1000.0);
+    l.command(LoopCommand::Capture { from: 0, into: vec![0.0; 2 * 9 * 48_000].into() }, &mut c);
+    let calls = (9 * 48_000_usize).div_ceil(96 * COPY_SPEED as usize);
+    run_in(&mut l, &mut c, (calls - 1) * 96, 96, |_| 0.0);
+    assert!(c.captured.is_none(), "not before {calls} callbacks");
+    run_in(&mut l, &mut c, 96, 96, |_| 0.0);
+    let (from, audio) = c.captured.take().expect("complete");
+    assert_eq!(from, 0);
+    assert!(audio.chunks(2).enumerate().all(|(i, s)| s[0] == (i % 1000) as f32 / 1000.0));
 }
 
 #[test]

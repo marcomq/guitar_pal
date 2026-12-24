@@ -78,11 +78,9 @@ const CLICK_HZ: [f32; 2] = [1600.0, 1000.0];
 /// A strike this far from a beat, in beats, is meant for it; others are between the beats and not judged.
 const ON_BEAT: f32 = 0.2;
 const CLICK_GAIN: f32 = 0.15;
-/// Audio an export copies per callback, for every `EXPORT_BLOCK_S` of it: 0.8 MB at 48 kHz, 10 minutes in 300 of them.
-const EXPORT_S: f32 = 2.0;
-const EXPORT_BLOCK_S: f32 = 0.005;
-/// Audio a capture copies per callback: 0.8 MB at 48 kHz, 10 minutes in 300 callbacks.
-const CAPTURE_S: f32 = 2.0;
+/// Frames an export or a capture copies for every frame of the callback, 10 minutes in 2 s: a callback of 2 ms has
+/// no time for more.
+const COPY_SPEED: u64 = 300;
 /// The loudest a part can be set to, relative to how it was recorded.
 pub const MAX_GAIN: f32 = 2.0;
 /// The longest `LoopCommand::FadeOut`.
@@ -546,7 +544,7 @@ impl Looper {
             self.copy(t, self.now);
         }
         self.export_step(left.len(), sink);
-        self.capture_step(sink);
+        self.capture_step(left.len(), sink);
         self.publish();
     }
 

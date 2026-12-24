@@ -37,7 +37,8 @@ pub struct MicBuffer {
 }
 
 impl MicBuffer {
-    pub fn new(rx: rtrb::Consumer<f32>, rate: f32) -> Self {
+    /// `reserve_s`: the reserve to begin with, at least one block.
+    pub fn new(rx: rtrb::Consumer<f32>, rate: f32, reserve_s: f32) -> Self {
         Self {
             rx,
             settle: (SETTLE_S * rate) as usize,
@@ -45,7 +46,7 @@ impl MicBuffer {
             open: false,
             gain: 0.0,
             last: 0.0,
-            reserve: 0,
+            reserve: (reserve_s * rate) as usize,
             low: usize::MAX,
             watched: 0,
             old: [0.0; FADE],
@@ -136,7 +137,7 @@ mod tests {
     /// `jitter` frames late, the output `first` blocks at once at the start, the microphone `drift` faster.
     fn run(input: usize, output: usize, first: usize, jitter: f64, drift: f64, seconds: usize) -> Run {
         let (mut tx, rx) = rtrb::RingBuffer::new(16_384);
-        let mut mic = MicBuffer::new(rx, RATE);
+        let mut mic = MicBuffer::new(rx, RATE, 0.0);
         let breaks = Breaks::default();
         let mut seed = 1u32;
         let mut late = || {
@@ -197,7 +198,7 @@ mod tests {
     fn a_high_sample_rate_does_not_overflow_at_the_start() {
         let rate = 2.0 * RATE;
         let (mut tx, rx) = rtrb::RingBuffer::new(16_384);
-        let (mut mic, breaks) = (MicBuffer::new(rx, rate), Breaks::default());
+        let (mut mic, breaks) = (MicBuffer::new(rx, rate, 0.0), Breaks::default());
         let (mut out, mut lost) = (vec![0.0; 960 * 100], 0);
         for (k, block) in out.chunks_mut(960).enumerate() {
             for i in k * 960..(k + 1) * 960 {
@@ -208,6 +209,28 @@ mod tests {
         }
         assert_eq!((lost, clicks(&out)), (0, 0));
         assert!(out[40_000..].iter().any(|s| s.abs() > 0.4), "it is heard");
+    }
+
+    #[test]
+    fn a_reserve_to_begin_with_saves_the_gaps_that_would_find_it() {
+        let gaps = |reserve_s| {
+            let (mut tx, rx) = rtrb::RingBuffer::new(16_384);
+            let (mut mic, breaks) = (MicBuffer::new(rx, RATE, reserve_s), Breaks::default());
+            for k in 0..1000 {
+                // Every 200th block comes two callbacks late.
+                let blocks = match k % 200 {
+                    150 | 151 => 0,
+                    152 => 3,
+                    _ => 1,
+                };
+                (0..96 * blocks).for_each(|_| tx.push(0.5).unwrap());
+                mic.begin(96, 96, &breaks);
+                mic.fill(&mut [0.0; 96]);
+            }
+            breaks.gaps.into_inner()
+        };
+        assert!(gaps(0.0) > 0);
+        assert_eq!(gaps(0.005), 0);
     }
 
     #[test]

@@ -347,6 +347,26 @@ impl GuitarNode {
         })
     }
 
+    /// How often the output ran dry since the start.
+    #[func]
+    fn output_breaks(&self) -> i64 {
+        self.guitar.as_ref().map_or(0, |g| g.output_breaks() as i64)
+    }
+
+    /// The frames per audio callback asked for; 0 where the platform chooses: on desktop, and over Bluetooth.
+    #[func]
+    fn buffer_frames(&self) -> i64 {
+        self.guitar.as_ref().and_then(|g| g.info().buffer_frames).unwrap_or(0).into()
+    }
+
+    /// Frames per audio callback on Android, from the next `start` on.
+    #[func]
+    fn set_buffer_frames(&mut self, frames: i64) {
+        if cfg!(target_os = "android") {
+            self.options.buffer_frames = Some(frames.clamp(96, 960) as u32);
+        }
+    }
+
     /// Clicks on every beat, also without a loop.
     #[func]
     fn metronome(&mut self, on: bool) {

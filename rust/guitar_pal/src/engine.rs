@@ -31,7 +31,7 @@ const TAP_SECONDS: usize = 1;
 /// A quarter second of (microphone, output) pairs for the display; the UI reads it every frame, and drops what
 /// it missed.
 const DISPLAY_SECONDS: f32 = 0.25;
-/// The looper hands out 2 s a callback: a part of 30 minutes takes up to 10 s, with all its layers up to 45 s.
+/// The looper copies 300 times as fast as it plays: a part of 30 minutes takes 6 s, with all its layers 54 s.
 const EXPORT_WAIT: Duration = Duration::from_secs(100);
 // There is one export ring per running engine. Saving and exporting use the same ring.
 static EXPORT: Mutex<()> = Mutex::new(());
@@ -47,6 +47,8 @@ pub struct Info {
     pub bluetooth: bool,
     /// What the sound comes out of, by name.
     pub output: String,
+    /// The callback size asked for, see `AudioOptions`.
+    pub buffer_frames: Option<u32>,
 }
 
 pub struct Guitar {
@@ -334,6 +336,11 @@ impl Guitar {
         (b.gaps.load(Ordering::Relaxed), b.skips.load(Ordering::Relaxed))
     }
 
+    /// How often the output ran dry since the start.
+    pub fn output_breaks(&self) -> usize {
+        self.audio.stats.output_breaks.load(Ordering::Relaxed)
+    }
+
     pub fn info(&self) -> Info {
         let a = &self.audio;
         Info {
@@ -342,6 +349,7 @@ impl Guitar {
             mic_source: a.mic_source.clone(),
             bluetooth: a.bluetooth,
             output: a.output.clone(),
+            buffer_frames: a.buffer_frames,
         }
     }
 

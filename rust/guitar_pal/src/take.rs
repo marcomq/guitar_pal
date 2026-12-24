@@ -33,7 +33,7 @@ const SNAP_BARS: f32 = 0.15;
 const HEARING_EVERY: Duration = Duration::from_secs(2);
 /// Live detection begins once this much is played: two passes of the shortest loop.
 const HEARING_FROM_S: f32 = 3.0;
-/// How long a capture may take to come back, and more per second of it: the ring copies 2 s a callback.
+/// How long a capture may take to come back, and more per second of it: the ring is copied 300 times as fast as it plays.
 const CAPTURE_WAIT: Duration = Duration::from_secs(3);
 const CAPTURE_WAIT_PER_S: f32 = 0.05;
 /// While listening, only this much is looked at: it is copied and analysed again every `HEARING_EVERY`.

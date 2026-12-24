@@ -16,6 +16,7 @@ const PEDAL_PAD := 20
 const IDLE := Color(0.1, 0.55, 0.45)
 const RECORDING := Color(0.9, 0.15, 0.1)
 const Ui = preload("res://ui.gd")
+const Dropouts = preload("res://dropouts.gd")
 const Settings = preload("res://settings.gd")
 const Song = preload("res://song.gd")
 const Library = preload("res://library.gd")
@@ -91,6 +92,7 @@ var _opened := ""
 var _clipped := 0
 var _clip_check := 0.0
 var _mic_breaks := Vector2i.ZERO
+var _dropouts := Dropouts.new()
 ## The pedal scrolls once its content is taller than the screen (all parts, effects open).
 var _pedal_scroll: ScrollContainer
 var _pedal_body: VBoxContainer
@@ -103,7 +105,9 @@ var _at_end := false
 func _ready() -> void:
 	_fit_window()
 	Settings.restore(_settings, _knobs, _latency)
+	_settings.buffer_frames = maxi(_settings.buffer_frames, Dropouts.SMALLEST)
 	guitar.set_mic_source(_settings.mic_source)
+	guitar.set_buffer_frames(_settings.buffer_frames)
 	_library = Library.new(guitar, _song)
 	_build_ui()
 	guitar.started.connect(_on_started)
@@ -142,6 +146,7 @@ func _process(delta: float) -> void:
 	if breaks != _mic_breaks:
 		_mic_breaks = breaks
 		print("guitar_pal: microphone interrupted: %d gaps, %d skips" % [breaks.x, breaks.y])
+	_check_dropouts(delta)
 	_clip_check -= delta
 	if _latency_dialog.is_measuring():
 		_clipped = guitar.input_clipped() # its own tones, not the guitar
@@ -226,6 +231,7 @@ func _apply_settings() -> void:
 
 func _restore_defaults() -> void:
 	_settings.merge(Settings.DEFAULTS, true)
+	guitar.set_buffer_frames(_settings.buffer_frames)
 	_effects.restore_defaults()
 	_settings_menu.refresh()
 	_apply_settings()
@@ -282,6 +288,21 @@ func _use_mic() -> void:
 		return
 	guitar.set_mic_source(_settings.mic_source)
 	guitar.start()
+
+
+## A phone too slow for the buffer in use gets a larger one, from the next start of the audio on: now it would
+## interrupt the player. 0 frames: the platform chooses, and looks after it.
+func _check_dropouts(delta: float) -> void:
+	var count: int = guitar.output_breaks()
+	var too_many := _dropouts.update(count, delta)
+	var frames: int = guitar.buffer_frames()
+	if not too_many or frames == 0 or frames != _settings.buffer_frames or frames >= Dropouts.LARGEST:
+		return
+	_settings.buffer_frames = Dropouts.larger(frames)
+	_changed()
+	guitar.set_buffer_frames(_settings.buffer_frames)
+	print("guitar_pal: %d dropouts, %d frames from the next start on" % [count, _settings.buffer_frames])
+	_msg.text = "The sound drops out: this phone needs a larger buffer.\nClose the app and open it again, then measure the sound delay."
 
 
 func _open_latency() -> void:
@@ -999,6 +1020,10 @@ func _fit_window() -> void:
 func _on_started(mic: String, sample_rate: int, bluetooth: bool, output: String) -> void:
 	print("guitar_pal: started, Microphone: %s, Output: %s, %d Hz" % [mic, output, sample_rate])
 	_route = output + " | " + mic
+	var frames: int = guitar.buffer_frames()
+	if frames > 0:
+		_route += " | %d" % frames # another buffer, another delay
+	_dropouts.on_started()
 	_info.text = "Bluetooth audio" if bluetooth else "Microphone ready"
 	_audio_hint.text = "Loop playback works over Bluetooth. Live monitoring has a delay." if bluetooth else ""
 	_audio_hint.visible = bluetooth

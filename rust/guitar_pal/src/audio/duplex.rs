@@ -24,10 +24,17 @@ use crate::latency::LatencyAudio;
 use crate::looper::LoopAudio;
 use crate::{Error, Result};
 
+/// Caps Android's output buffer at two callbacks; on its own it queued 864 frames (18 ms), measured in glo-mobile.
+/// With 96 a Pixel 6a still ran dry every 8 s.
+const ANDROID_BUFFER_FRAMES: u32 = 192;
+
+/// The microphone's reserve to begin with: on a Pixel 6a it grew to this anyway, by a gap for every ms.
+const MIC_RESERVE_S: f32 = if cfg!(target_os = "android") { 0.005 } else { 0.0 };
+
 #[derive(Clone, Debug)]
 pub struct AudioOptions {
     pub sample_rate: u32,
-    /// Device callback size in frames; `None` lets the platform choose (AAudio: one burst).
+    /// The output's callback size in frames; `None` lets the platform choose (AAudio: one burst), as Bluetooth always does.
     pub buffer_frames: Option<u32>,
     /// The preferred microphone, one of `mic_sources`, used when it is connected.
     pub mic_source: String,
@@ -37,7 +44,8 @@ pub struct AudioOptions {
 
 impl Default for AudioOptions {
     fn default() -> Self {
-        Self { sample_rate: 48_000, buffer_frames: None, mic_source: devices::BUILTIN.into(), emulated: false }
+        let buffer_frames = cfg!(target_os = "android").then_some(ANDROID_BUFFER_FRAMES);
+        Self { sample_rate: 48_000, buffer_frames, mic_source: devices::BUILTIN.into(), emulated: false }
     }
 }
 
@@ -51,6 +59,8 @@ pub struct Stats {
     /// Microphone samples at full scale or above, since the start: the input clips before the app.
     pub input_clipped: AtomicUsize,
     pub mic_breaks: Breaks,
+    /// How often the output ran dry since the start.
+    pub output_breaks: AtomicUsize,
 }
 
 /// A microphone sample this loud counts as clipped.
@@ -69,22 +79,27 @@ pub struct Audio {
     pub bluetooth: bool,
     /// What the sound comes out of, by name.
     pub output: String,
+    /// The callback size asked for; `None` where the platform chooses.
+    pub buffer_frames: Option<u32>,
     pub stats: Arc<Stats>,
     /// What the looper shows.
     pub loop_state: Arc<LoopState>,
 }
 
-fn config(opts: &AudioOptions, channels: u16) -> StreamConfig {
-    StreamConfig {
-        channels,
-        sample_rate: opts.sample_rate,
-        buffer_size: opts.buffer_frames.map_or(BufferSize::Default, BufferSize::Fixed),
-    }
+fn config(sample_rate: u32, channels: u16, buffer_frames: Option<u32>) -> StreamConfig {
+    StreamConfig { channels, sample_rate, buffer_size: buffer_frames.map_or(BufferSize::Default, BufferSize::Fixed) }
 }
 
 fn on_error(stats: &Arc<Stats>, side: &'static str) -> impl FnMut(cpal::Error) + Send + 'static {
     let stats = stats.clone();
     move |e| {
+        if e.kind() == cpal::ErrorKind::Xrun {
+            // Comes on the audio thread, which is late already: counted, not printed. `mic_breaks` has the input's.
+            if side == "output" {
+                stats.output_breaks.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
         eprintln!("guitar_pal: {side} stream error: {e}");
         if matches!(e.kind(), cpal::ErrorKind::StreamInvalidated | cpal::ErrorKind::DeviceNotAvailable) {
             stats.failed.store(true, Ordering::Relaxed);
@@ -117,6 +132,7 @@ impl Audio {
                 mic_source: opts.mic_source,
                 bluetooth: false,
                 output: "emulated".into(),
+                buffer_frames: None,
                 stats,
                 loop_state,
             });
@@ -126,7 +142,9 @@ impl Audio {
         let host = cpal::default_host();
         let out_dev = host.default_output_device().ok_or_else(|| Error::Audio("no output device".into()))?;
         let rate = devices::output_rate(&out_dev, opts.sample_rate);
-        let opts = AudioOptions { sample_rate: rate, ..opts };
+        let bluetooth = devices::bluetooth_output(&host);
+        // Bluetooth takes its data in large bursts, which would call a small fixed size several times back to back.
+        let buffer_frames = opts.buffer_frames.filter(|_| !bluetooth);
         let stats = Arc::new(Stats::default());
 
         let (in_dev, mic_source) =
@@ -137,7 +155,8 @@ impl Audio {
         let mut unwrap = [Unwrap::default(); 2];
         let input = in_dev
             .build_input_stream(
-                config(&opts, in_ch as u16),
+                // A fixed size would also cap the buffer at two callbacks: the microphone then lost samples on a phone.
+                config(rate, in_ch as u16, None),
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
                     in_stats.input_burst.fetch_max(data.len() / in_ch, Ordering::Relaxed);
                     let clipped = data.iter().filter(|s| s.abs() >= CLIPPED).count();
@@ -166,11 +185,11 @@ impl Audio {
         let mut process = Process::new(rate, params, display, looper, backing, latency);
         let loop_state = process.loop_state();
         let mut mic = vec![0.0f32; MAX_FRAMES];
-        let mut mic_buffer = MicBuffer::new(mic_rx, rate as f32);
+        let mut mic_buffer = MicBuffer::new(mic_rx, rate as f32, MIC_RESERVE_S);
         let out_stats = stats.clone();
         let output = out_dev
             .build_output_stream(
-                config(&opts, out_ch as u16),
+                config(rate, out_ch as u16, buffer_frames),
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                     let input_block = out_stats.input_burst.load(Ordering::Relaxed);
                     mic_buffer.begin(data.len() / out_ch, input_block, &out_stats.mic_breaks);
@@ -195,8 +214,9 @@ impl Audio {
             sample_rate: rate,
             mic_name,
             mic_source,
-            bluetooth: devices::bluetooth_output(&host),
+            bluetooth,
             output: devices::output_name(&host, &out_dev),
+            buffer_frames,
             stats,
             loop_state,
         })

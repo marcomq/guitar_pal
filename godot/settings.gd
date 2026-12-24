@@ -1,6 +1,7 @@
 extends RefCounted
 ## Versioned app settings and song metadata on disk.
 
+const Dropouts = preload("res://dropouts.gd")
 const SETTINGS_PATH := "user://settings.cfg"
 ## For each song its arrangement and recording order; "session" holds the one restored at start.
 const ARRANGEMENTS_PATH := "user://arrangements.cfg"
@@ -22,6 +23,7 @@ const DEFAULTS := {
 	"pedal_play": KEY_PAGEUP,
 	"pedal_next": KEY_RIGHT,
 	"pedal_layer": KEY_LEFT,
+	"buffer_frames": Dropouts.SMALLEST,
 }
 
 ## `latency`: ms for each pair of output and microphone.

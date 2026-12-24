@@ -2,11 +2,9 @@
 
 use super::*;
 
-/// Frames an export copies in a callback of `block` frames: large callbacks come less often, and copy more.
-/// Every layer is as much work as the loop itself.
-pub(super) fn export_frames(rate: f32, layers: usize, block: usize) -> u64 {
-    let shares = (block as f32 / (EXPORT_BLOCK_S * rate)).ceil().max(1.0);
-    ((EXPORT_S * rate * shares) as u64 / (1 + layers as u64)).max(1)
+/// Frames an export copies in a callback of `block` frames. Every layer is as much work as the loop itself.
+pub(super) fn export_frames(layers: usize, block: usize) -> u64 {
+    (COPY_SPEED * block as u64 / (1 + layers as u64)).max(1)
 }
 
 impl Looper {
@@ -158,7 +156,7 @@ impl Looper {
         let Some(e) = &mut self.export else { return };
         let s = &self.slots[e.slot];
         let Some(buf) = &s.buffer else { return };
-        let n = export_frames(self.rate, s.heard, block).min(e.frames - e.done);
+        let n = export_frames(s.heard, block).min(e.frames - e.done);
         let (a, b) = (2 * e.done as usize, 2 * (e.done + n) as usize);
         let start = 2 * s.start as usize;
         e.into[a..b].copy_from_slice(&buf[start + a..start + b]);
@@ -176,22 +174,22 @@ impl Looper {
     }
 
     /// Copies the next piece of the capture, as far as it is played; hands it over once complete.
-    pub(super) fn capture_step(&mut self, sink: &mut impl Sink) {
+    pub(super) fn capture_step(&mut self, block: usize, sink: &mut impl Sink) {
         let ring_frames = self.ring_frames();
         let Some(c) = &mut self.capture else { return };
         let frames = (c.into.len() / 2) as u64;
-        let upto = frames.min(self.now.saturating_sub(c.from)).min(c.done + ((CAPTURE_S * self.rate) as u64).max(1));
+        let upto = frames.min(self.now.saturating_sub(c.from)).min(c.done + COPY_SPEED * block as u64);
         while c.done < upto {
             let src = c.from + c.done;
-            let k = 2 * c.done as usize;
-            if self.now - src <= ring_frames {
-                let r = 2 * (src % ring_frames) as usize;
-                c.into[k] = self.ring[r];
-                c.into[k + 1] = self.ring[r + 1];
-            } else {
-                (c.into[k], c.into[k + 1]) = (0.0, 0.0);
-            }
-            c.done += 1;
+            let at = src % ring_frames;
+            let n = (upto - c.done).min(ring_frames - at);
+            let (k, r) = (2 * c.done as usize, 2 * at as usize);
+            let into = &mut c.into[k..k + 2 * n as usize];
+            into.copy_from_slice(&self.ring[r..r + 2 * n as usize]);
+            // Recorded over meanwhile.
+            let lost = self.now.saturating_sub(ring_frames).saturating_sub(src).min(n);
+            into[..2 * lost as usize].fill(0.0);
+            c.done += n;
         }
         if c.done == frames
             && let Some(c) = self.capture.take()
