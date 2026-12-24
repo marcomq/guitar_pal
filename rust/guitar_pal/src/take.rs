@@ -194,17 +194,10 @@ impl Worker {
         let Some((rate, st)) = self.state() else { return };
         match self.armed.take() {
             None if st.recording.is_some() => {}
-            // While the Mac plays, punch in on the shared grid without stopping playback.
-            None if self.settings.fallback || {
-                let desk = lock(&self.desk);
-                desk.remote_output && (st.running || desk.remote_grid.is_some())
-            } =>
-            {
-                self.record_fallback(&st, into)
-            }
+            None if self.settings.fallback => self.record_fallback(&st, into),
             None => {
                 // Also when nothing plays: a loop may still be fading out, and the microphone would hear it.
-                let _ = lock(&self.desk).command(LoopCommand::Stop);
+                let _ = lock(&self.desk).send(LoopCommand::Stop);
                 self.kept = None;
                 let generation = lock(&self.desk).generation();
                 self.armed = Some(Armed::Listening { from: st.frame, heard_at: Instant::now(), into, generation });
@@ -214,7 +207,7 @@ impl Worker {
                 self.finish(rate, from, st.frame, into, generation)
             }
             Some(Armed::Recording { slot }) => {
-                let _ = lock(&self.desk).command(LoopCommand::FinishTake { slot });
+                let _ = lock(&self.desk).send(LoopCommand::FinishTake { slot });
             }
         }
     }
@@ -224,30 +217,15 @@ impl Worker {
             return self.say(LoopStatus::Missed { why: "full".into() });
         };
         let mut desk = lock(&self.desk);
-        let grid = desk.remote_grid.filter(|_| desk.remote_output);
         let name = match into {
             Some(slot) => {
                 let name = desk.slots().names()[slot].clone();
-                let _ = desk.command(LoopCommand::Clear { slot });
+                let _ = desk.send(LoopCommand::Clear { slot });
                 name
             }
             None => desk.name_new_part(slot, &st.slot_bars),
         };
         if alone(st, into) {
-            if let Some((bpm, meter, downbeat)) = grid
-                && let Some((rate, _)) = desk.attached()
-            {
-                let _ = desk.tempo(bpm, meter);
-                let buffer = fx::looper::slot_buffer(rate, bpm, meter, desk.take_seconds());
-                let record = match downbeat {
-                    Some(downbeat) => LoopCommand::RecordAligned { slot, buffer, downbeat },
-                    None => LoopCommand::Record { slot, buffer },
-                };
-                if desk.command(record).is_ok() {
-                    (self.armed, self.kept) = (Some(Armed::Recording { slot }), None);
-                }
-                return;
-            }
             let _ = desk.tempo(self.settings.bpm, self.settings.beats_per_bar);
         }
         if desk.act(LoopAction::Record, Some(&name)).is_ok() {
@@ -285,7 +263,7 @@ impl Worker {
         if frames == 0 {
             return None;
         }
-        lock(&self.desk).command(LoopCommand::Capture { from, into: vec![0.0; 2 * frames].into() }).ok()?;
+        lock(&self.desk).send(LoopCommand::Capture { from, into: vec![0.0; 2 * frames].into() }).ok()?;
         let unplayed = to.saturating_sub(self.state()?.1.frame) as f32;
         let wait = CAPTURE_WAIT + Duration::from_secs_f32((unplayed + frames as f32 * CAPTURE_WAIT_PER_S) / rate);
         let start = Instant::now();
@@ -377,7 +355,7 @@ impl Worker {
         }
         let Some((rate, _)) = self.state() else { return };
         let Some(k) = self.kept.as_ref().filter(|k| k.slot == slot) else {
-            let _ = lock(&self.desk).command(LoopCommand::TrimRecorded { slot, start, end });
+            let _ = lock(&self.desk).send(LoopCommand::TrimRecorded { slot, start, end });
             return;
         };
         let bpm = k.choices[0].bpm;
@@ -423,7 +401,7 @@ impl Worker {
             self.kept = None;
             return self.say(LoopStatus::Missed { why: "reset".into() });
         }
-        if desk.command(place).is_ok() {
+        if desk.send(place).is_ok() {
             k.edits = desk.slot_edits(slot);
             drop(desk);
             self.say(LoopStatus::Took {

@@ -1,9 +1,8 @@
 # Roadmap
 
-Guitar Pal today is an effect, a listener and a looper. The effect has reverb, echo and a feedback guard. The
+Guitar Pal today is an effect, a listener and a looper. The effect has reverb and echo. The
 listener detects notes, chords and the beat (`fx::listen`, published on `music.events`). The looper has named
 loops on a bar grid. The goal is a companion on the phone:
-- loops that record and switch by voice;
 - a guess at the next chord;
 - slips noticed and fixed in the next pass;
 - optional bass accompaniment;
@@ -12,86 +11,58 @@ loops on a bar grid. The goal is a companion on the phone:
 These rules hold throughout:
 - The code stays MIT OR Apache-2.0.
 - Pure logic goes in `rust/fx` and can be tested without devices, threads or mq-bridge.
-- Adapters (topics, threads, ONNX) go in `rust/guitar_pal`.
+- Adapters (topics, threads) go in `rust/guitar_pal`.
 - Every new kind of event is JSON on an mq-bridge topic, like `music.events`.
 
 ## Current priority
 
-Validate the shared looper on real Android and macOS devices.
-Next, map MIDI input from foot controllers such as the HX Stomp to existing actions.
-Keep touch controls independent of speech recognition. Live audio streaming follows
-separately.
+What is there has to work: every control has a test on the running app (`./build.sh test-app`) before anything new
+comes in. Next, map MIDI input from foot controllers such as the HX Stomp to existing actions.
+
+Removed on 2026-12-23, by decision and not to be brought back without a new one:
+- voice commands (Parakeet, Silero VAD);
+- the shared looper (phone records, Mac plays, over ZeroMQ);
+- the feedback guard: the microphone no longer plays over a loudspeaker, so there was nothing left to guard.
+
+## Open to-dos
+
+Collected on 2026-12-23. Nothing here is scheduled or decided yet.
+
+Simpler code:
+- Two ways to record: the normal one, and "count-in, then whole bars" with its own logic. Remove the second one if
+  nobody uses it (to be decided first).
+- Split `godot/main.gd`, which runs the whole main screen in almost 900 lines.
+- Three counters track "changed since" (`Desk::generation`, `slot_edits`, `slot_revision`): check whether one is enough.
+- Rename, Retake and Delete exist twice, as buttons and in the menu on a long press.
+
+Odd or missing in the app:
+- The metronome only clicks while the looper runs.
+- Tapping the part that is playing does nothing.
+- The Delete and Retake buttons only show while a part plays.
+- "Restore defaults" does not ask first.
+- Saving a song stalls the screen for a moment.
+- The scrollbar covers a little of the right edge while the effects are open.
+
+Limits of layers:
+- They have no volume of their own.
+- A part with layers cannot be trimmed.
+- After a song is saved and opened again, its layers are a fixed part of the loop.
+
+To check on real hardware:
+- Layers with a real guitar and headphones, and the measured delay over Bluetooth.
+- A real foot pedal.
+- The microphone switch on the phone: headphones on and off, then unplugged while a loop plays.
 
 ## Phases
 
 | Phase | Content | Value | Effort |
 |---|---|---|---|
-| 1 ✓ | Bar grid (`fx::clock`), looper with named loops (`fx::looper`), called up by button or by name, timeline in the UI | high | medium |
-| 2 ✓ | Voice commands (below) | high | medium |
-| 3 | Hands-free recording and playback by voice (below) | high | medium-high |
+| 1 ✓ | Bar grid (`fx::clock`), looper with named loops (`fx::looper`), called up by button, timeline in the UI | high | medium |
 | 4 | DAW and accompaniment (below) | medium | medium |
 | 5 | Harmony model (Chordonomicon) and song form (below) | medium-high | medium-high |
 | 6 | Slips (below) | medium | medium |
 
-### Phase 2: voice commands
-
-The pieces:
-- Parakeet runs through the mq-bridge-onnx task `transcribe`, with VAD, as in llm_pal.
-- `voice::Grammar` turns the text into commands. It handles German and English, is pure logic, and is tested
-  with text.
-- The commands are the same `Command::Loop` and `Command::LoopTempo` messages on `fx.control`.
-
-The words it understands:
-- slot names ("Chorus", "Strophe");
-- start, stop, solo, metronome;
-- "Blues, B major, 3/4, 130 BPM" (grammar only).
-
-The feature `asr` of mq-bridge-onnx pulls in `tokenizers` and `onig`, which is C. The C bans in
-`rust/deny.toml` are dropped then. The license check stays: no GPL.
-
-The risk is ASR next to a loud guitar. Headphones, VAD and a wake word ("Pal, …") help.
-
-Done: `guitar_pal::speech` (thread), `vad` (Silero + segmenter), `downloader` (in-app download, sha256),
-`voice` (grammar). The wake word is a switch, off by default. Tested end to end with commands spoken by
-macOS `say`: "Strophe aufnehmen" and "Chorus spielen" reach the looper after 0.5 s of silence plus the
-transcription (M1). Parakeet writes German-sounding English its own way ("Korus", "Pell" for "Pal"); such spellings go into
-`looper::SYNONYMS` and `voice::WAKE` as they turn up. Still open: tests with a real voice next to a guitar,
-on the phone.
-
-### Phase 3: hands-free recording and playback by voice
-
-"Verse" records the verse. "Chorus" ends the verse and records the chorus. Later, "Verse" plays the verse loop.
-The rule is the one the button already follows: an empty slot records, a full one plays, and "Verse again"
-records it anew.
-
-- **The command comes late.** Speech recognition takes 0.5-1 s. The looper therefore always records into a ring
-  of the last 30 s, which is already in place since Phase 1. A section starts on the bar line nearest to the
-  command, even if that line has passed. "Chorus" also ends the verse on its nearest bar line.
-- **Tempo without a count:** it comes from `rhythm::Tempo` and from the spacing of chord changes. A spoken tempo
-  ("130 BPM") or a tapped one takes precedence.
-- **Downbeat:** chord changes mostly fall on the 1. Accents (flux) add evidence, and a prior on the meter
-  assumes 4/4 unless 3/4 was said. This goes into a new pure module `fx::meter`, tested on synthetic chord
-  sequences.
-- **Cutting:** a section's length is rounded to whole bars, preferring 2, 4, 8 or 16. A measured length close to
-  one of those is rounded to it; otherwise the real number of whole bars stays. The seams crossfade.
-- **Fallback:** without a sure downbeat, the first strum after the command counts as the 1. An optional count-in
-  with the metronome is offered.
-- **Display:** as in Phase 1, but with measured bars instead of set ones, and a countdown in the last bar.
-- **Testing:** recordings of your own songs, as WAV files with spoken commands, run through the whole chain as an
-  integration test. The test measures the error of each cut in ms against hand-placed marks.
-
-Done (3a, while the grid is set): a voice command carries `late_ms`, the time since the speech began
-(`vad::Utterance::since_onset`). `fx::looper::Looper::command_late` then starts and ends takes, and switches
-slots, on the bar line nearest to that moment, even a past one: a past take end plays the loop on from where it
-would be now, and a past switch enters the new loop mid-way. A full slot said while another records ends that
-take. In the end-to-end test a command reaches the looper 1.5-1.8 s after the speech began (M1). Still open (3b):
-tempo, downbeat and cutting without a set grid (`fx::meter`), the fallback, the countdown and the WAV song tests.
-
 ### Phase 4: DAW and accompaniment
-
-With the optional feature `share`, Guitar Pal on macOS hosts a paired phone through mq-bridge ZeroMQ with CURVE.
-It was meant as the way to the DAW and is off by default since the control of Live was removed.
-The phone records clean parts and sends completed loops for playback on the Mac.
 
 Control of Ableton Live was removed: it relied on AbletonOSC, which accepts commands from the whole network
 without a password. It may return once the desktop app can install its own script in Live that opens no network
@@ -151,11 +122,11 @@ headphones or line-in. Correction at the level of single notes is not worth it.
 ## What ONNX is for
 
 ONNX is only the format in which finished models run on the phone, through mq-bridge-onnx (ort). `ort` ships
-prebuilt binaries for `aarch64-linux-android` (checked in ort-sys rc.15). Three models are planned:
+prebuilt binaries for `aarch64-linux-android` (checked in ort-sys rc.15). Neither is in the app today. Two models are
+planned:
 
 | Model | mq-bridge-onnx task | Phase | Purpose |
 |---|---|---|---|
-| Parakeet TDT (NVIDIA, CC-BY-4.0) | `transcribe` | 2 | Speech to text for the commands |
 | Harmony model, trained here on Chordonomicon | `score` (XGBoost) or `tensor` (GRU) | 5 | See below |
 | Basic Pitch (Spotify, Apache-2.0), optional | `tensor` | 5 | Single notes in chords, where YIN and the chroma templates fall short |
 
@@ -178,7 +149,7 @@ What the app does with it:
 Without the Chordonomicon model the app falls back on music-theory rules (cadences, the circle of fifths) and on
 what was played in the session so far. Once a song has been played through, that session prediction is the
 strongest anyway. The Chordonomicon model mainly helps on the first pass, when improvising, and in detection.
-The looper does not need it, which is why it comes after looper, voice and accompaniment.
+The looper does not need it, which is why it comes after looper and accompaniment.
 
 ## Similar projects
 
@@ -221,4 +192,3 @@ No finished open-source project combining live guitar, automatic sections and a 
 - **Input features are key-relative only:** degree, quality, fifths, section, position and genre. There are no
   song, artist or Spotify IDs, so no song recognition either.
 - **Your own songs:** they are saved as human-readable JSON (`songs/<name>.json`). SQLite is not needed.
-- **Parakeet TDT** is CC-BY-4.0: a download with attribution, as in llm_pal.

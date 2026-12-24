@@ -3,45 +3,33 @@ use std::sync::atomic::Ordering;
 use super::*;
 
 #[test]
-fn names_are_found_by_case_synonym_and_new_name() {
+fn names_are_found_by_case_and_new_name() {
     let mut s = Slots::default();
     assert_eq!(s.find(" chorus "), Some(2));
-    assert_eq!(s.find("Strophe"), Some(1));
-    assert_eq!(s.find("REFRAIN"), Some(2));
     assert_eq!(s.find("nope"), None);
-    assert!(s.rename(1, "Verse 2"));
+    s.give(1, "Verse 2");
     assert_eq!(s.find("verse 2"), Some(1));
-    assert_eq!(s.find("strophe"), None);
-    assert!(!s.rename(0, "chorus"));
-    assert!(!s.rename(0, "  "));
-    assert!(!s.rename(SLOTS, "x"));
+    for (slot, name) in [(0, "  "), (SLOTS, "x")] {
+        s.give(slot, name);
+        assert_eq!(s.find(name), None);
+    }
 }
 
 #[test]
-fn select_records_an_empty_slot_and_ends_its_take() {
+fn record_brings_a_buffer_and_play_finds_a_loop() {
     let (mut desk, mut audio, _) = Desk::new();
-    assert!(desk.act(LoopAction::Select, Some("verse")).is_err());
+    assert!(desk.act(LoopAction::Record, Some("verse")).is_err());
     let state = Arc::new(LoopState::default());
     desk.attach(8_000.0, state.clone());
     assert!(desk.act(LoopAction::Play, None).is_err());
-    desk.act(LoopAction::Select, Some("Strophe")).unwrap();
-    assert!(matches!(audio.next_command(), Some((LoopCommand::Record { slot: 1, buffer }, 0)) if !buffer.is_empty()));
-    state.recording.store(1, Ordering::Relaxed);
-    desk.act(LoopAction::Select, Some("verse")).unwrap();
-    assert!(matches!(audio.next_command(), Some((LoopCommand::Record { slot: 1, buffer }, 0)) if buffer.is_empty()));
-    state.recording.store(-1, Ordering::Relaxed);
+    desk.act(LoopAction::Record, Some("verse")).unwrap();
+    assert!(matches!(audio.next_command(), Some(LoopCommand::Record { slot: 1, buffer }) if !buffer.is_empty()));
     state.slot_bars[1].store(4, Ordering::Relaxed);
-    desk.set_switch_at_loop_end(true);
-    desk.act(LoopAction::Select, Some("verse")).unwrap();
-    assert!(matches!(audio.next_command(), Some((LoopCommand::Play { slot: 1, switch: Switch::LoopEnd }, 0))));
     state.slot_bars[3].store(2, Ordering::Relaxed);
+    desk.act(LoopAction::Play, Some("Bridge")).unwrap();
+    assert!(matches!(audio.next_command(), Some(LoopCommand::Play { slot: 3, switch: Switch::LoopEnd })));
     desk.act(LoopAction::Play, None).unwrap();
-    assert!(matches!(audio.next_command(), Some((LoopCommand::Play { slot: 1, .. }, 0))));
-
-    state.recording.store(2, Ordering::Relaxed);
-    desk.act_late(LoopAction::Select, Some("verse"), 500).unwrap();
-    assert!(matches!(audio.next_command(), Some((LoopCommand::Record { slot: 2, buffer }, 4000)) if buffer.is_empty()));
-    assert!(matches!(audio.next_command(), Some((LoopCommand::Play { slot: 1, .. }, 4000))));
+    assert!(matches!(audio.next_command(), Some(LoopCommand::Play { slot: 3, .. })));
 }
 
 #[test]
@@ -63,9 +51,9 @@ fn new_parts_are_named_in_turn_and_a_taken_name_gets_a_number() {
     assert_eq!(desk.slots().find("Ä"), Some(2));
 
     desk.song(&[(3, 1), (0, 2), (1, 1)], true).unwrap();
-    assert!(matches!(audio.next_command(), Some((LoopCommand::Song { len: 3, again: 1, .. }, 0))));
+    assert!(matches!(audio.next_command(), Some(LoopCommand::Song { len: 3, again: 1, .. })));
     desk.song(&[(3, 1), (0, 2)], false).unwrap();
-    assert!(matches!(audio.next_command(), Some((LoopCommand::Song { len: 2, again: 0, .. }, 0))));
+    assert!(matches!(audio.next_command(), Some(LoopCommand::Song { len: 2, again: 0, .. })));
 }
 
 #[test]
@@ -99,7 +87,7 @@ fn undo_does_not_give_a_new_part_the_name_of_one_deleted_before() {
     desk.act(LoopAction::Clear, Some("Verse")).unwrap();
     state.slot_bars[1].store(0, Ordering::Relaxed);
     desk.act(LoopAction::Record, Some("Verse")).unwrap();
-    desk.rename("Verse", "Riff").unwrap();
+    desk.name_part(1, "Riff", &[0; SLOTS]).unwrap();
     // Riff is recorded again and stopped while counting in: the slot is empty, and undo has the first Riff.
     state.slot_bars[1].store(4, Ordering::Relaxed);
     desk.act(LoopAction::Record, Some("Riff")).unwrap();
@@ -120,7 +108,7 @@ fn a_delete_that_is_refused_does_not_cost_the_deleted_part_its_name() {
     desk.act(LoopAction::Clear, Some("Verse")).unwrap();
     state.slot_bars[1].store(0, Ordering::Relaxed);
     state.undo.store(1, Ordering::Relaxed);
-    desk.rename("Verse", "Free").unwrap();
+    desk.name_part(1, "Free", &[0; SLOTS]).unwrap();
     desk.act(LoopAction::Clear, Some("Chorus")).unwrap();
     desk.undo().unwrap();
     assert_eq!(desk.slots().names()[1], "Verse");
@@ -132,7 +120,7 @@ fn a_song_of_too_many_parts_is_refused_whole() {
     assert!(desk.song(&[(0, 1); SONG_PARTS + 1], false).is_err());
     assert!(audio.next_command().is_none());
     desk.song(&[(0, 1); SONG_PARTS], false).unwrap();
-    assert!(matches!(audio.next_command(), Some((LoopCommand::Song { len: SONG_PARTS, .. }, 0))));
+    assert!(matches!(audio.next_command(), Some(LoopCommand::Song { len: SONG_PARTS, .. })));
 }
 
 #[test]
@@ -146,8 +134,8 @@ fn a_loaded_loop_comes_back_as_an_export() {
     desk.export(2).unwrap();
     let (mut left, mut right) = (vec![0.0; 256], vec![0.0; 256]);
     for _ in 0..10 {
-        while let Some((cmd, late)) = audio.next_command() {
-            looper.command_late(cmd, late, &mut audio);
+        while let Some(cmd) = audio.next_command() {
+            looper.command(cmd, &mut audio);
         }
         looper.process(&mut left, &mut right, &mut audio);
     }

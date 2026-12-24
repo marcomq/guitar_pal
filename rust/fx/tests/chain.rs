@@ -21,6 +21,7 @@ fn run(chain: &mut Chain, input: &[f32]) -> (Vec<f32>, Vec<f32>) {
 fn process_does_not_allocate() {
     let params = Arc::new(Params::default());
     params.set("echo_mix", 0.5);
+    params.set("low_db", 6.0);
     let mut chain = Chain::new(SR, params);
     let input = guitar(&CHORDS, 0.5, 1.0, 0.3);
     let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
@@ -75,9 +76,43 @@ fn reverb_is_about_as_loud_as_the_dry_signal() {
 #[test]
 fn a_loud_input_is_limited() {
     let params = Arc::new(Params::default());
-    params.set("input_gain_db", 24.0);
-    params.set("output_gain_db", 6.0);
+    params.set("output_gain_db", 24.0);
+    params.set("low_db", 12.0);
     let mut chain = Chain::new(SR, params);
-    let (l, r) = run(&mut chain, &guitar(&CHORDS, 0.5, 2.0, 0.8));
+    let (l, r) = run(&mut chain, &guitar(&CHORDS, 0.5, 2.0, 12.0));
     assert!(l.iter().chain(&r).all(|x| x.abs() <= 1.0));
+}
+
+#[test]
+fn effects_off_is_the_dry_signal() {
+    let input = guitar(&CHORDS, 0.5, 2.0, 0.2);
+    let render = |knobs: &[(&str, f32)]| {
+        let params = Arc::new(Params::default());
+        knobs.iter().for_each(|&(name, value)| assert!(params.set(name, value)));
+        run(&mut Chain::new(SR, params), &input)
+    };
+    let dry = render(&[("reverb_mix", 0.0), ("echo_mix", 0.0)]);
+    assert_eq!(render(&[("reverb_mix", 0.8), ("echo_mix", 0.8), ("effects", 0.0)]), dry);
+    assert_ne!(render(&[("reverb_mix", 0.8), ("echo_mix", 0.8)]), dry);
+}
+
+#[test]
+fn low_and_high_change_only_their_end() {
+    let level = |hz: f32, knob: &str, db: f32| {
+        let params = Arc::new(Params::default());
+        params.set("effects", 0.0);
+        assert!(params.set(knob, db));
+        let input: Vec<f32> =
+            (0..SR as usize).map(|i| 0.05 * (std::f32::consts::TAU * hz * i as f32 / SR).sin()).collect();
+        let (l, r) = run(&mut Chain::new(SR, params), &input);
+        assert_eq!(l, r);
+        rms(&l[SR as usize / 2..])
+    };
+    for (knob, inside, outside) in [("low_db", 80.0, 3000.0), ("high_db", 12000.0, 200.0)] {
+        for db in [-12.0, 12.0] {
+            let change = |hz| 20.0 * (level(hz, knob, db) / level(hz, knob, 0.0)).log10();
+            assert!((change(inside) - db).abs() < 1.5, "{knob} {db} at {inside} Hz: {:.1} dB", change(inside));
+            assert!(change(outside).abs() < 0.5, "{knob} {db} at {outside} Hz: {:.1} dB", change(outside));
+        }
+    }
 }

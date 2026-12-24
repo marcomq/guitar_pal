@@ -81,12 +81,16 @@ func delete_song(name: String) -> String:
 
 
 ## When saving fails, the session saved before stays the one to restore.
-func save_session() -> void:
+## `false` when the loops could not be written.
+func save_session() -> bool:
 	if _song.order.is_empty():
 		_mark_session(false)
 	elif _guitar.save_song(session_dir(), SESSION) == "":
 		_mark_session(true)
 		_store("session", SESSION, _song)
+	else:
+		return false
+	return true
 
 
 ## Brings the loops back as the app was left; `false` when there are none, or the session is broken.

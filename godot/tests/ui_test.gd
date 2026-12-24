@@ -12,26 +12,22 @@ var _failures := 0
 
 ## Stands in for `GuitarNode`: remembers what it was asked to do.
 class FakeGuitar extends Node:
-	signal voice_event(kind: String, text: String, understood: bool)
 	signal imported(song: Dictionary, error: String)
+	signal latency_measured(ms: float, error: String)
 	var calls := []
 	var problem := ""
-	var remote := ""
 
 	func part_names() -> PackedStringArray: return ["Intro", "Verse", "Chorus", "Bridge", "Solo"]
-	func has_voice() -> bool: return true
 	func import_parts_problem() -> String: return problem
 	func import_sections(_sections: Array) -> void: pass
 	func import_close() -> void: calls.append(["import_close"])
 	func save_song(_dir: String, _name: String) -> String: return "disk full"
 	func backing_stop() -> void: pass
-	func remote_init(_dir: String) -> String: return ""
-	func remote_status() -> String: return remote
-	func remote_action(action: String, _arg: String, value: int) -> String:
-		calls.append([action, value])
-		return ""
 	func retake(slot: int) -> void: calls.append(["retake", slot])
 	func undo() -> void: calls.append(["undo"])
+	func redo() -> void: calls.append(["redo"])
+	func layer() -> void: calls.append(["layer"])
+	func headphones() -> bool: return false
 	func take() -> void: calls.append(["take"])
 	func loop_command(command: String, name: String) -> void: calls.append([command, name])
 	func trim_take(slot: int, first: int, last: int) -> void: calls.append(["trim", slot, first, last])
@@ -60,7 +56,6 @@ func _run() -> void:
 	await _song_menu()
 	await _songs_menu()
 	await _other_dialogs()
-	await _mac_found()
 	await _looper_buttons()
 	_copying()
 	await _failed_saves()
@@ -144,22 +139,23 @@ func _songs_menu() -> void:
 
 func _other_dialogs() -> void:
 	var settings: AcceptDialog = preload("res://settings_menu.gd").new()
-	settings.setup(_guitar, preload("res://settings.gd").DEFAULTS.duplicate())
+	settings.setup(preload("res://settings.gd").DEFAULTS.duplicate())
 	root.add_child(settings)
 	await _fits("Settings", settings, settings.open)
 	await _press(settings, settings.open, "Delete all parts", settings.delete_all, [])
+	await _press(settings, settings.open, "Measure …", settings.measure_delay, [])
 	await _press(settings, settings.open, "Restore defaults", settings.restore_defaults, [])
 	_one_key_at_a_time(settings)
 	settings.free()
 
-	var badge := Button.new()
-	var remote: AcceptDialog = preload("res://remote.gd").new()
-	root.add_child(remote)
-	remote.setup(_guitar, badge)
-	await _fits("Looper", remote,
-		func() -> void: remote.popup_centered_clamped(Vector2i(640, 1050), 0.96))
-	remote.free()
-	badge.free()
+	var latency: AcceptDialog = preload("res://latency_dialog.gd").new()
+	latency.setup(_guitar)
+	root.add_child(latency)
+	await _fits("Headphone delay", latency, latency.open)
+	await _press(latency, latency.open, "Measure", latency.start_requested, [])
+	_guitar.latency_measured.emit(-1.0, "")
+	await _fits("Headphone delay, not heard", latency, func() -> void: latency.popup_centered(Vector2i(640, 560)))
+	latency.free()
 
 	var trim: ConfirmationDialog = preload("res://trim_dialog.gd").new()
 	trim.setup(_guitar, 2, "Riff", 0, 4, 8, 4, false)
@@ -171,54 +167,12 @@ func _other_dialogs() -> void:
 	_check(_guitar.calls == [["trim", 2, 0, 4]], "Apply and play trims: %s" % [_guitar.calls])
 
 
-## Connected in the background: one question, not during a take, and none after "Not now".
-func _mac_found() -> void:
-	var badge := Button.new()
-	var remote: AcceptDialog = preload("res://remote.gd").new()
-	root.add_child(remote)
-	remote.setup(_guitar, badge)
-	var poll := func(connected: bool, shared := false) -> void:
-		_guitar.remote = JSON.stringify({"connection": "", "invitation": "", "message": "", "connected": connected,
-			"shared": shared, "host": false, "status": {"playing": null}})
-		remote._process(1.0)
-	poll.call(false)
-	_check(remote.question == null and badge.text == "LINK", "no Mac, no question")
-	remote.busy = func() -> bool: return true
-	poll.call(true)
-	_check(remote.question == null and badge.text == "LINK ●", "no question during a take")
-	remote.busy = func() -> bool: return false
-	poll.call(true)
-	for frame in 3:
-		await process_frame
-	var place := Rect2i(remote.question.position, remote.question.size)
-	_check(remote.question.visible and Rect2i(Vector2i.ZERO, SCREEN).encloses(place), "Mac found fits: %s" % place)
-	poll.call(false)
-	await process_frame
-	_check(not is_instance_valid(remote.question), "the question goes with the connection")
-	poll.call(true)
-	_guitar.calls.clear()
-	_button(remote.question, "Not now").pressed.emit()
-	await process_frame
-	poll.call(true)
-	_check(not is_instance_valid(remote.question) and _guitar.calls.is_empty(), "Not now asks no more")
-	remote.asked = false
-	poll.call(true)
-	_button(remote.question, "Yes").pressed.emit()
-	_check(_guitar.calls == [["share", 1]], "Yes shares: %s" % [_guitar.calls])
-	await process_frame
-	poll.call(true, true)
-	_check(badge.text == "MAC", "shared shows MAC")
-	_guitar.remote = ""
-	remote.free()
-	badge.free()
-
-
 func _one_key_at_a_time(settings: AcceptDialog) -> void:
 	var buttons := preload("res://pedal.gd").ACTIONS.keys().map(func(a: String) -> Button: return settings._controls[a])
 	buttons[0].pressed.emit()
 	buttons[1].pressed.emit()
 	var waiting := buttons.map(func(b: Button) -> bool: return b.is_processing_input())
-	_check(waiting == [false, true, false], "only the key tapped last waits: %s" % [waiting])
+	_check(waiting == [false, true, false, false], "only the key tapped last waits: %s" % [waiting])
 
 
 func _copying() -> void:
@@ -282,7 +236,7 @@ func _looper_buttons() -> void:
 	var main: Control = preload("res://main.gd").new()
 	main.guitar = _guitar
 	main._slot_names = PackedStringArray(["Verse", "Chorus"])
-	main._loop = {"playing": 1, "undo": 0, "slot_bars": PackedInt32Array([4, 8])}
+	main._loop = {"playing": 1, "undo": 0, "redo": 1, "slot_bars": PackedInt32Array([4, 8])}
 	var pedal := VBoxContainer.new()
 	pedal.size.x = SCREEN.x - 124
 	root.add_child(pedal)
@@ -293,8 +247,8 @@ func _looper_buttons() -> void:
 	_check(pedal.size.x <= SCREEN.x - 124, "the looper's rows fit the pedal: %s" % pedal.size.x)
 	var top := _button(pedal, "Rename").global_position.y
 	var expected := {
-		"↻ Retake": ["retake", 1], "✕ Delete": ["clear", "Chorus"], "↶ Undo": ["undo"],
-		"● Record": ["take"], "■ Stop": ["stop", ""],
+		"↻ Retake": ["retake", 1], "✕ Delete": ["clear", "Chorus"], "↶ Undo": ["undo"], "↷": ["redo"],
+		"● Record": ["take"], "+ Layer": ["layer"], "■ Stop": ["stop", ""],
 	}
 	for text in expected:
 		var button := _button(pedal, text)
@@ -302,8 +256,11 @@ func _looper_buttons() -> void:
 		if button != null:
 			button.pressed.emit()
 		_check(_guitar.calls == [expected[text]], "%s asks for %s: %s" % [text, expected[text], _guitar.calls])
-	for text in ["↻ Retake", "✕ Delete", "↶ Undo"]:
+	for text in ["↻ Retake", "✕ Delete", "↶ Undo", "↷"]:
 		_check(_button(pedal, text).global_position.y == top, "%s is in one row with Rename" % text)
+	main._loop = {"playing": 1, "layering": true, "slot_bars": PackedInt32Array([4, 8])}
+	main._show_buttons()
+	_check(_button(pedal, "■ Done") == main._layer_button and main._rec.disabled, "a layer is ended before anything else")
 	main._loop = {"playing": -1, "fading": true}
 	main._show_buttons()
 	_check(_button(pedal, "■ Stop") != null, "a part fading out can be stopped")

@@ -4,14 +4,16 @@
 /// Which microphone to record from (Android). Unavailable sources fall back to the built-in mic.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MicSource {
+    #[default]
     Builtin,
     Usb,
     /// Wired headset or jack adapter (USB headsets count as `Usb`).
-    #[default]
     Headset,
 }
 
 impl MicSource {
+    pub const ALL: [Self; 3] = [Self::Builtin, Self::Usb, Self::Headset];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Builtin => "builtin",
@@ -69,6 +71,19 @@ pub(crate) fn mic_source_of(desc: &cpal::DeviceDescription) -> Option<MicSource>
     }
 }
 
+/// The connected microphones; empty where there is no choice: on desktop, the system has one.
+#[cfg(target_os = "android")]
+pub fn mic_sources() -> Vec<MicSource> {
+    let inputs = android_devices(&cpal::default_host(), true);
+    let found: Vec<_> = inputs.iter().filter_map(|(_, d)| mic_source_of(d)).collect();
+    MicSource::ALL.into_iter().filter(|s| found.contains(s)).collect()
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn mic_sources() -> Vec<MicSource> {
+    Vec::new()
+}
+
 /// The preferred `source` when it is connected, else the built-in mic.
 #[cfg(target_os = "android")]
 pub(crate) fn input_device(host: &cpal::Host, source: MicSource, _rate: u32) -> Option<cpal::Device> {
@@ -123,6 +138,23 @@ pub(crate) fn bluetooth_output(host: &cpal::Host) -> bool {
 #[cfg(not(target_os = "android"))]
 pub(crate) fn bluetooth_output(_host: &cpal::Host) -> bool {
     false
+}
+
+/// A name for what the sound comes out of. Android's default device doesn't tell: there it is the headphones that
+/// are connected, Bluetooth first as in Android's own routing.
+#[cfg(target_os = "android")]
+pub(crate) fn output_name(host: &cpal::Host, _out: &cpal::Device) -> String {
+    let inputs = android_devices(host, true);
+    let mut outputs = android_devices(host, false);
+    outputs.retain(|(_, d)| is_headphones(d) && !is_usb_mic_output(d, &inputs));
+    let bluetooth = outputs.iter().find(|(_, d)| d.interface_type() == cpal::InterfaceType::Bluetooth);
+    bluetooth.or(outputs.first()).map_or_else(|| "Speaker".into(), |(_, d)| d.name().to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn output_name(_host: &cpal::Host, out: &cpal::Device) -> String {
+    use cpal::traits::DeviceTrait;
+    out.description().map_or_else(|_| "?".into(), |d| d.name().to_string())
 }
 
 /// `preferred` when the output device supports it, else the device's default rate (e.g. 44.1 kHz Bluetooth

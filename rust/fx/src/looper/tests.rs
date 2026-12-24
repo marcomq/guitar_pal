@@ -317,10 +317,10 @@ fn a_short_placement_changes_nothing() {
 fn over_the_loudspeaker_nothing_records_while_a_loop_plays() {
     let (mut l, mut c) = looper();
     record(&mut l, &mut c, 0, 2, |_| 0.5);
-    l.set_speaker(true);
+    l.set_headphones(None);
     l.command(LoopCommand::Record { slot: 1, buffer: buffer() }, &mut c);
     assert_eq!(c.events.last().unwrap().1, LoopEvent::Refused { slot: Some(1), why: Refusal::Busy });
-    l.set_speaker(false);
+    l.set_headphones(Some(true));
     l.command(LoopCommand::Record { slot: 1, buffer: buffer() }, &mut c);
     run(&mut l, &mut c, 2 * BAR, |_| 0.0);
     assert_eq!(l.state().snapshot().recording, Some(1));
@@ -339,62 +339,6 @@ fn tempo_is_locked_while_loops_exist() {
     run(&mut l, &mut c, 2 * BAR, |_| 0.0);
     l.command(LoopCommand::Tempo { bpm: 100.0, beats_per_bar: 4 }, &mut c);
     assert_eq!(c.events.last().unwrap().1, LoopEvent::Refused { slot: None, why: Refusal::Tempo });
-}
-
-/// Records `bars` into `slot` from wherever the looper is, and lets it start playing.
-#[test]
-fn a_late_record_cuts_on_the_past_bar_line_and_plays_on_from_there() {
-    let (mut l, mut c) = looper();
-    let late = 2 * BAR as u64 / 5;
-    l.command(LoopCommand::Record { slot: 0, buffer: buffer() }, &mut c);
-    run_in(&mut l, &mut c, 3 * BAR + 3 * BAR / 10, 256, ramp);
-    l.command_late(LoopCommand::Record { slot: 1, buffer: buffer() }, late, &mut c);
-    let last = |c: &Collect| events(c)[c.events.len() - 2..].to_vec();
-    assert_eq!(last(&c), [LoopEvent::Recorded { slot: 0, bars: 2 }, LoopEvent::Recording { slot: 1 }]);
-    assert_eq!(l.take.unwrap().start, 3 * BAR as u64);
-
-    run_in(&mut l, &mut c, 2 * BAR, 256, ramp);
-    l.command_late(LoopCommand::Record { slot: 1, buffer: buffer() }, late, &mut c);
-    assert_eq!(last(&c), [LoopEvent::Recorded { slot: 1, bars: 2 }, LoopEvent::Playing { slot: 1 }]);
-    let since = l.now - 5 * BAR as u64;
-    let out = run_in(&mut l, &mut c, 1000, 256, |_| 0.0);
-    for (k, &v) in out.iter().enumerate().skip((ENTRY_S * RATE) as usize) {
-        assert_eq!(v, ramp(3 * BAR as u64 + since + k as u64), "frame {k}");
-    }
-
-    l.command_late(LoopCommand::Stop, late, &mut c);
-    run(&mut l, &mut c, 1, |_| 0.0);
-    assert_eq!(events(&c).last(), Some(&LoopEvent::Stopped));
-}
-
-#[test]
-fn the_first_aligned_take_starts_on_a_remote_bar_line() {
-    let (mut l, mut c) = looper();
-    let downbeat = BAR as u64 / 2;
-    l.command(LoopCommand::RecordAligned { slot: 0, buffer: buffer(), downbeat }, &mut c);
-    run_in(&mut l, &mut c, downbeat as usize + BAR, 256, ramp);
-    assert!(!l.state().snapshot().counting_in);
-    assert!(!events(&c).contains(&LoopEvent::Recording { slot: 0 }));
-    run(&mut l, &mut c, 1, |_| 0.0);
-    assert_eq!(c.events.last(), Some(&(downbeat + BAR as u64, LoopEvent::Recording { slot: 0 })));
-}
-
-#[test]
-fn a_late_play_enters_the_loop_mid_way() {
-    let (mut l, mut c) = looper();
-    record(&mut l, &mut c, 0, 4, ramp);
-    record_while_stopped(&mut l, &mut c, 1, 2);
-    l.command(LoopCommand::Play { slot: 0, switch: Switch::NextBar }, &mut c);
-    let start = l.now;
-    run(&mut l, &mut c, BAR + BAR / 5, |_| 0.0);
-    l.command_late(LoopCommand::Play { slot: 1, switch: Switch::NextBar }, BAR as u64 / 4, &mut c);
-    assert_eq!(events(&c).last(), Some(&LoopEvent::Playing { slot: 1 }));
-    assert_eq!(l.voice.unwrap().start, start + BAR as u64);
-
-    let out = run(&mut l, &mut c, 100, |_| 0.0);
-    assert!(out[60..].iter().all(|&v| v == 0.25), "{:?}", &out[60..]);
-    let st = l.state().snapshot();
-    assert_eq!((st.playing, st.bar), (Some(1), 0));
 }
 
 #[test]
@@ -424,6 +368,7 @@ fn an_exported_loop_loads_back_and_plays_the_same() {
     }
 }
 
+/// Records `bars` into `slot` from wherever the looper is, and lets it start playing.
 fn record(l: &mut Looper, c: &mut Collect, slot: usize, bars: usize, input: fn(u64) -> f32) {
     let bar = l.clock.samples_per_bar() as usize;
     l.command(
@@ -540,20 +485,6 @@ fn a_last_bar_played_only_at_its_end_is_not_dropped_as_quiet() {
     let take = events(&c).into_iter().find(|e| matches!(e, LoopEvent::GridTake { .. }));
     assert!(matches!(take, Some(LoopEvent::GridTake { bars: 2, available: 2, suggested: 2, .. })), "{take:?}");
     assert_eq!(l.state().snapshot().slot_bars[0], 2);
-}
-
-#[test]
-fn a_received_part_is_cleared_once_its_export_is_through_even_during_a_take() {
-    let (mut l, mut c) = looper();
-    l.command(LoopCommand::Load { slot: 0, audio: vec![0.5; 2 * (BAR + 40)].into(), bars: 1 }, &mut c);
-    l.command(LoopCommand::Record { slot: 1, buffer: buffer() }, &mut c);
-    run(&mut l, &mut c, 100, |_| 0.0);
-    l.command(LoopCommand::Export { slot: 0, into: buffer() }, &mut c);
-    let revision = l.state().slot_revision[0].load(Relaxed);
-    l.command(LoopCommand::ClearReceived { slot: 0, revision }, &mut c);
-    run(&mut l, &mut c, 4, |_| 0.0);
-    assert!(c.exported.is_some());
-    assert_eq!(events(&c).last(), Some(&LoopEvent::Cleared { slot: 0 }), "{:?}", events(&c));
 }
 
 #[test]
@@ -729,4 +660,180 @@ fn a_new_ring_waits_for_the_running_take_and_then_bounds_a_capture() {
     run(&mut l, &mut c, 5, ramp);
     let want: Vec<f32> = (from..from + 4).flat_map(|f| [ramp(f); 2]).collect();
     assert_eq!(c.captured.as_ref().map(|(f, pcm)| (*f, pcm.to_vec())), Some((from, want)));
+}
+
+fn layer(l: &mut Looper, c: &mut Collect, slot: usize) {
+    let bars = l.state().snapshot().slot_bars[slot];
+    l.command(LoopCommand::Layer { slot, buffer: layer_buffer(RATE, 120.0, 4, bars) }, c);
+}
+
+/// A part of one bar in slot 0, silent, that has just begun to play.
+fn silent_bar() -> (Looper, Collect) {
+    let (mut l, mut c) = looper();
+    l.command(LoopCommand::Load { slot: 0, audio: vec![0.0; 2 * (BAR + 40)].into(), bars: 1 }, &mut c);
+    l.command(LoopCommand::Play { slot: 0, switch: Switch::NextBar }, &mut c);
+    run(&mut l, &mut c, 1, |_| 0.0);
+    c.events.clear();
+    (l, c)
+}
+
+/// Lets the loop come round, without playing.
+fn pass(l: &mut Looper, c: &mut Collect) -> Vec<f32> {
+    let start = l.voice.unwrap().start;
+    let rest = BAR - (l.now - start) as usize % BAR;
+    run_in(l, c, rest, 64, |_| 0.0);
+    run_in(l, c, BAR, 64, |_| 0.0)
+}
+
+#[test]
+fn a_layer_is_heard_where_it_was_played_and_adds_up_over_the_passes() {
+    for offset in [0, 1000, 20_000] {
+        let (mut l, mut c) = silent_bar();
+        l.set_monitor(false);
+        l.set_offset_ms(offset as f32 * 1000.0 / RATE);
+        let origin = l.voice.unwrap().start;
+        layer(&mut l, &mut c, 0);
+        assert!(l.state().snapshot().slot_layers[0] == 0, "published with the next callback");
+        // A click on frame 5000 of each of two passes arrives `offset` late.
+        let click =
+            move |f: u64| if (f - origin) >= offset && (f - origin - offset) % BAR as u64 == 5000 { 0.25 } else { 0.0 };
+        run_in(&mut l, &mut c, 2 * BAR - 1, 64, click);
+        assert!(l.state().snapshot().layering && l.state().snapshot().undo.is_none());
+        layer(&mut l, &mut c, 0);
+        run_in(&mut l, &mut c, offset as usize + 100, 64, click);
+        assert_eq!(events(&c), [LoopEvent::Layers { slot: 0, layers: 1 }], "offset {offset}");
+        let out = pass(&mut l, &mut c);
+        for (k, v) in out.iter().enumerate() {
+            assert_eq!(*v, if k == 5000 { 0.5 } else { 0.0 }, "offset {offset}, frame {k}");
+        }
+        assert_eq!(c.freed, 1, "only the buffer of the second tap");
+    }
+}
+
+/// Plays `level` over the loop for a whole pass.
+fn play_over(l: &mut Looper, c: &mut Collect, level: f32) {
+    layer(l, c, 0);
+    run_in(l, c, BAR, 64, |_| level);
+    layer(l, c, 0);
+    run_in(l, c, 100, 64, |_| 0.0);
+}
+
+#[test]
+fn layers_come_off_and_go_back_one_by_one_and_an_export_has_them() {
+    let (mut l, mut c) = silent_bar();
+    play_over(&mut l, &mut c, 0.5);
+    play_over(&mut l, &mut c, 0.25);
+    let middle = |l: &mut Looper, c: &mut Collect| pass(l, c)[BAR / 2];
+    assert_eq!(middle(&mut l, &mut c), 0.75);
+    let undo = LoopCommand::Undo { slot: 0 };
+    l.command(undo, &mut c);
+    assert_eq!(middle(&mut l, &mut c), 0.5);
+    l.command(LoopCommand::Undo { slot: 0 }, &mut c);
+    assert_eq!(middle(&mut l, &mut c), 0.0);
+    let st = l.state().snapshot();
+    assert_eq!((st.undo, st.redo, st.slot_layers[0]), (None, Some(0), 0));
+    l.command(LoopCommand::Undo { slot: 0 }, &mut c);
+    assert_eq!(events(&c).last(), Some(&LoopEvent::Refused { slot: Some(0), why: Refusal::Empty }));
+    l.command(LoopCommand::Redo { slot: 0 }, &mut c);
+    l.command(LoopCommand::Redo { slot: 0 }, &mut c);
+    assert_eq!(middle(&mut l, &mut c), 0.75);
+    l.command(LoopCommand::Redo { slot: 0 }, &mut c);
+    assert_eq!(events(&c).last(), Some(&LoopEvent::Refused { slot: Some(0), why: Refusal::Empty }));
+
+    l.command(LoopCommand::Export { slot: 0, into: buffer() }, &mut c);
+    let heard = pass(&mut l, &mut c);
+    let (_, audio, frames) = c.exported.take().unwrap();
+    assert_eq!(frames as usize, BAR + 40);
+    for k in 0..BAR {
+        assert_eq!(audio[2 * k], heard[k], "frame {k}");
+    }
+    assert_eq!(audio[2 * BAR..2 * (BAR + 40)], audio[..2 * 40], "the seam goes on as the loop begins");
+
+    // A new layer takes the place of the one taken off.
+    l.command(LoopCommand::Undo { slot: 0 }, &mut c);
+    let freed = c.freed;
+    play_over(&mut l, &mut c, 0.125);
+    assert_eq!((middle(&mut l, &mut c), l.state().snapshot().redo), (0.625, None));
+    assert_eq!(c.freed, freed + 2);
+}
+
+#[test]
+fn a_layer_ends_with_its_loop_and_without_headphones() {
+    let ends: [fn(&mut Looper, &mut Collect); 3] = [
+        |l, c| l.command(LoopCommand::Stop, c),
+        |l, _| l.set_headphones(Some(false)),
+        |l, c| {
+            l.command(LoopCommand::Load { slot: 1, audio: vec![0.0; 2 * (BAR + 40)].into(), bars: 1 }, c);
+            l.command(LoopCommand::Play { slot: 1, switch: Switch::NextBar }, c);
+        },
+    ];
+    for (i, end) in ends.iter().enumerate() {
+        let (mut l, mut c) = silent_bar();
+        layer(&mut l, &mut c, 0);
+        run_in(&mut l, &mut c, 1000, 64, |_| 0.5);
+        end(&mut l, &mut c);
+        run_in(&mut l, &mut c, BAR + 100, 64, |_| 0.5);
+        assert!(!l.state().snapshot().layering, "end {i}");
+        assert!(events(&c).contains(&LoopEvent::Layers { slot: 0, layers: 1 }), "end {i}: {:?}", events(&c));
+    }
+}
+
+#[test]
+fn a_layer_is_refused_where_it_could_not_work() {
+    let (mut l, mut c) = silent_bar();
+    let refused = |c: &Collect, why| assert_eq!(events(c).last(), Some(&LoopEvent::Refused { slot: Some(0), why }));
+    l.command(LoopCommand::Layer { slot: 0, buffer: Box::new([]) }, &mut c);
+    refused(&c, Refusal::Slot);
+    l.set_headphones(Some(false));
+    layer(&mut l, &mut c, 0);
+    refused(&c, Refusal::Speaker);
+    l.set_headphones(None);
+    for _ in 0..LAYERS {
+        play_over(&mut l, &mut c, 0.01);
+    }
+    layer(&mut l, &mut c, 0);
+    refused(&c, Refusal::Busy);
+    l.command(LoopCommand::Stop, &mut c);
+    layer(&mut l, &mut c, 0);
+    refused(&c, Refusal::Empty);
+}
+
+#[test]
+fn layers_go_with_their_part_come_back_with_it_and_are_let_go() {
+    let (mut l, mut c) = silent_bar();
+    play_over(&mut l, &mut c, 0.5);
+    layer(&mut l, &mut c, 0);
+    l.command(LoopCommand::Delete { slot: 0 }, &mut c);
+    assert_eq!(events(&c).last(), Some(&LoopEvent::Refused { slot: Some(0), why: Refusal::Busy }));
+    layer(&mut l, &mut c, 0);
+    run_in(&mut l, &mut c, 100, 64, |_| 0.0);
+    l.command(LoopCommand::Delete { slot: 0 }, &mut c);
+    run_in(&mut l, &mut c, 1000, 64, |_| 0.0);
+    l.command(LoopCommand::Undo { slot: 0 }, &mut c);
+    l.command(LoopCommand::Play { slot: 0, switch: Switch::NextBar }, &mut c);
+    assert_eq!(pass(&mut l, &mut c)[BAR / 2], 0.5);
+    assert_eq!(l.state().snapshot().slot_layers[0], 2);
+    let freed = c.freed;
+    l.command(LoopCommand::Reset, &mut c);
+    assert_eq!(c.freed, freed + 3, "the loop and both layers");
+}
+
+#[test]
+fn a_part_with_layers_is_not_cut_anew() {
+    let (mut l, mut c) = looper();
+    l.command(LoopCommand::Record { slot: 0, buffer: buffer() }, &mut c);
+    run_in(&mut l, &mut c, 3 * BAR - 1, 64, |_| 0.5);
+    l.command(LoopCommand::FinishTake { slot: 0 }, &mut c);
+    run_in(&mut l, &mut c, BAR, 64, |_| 0.5);
+    let trim = || LoopCommand::TrimRecorded { slot: 0, start: 0, end: 1 };
+    layer(&mut l, &mut c, 0);
+    layer(&mut l, &mut c, 0);
+    run_in(&mut l, &mut c, 100, 64, |_| 0.0);
+    l.command(trim(), &mut c);
+    assert_eq!(events(&c).last(), Some(&LoopEvent::Refused { slot: Some(0), why: Refusal::Busy }));
+    l.command(LoopCommand::Undo { slot: 0 }, &mut c);
+    l.command(trim(), &mut c);
+    run_in(&mut l, &mut c, 64, 64, |_| 0.0);
+    let st = l.state().snapshot();
+    assert_eq!((st.slot_bars[0], st.redo), (1, None), "the layer taken off was for the longer loop");
 }

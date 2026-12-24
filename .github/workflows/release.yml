@@ -44,8 +44,8 @@ jobs:
       - name: Licenses and tests
         working-directory: rust
         run: |
-          cargo deny --features guitar_pal/share check licenses bans sources
-          cargo test -p fx -p song_parts -p guitar_pal --features guitar_pal/share
+          cargo deny check licenses bans sources
+          cargo test -p fx -p song_parts -p guitar_pal
 
   android:
     needs: check

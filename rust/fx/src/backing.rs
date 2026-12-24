@@ -1,15 +1,13 @@
-//! A finished song to play along with: played as it is, from any of its sections, or one section over and over.
+//! A finished song to play along with: played as it is, from any of its sections.
 //!
 //! ```text
 //!   Play(section) ──► stopped: from there at once      playing: there on the next bar line, so the beat goes on
-//!   Repeat        ──► at the end of a section back to its start
 //!   every jump, start and stop blends over FADE_S: no clicks
 //! ```
 //!
 //! `Backing::process` runs on the audio thread: it never allocates, and hands an old song back to be freed.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 const FADE_S: f32 = 0.01;
 /// How fast the volume follows its fader.
@@ -54,34 +52,7 @@ pub enum BackingCommand {
     /// From a section, or from the very beginning.
     Play(Option<usize>),
     Stop,
-    Repeat(bool),
     Volume(f32),
-}
-
-/// What plays, for the UI; written by the audio thread.
-#[derive(Default)]
-pub struct BackingState {
-    playing: AtomicBool,
-    frame: AtomicU64,
-    /// The section that comes next, -1 for none.
-    next: AtomicI32,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct BackingSnapshot {
-    pub playing: bool,
-    pub frame: u64,
-    pub next: Option<usize>,
-}
-
-impl BackingState {
-    pub fn snapshot(&self) -> BackingSnapshot {
-        BackingSnapshot {
-            playing: self.playing.load(Ordering::Relaxed),
-            frame: self.frame.load(Ordering::Relaxed),
-            next: usize::try_from(self.next.load(Ordering::Relaxed)).ok(),
-        }
-    }
 }
 
 /// A place in the song being played, fading in or out.
@@ -98,28 +69,23 @@ pub struct Backing {
     leaving: Option<Voice>,
     /// The frame at which to leave, and the section to go to.
     jump: Option<(usize, usize)>,
-    repeat: bool,
     volume: f32,
     volume_now: f32,
     fade: f32,
     volume_step: f32,
-    state: Arc<BackingState>,
 }
 
 impl Backing {
-    pub fn new(rate: f32, state: Arc<BackingState>) -> Self {
-        state.next.store(-1, Ordering::Relaxed);
+    pub fn new(rate: f32) -> Self {
         Self {
             track: None,
             playing: None,
             leaving: None,
             jump: None,
-            repeat: false,
             volume: 1.0,
             volume_now: 1.0,
             fade: 1.0 / (FADE_S * rate),
             volume_step: 1.0 / (VOLUME_S * rate),
-            state,
         }
     }
 
@@ -135,7 +101,6 @@ impl Backing {
                 self.leaving = self.playing.take();
                 self.jump = None;
             }
-            BackingCommand::Repeat(on) => self.repeat = on,
             BackingCommand::Volume(volume) if volume.is_finite() => self.volume = volume.clamp(0.0, 1.0),
             BackingCommand::Volume(_) => {}
         }
@@ -168,16 +133,13 @@ impl Backing {
             self.mix(&mut left[done..done + run], &mut right[done..done + run]);
             done += run;
         }
-        self.publish();
     }
 
-    /// At a jump, the end of a repeated section or the end of the song: goes on where it should.
+    /// At a jump or the end of the song: goes on where it should.
     fn turn(&mut self) {
         let (Some(track), Some(now)) = (&self.track, self.playing) else { return };
         if let Some((_, section)) = self.jump.filter(|&(at, _)| now.frame >= at) {
             self.go_to(track.sections[section].start);
-        } else if let Some(s) = self.repeated(track, now.frame).filter(|s| now.frame == s.end) {
-            self.go_to(s.start);
         } else if now.frame >= track.frames() {
             self.playing = None;
             self.jump = None;
@@ -188,17 +150,7 @@ impl Backing {
     fn next_turn(&self) -> Option<usize> {
         let (track, now) = (self.track.as_ref()?, self.playing?.frame);
         let jump = self.jump.map(|(at, _)| at);
-        let again = self.repeated(track, now).map(|s| s.end);
-        [jump, again, Some(track.frames())].into_iter().flatten().filter(|&at| at > now).map(|at| at - now).min()
-    }
-
-    /// The section to repeat at `frame`: the one that plays there or has just ended.
-    fn repeated(&self, track: &Track, frame: usize) -> Option<Span> {
-        let played = track.section_at(frame.saturating_sub(1)).or_else(|| track.section_at(frame));
-        // Just begun: the section before has not been played.
-        let begun = self.playing.is_some_and(|v| v.level == 0.0);
-        let section = if begun { track.section_at(frame) } else { played };
-        section.filter(|_| self.repeat).map(|i| track.sections[i])
+        [jump, Some(track.frames())].into_iter().flatten().filter(|&at| at > now).map(|at| at - now).min()
     }
 
     fn mix(&mut self, left: &mut [f32], right: &mut [f32]) {
@@ -225,13 +177,6 @@ impl Backing {
             *r += self.volume_now * y;
         }
     }
-
-    fn publish(&self) {
-        let s = &self.state;
-        s.playing.store(self.playing.is_some(), Ordering::Relaxed);
-        s.frame.store(self.playing.map_or(0, |v| v.frame as u64), Ordering::Relaxed);
-        s.next.store(self.jump.map_or(-1, |(_, section)| section as i32), Ordering::Relaxed);
-    }
 }
 
 #[cfg(test)]
@@ -252,7 +197,7 @@ mod tests {
     }
 
     fn loaded() -> Backing {
-        let mut b = Backing::new(RATE, Arc::default());
+        let mut b = Backing::new(RATE);
         assert!(b.command(BackingCommand::Load(Some(track()))).is_none());
         b
     }
@@ -275,7 +220,7 @@ mod tests {
         let heard = play(&mut b, 3100);
         assert!((FADE..3000).all(|i| heard[i] == i as f32));
         assert!(heard[3000..].iter().all(|&x| x == 0.0));
-        assert!(!b.state.snapshot().playing);
+        assert!(b.playing.is_none());
     }
 
     #[test]
@@ -285,29 +230,11 @@ mod tests {
         assert_eq!(play(&mut b, 100)[99], 1099.0);
         b.command(BackingCommand::Play(Some(3)));
         let heard = play(&mut b, 300);
-        assert_eq!(b.state.snapshot(), BackingSnapshot { playing: true, frame: 2150, next: None });
+        assert_eq!((b.playing.map(|v| v.frame), b.jump), (Some(2150), None));
         assert_eq!(heard[149], 1249.0);
         assert_eq!(heard[150 + FADE], (2000 + FADE) as f32);
         // Only the blend lies between the two places.
         assert!(heard[150..150 + FADE].iter().all(|&x| (1249.0..2011.0).contains(&x)));
-    }
-
-    #[test]
-    fn a_repeated_section_comes_again_until_it_is_let_go() {
-        let mut b = loaded();
-        b.command(BackingCommand::Repeat(true));
-        b.command(BackingCommand::Play(Some(2)));
-        let heard = play(&mut b, 1700);
-        for pass in 0..3 {
-            assert_eq!(heard[500 * pass + 100], 1600.0, "pass {pass}");
-        }
-        // Another section while repeating: then that one repeats.
-        b.command(BackingCommand::Play(Some(0)));
-        let heard = play(&mut b, 1200);
-        assert_eq!((heard[50 + 100], heard[50 + 600]), (600.0, 600.0));
-        b.command(BackingCommand::Repeat(false));
-        play(&mut b, 600);
-        assert!(b.state.snapshot().frame > 1000);
     }
 
     #[test]
@@ -324,6 +251,6 @@ mod tests {
         assert!(b.command(BackingCommand::Load(None)).is_some());
         assert!(play(&mut b, 100).iter().all(|&x| x == 0.0));
         b.command(BackingCommand::Play(Some(0)));
-        assert!(!b.state.snapshot().playing);
+        assert!(b.playing.is_none());
     }
 }

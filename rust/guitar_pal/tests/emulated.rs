@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use guitar_pal::looper::{LoopAction, LoopStatus};
-use guitar_pal::{BackingCommand, Command, Export, Import, Params, Status, TakeSettings};
+use guitar_pal::{BackingCommand, Command, Export, Import, Params, TakeSettings};
 
 /// Samples at or above this count as clipped.
 const CLIP: f32 = 0.99;
@@ -28,7 +28,7 @@ fn baseline_four_bars_four_times() {
     let first = take.downbeats[0] as f32 / SR;
     let last = *take.downbeats.last().unwrap() as f32 / SR;
     let session = Session::start(Params::default(), 4.0);
-    let taps = [tap(first - 0.1, LoopAction::Select, Some("Verse")), tap(last, LoopAction::Select, Some("Verse"))];
+    let taps = [tap(first - 0.1, LoopAction::Record, Some("Verse")), tap(last, LoopAction::Record, Some("Verse"))];
     let run = session.run(&take.audio, &taps, 12.0);
     report("baseline: 4 bars x4 at 90 BPM, grid left at its default", &take, &run);
     assert!(run.events.iter().any(|(_, e)| matches!(e, LoopStatus::Recording { .. })));
@@ -48,7 +48,7 @@ fn measure_levels_through_the_loop() {
         let first = take.downbeats[0] as f32 / SR;
         let last = *take.downbeats.last().unwrap() as f32 / SR;
         let session = Session::start(Params::default(), 4.0);
-        let taps = [tap(first - 0.1, LoopAction::Select, Some("Verse")), tap(last, LoopAction::Select, Some("Verse"))];
+        let taps = [tap(first - 0.1, LoopAction::Record, Some("Verse")), tap(last, LoopAction::Record, Some("Verse"))];
         let run = session.run(&take.audio, &taps, 12.0);
         let left = run.left();
         let live = &left[take.downbeats[0]..*take.downbeats.last().unwrap()];
@@ -85,7 +85,7 @@ fn measure_noise_of_a_silent_loop() {
         }),
     ] {
         let session = Session::start(params, 4.0);
-        let taps = [tap(0.5, LoopAction::Select, Some("Verse")), tap(8.0, LoopAction::Select, Some("Verse"))];
+        let taps = [tap(0.5, LoopAction::Record, Some("Verse")), tap(8.0, LoopAction::Record, Some("Verse"))];
         let run = session.run(&input, &taps, 8.0);
         let left = run.left();
         let tail = &left[left.len() - (6.0 * SR) as usize..];
@@ -454,11 +454,10 @@ fn an_imported_song_plays_beside_a_loop() {
     let start = (first.start_s * SR as f64).round() as usize;
     let off = (2000..40_000).map(|i| (heard[i] - song.audio[start + i]).abs()).fold(0.0, f32::max);
     assert!(before < 0.001 && off < 0.002, "the song as it is, no effects: {off}, before {before}");
-    assert!(session.guitar.backing_state().playing);
     let quiet = play(BackingCommand::Volume(0.0));
     assert!(rms(&quiet[4800..]) < 0.001, "{}", rms(&quiet[4800..]));
     play(BackingCommand::Stop);
-    assert!(!session.guitar.backing_state().playing);
+    assert!(rms(&play(BackingCommand::Volume(1.0))) < 0.001, "stopped, not only turned down");
 
     let (begin, end) = (song.downbeats[0] as f32 / SR, *song.downbeats.last().unwrap() as f32 / SR);
     let run = session.run(&song.audio, &[take(begin - 0.5), take(end + 0.1)], 1.0);
@@ -468,7 +467,6 @@ fn an_imported_song_plays_beside_a_loop() {
     let without: Vec<f32> = (4800..40_000).map(|i| both[i] - song.audio[start + i]).collect();
     println!("   loop and song {:.4}, without the song {:.4}", rms(&both[4800..40_000]), rms(&without));
     assert!(rms(&without) > 0.01, "the loop sounds under the song");
-    assert!(session.guitar.backing_state().playing);
     let alone = play(BackingCommand::Stop);
     assert!(rms(&alone[4800..]) > 0.01, "and goes on without it");
     assert_eq!(session.guitar.loop_state().playing, Some(slot));
@@ -487,20 +485,29 @@ fn the_flower_sees_the_playing_while_the_speaker_leaves_it_out() {
     assert!(out < 0.2 * mic, "the output stays as it was, without the guitar: {out}");
 }
 
-/// A steady tone at the mic, as a loop sounds when the phone hears it back. Only with the monitor on can it be
-/// feedback; with the guitar left out of the speaker the guard must not notch or turn anything down.
+/// The switch decides whether the guitar is heard, and over a known loudspeaker it never is.
 #[test]
-fn the_guard_only_acts_while_the_guitar_is_in_the_speaker() {
-    let fought = |monitor: f32| {
+fn the_guitar_is_heard_only_with_the_switch_on_and_never_over_the_speaker() {
+    let tone = sine(440.0, 0.5, 0.3);
+    let mut wrong = Vec::new();
+    for (connected, monitor, heard) in [
+        (Some(true), 0.0, false),
+        (Some(true), 1.0, true),
+        (Some(false), 0.0, false),
+        (Some(false), 1.0, false),
+        (None, 0.0, false),
+        (None, 1.0, true),
+    ] {
         let params = Params::default();
         params.set("monitor", monitor);
-        let session = Session::start(params, 1.0);
-        session.run(&sine(1000.0, 3.0, 0.5), &[], 0.2);
-        let st = session.guitar.status();
-        st.iter().filter(|s| matches!(s, Status::Notch { .. } | Status::Duck { .. })).count()
-    };
-    let (off, on) = (fought(0.0), fought(1.0));
-    println!("guard acted: monitor off {off}, monitor on {on}");
-    assert!(on > 0, "with the monitor on the steady tone is fought as a howl");
-    assert_eq!(off, 0, "with the monitor off nothing is fought");
+        let session = Session::start(params, 4.0);
+        let plugged = Tap { at_s: 0.1, command: Command::Headphones { connected } };
+        session.run(&vec![0.0; (0.2 * SR) as usize], &[plugged], 0.0);
+        let level = rms(&session.run(&tone, &[], 0.0).left()[(0.2 * SR) as usize..]);
+        println!("headphones {connected:?}, switch {monitor}: {level:.4}");
+        if (level > 0.02) != heard || (!heard && level > 1e-3) {
+            wrong.push((connected, monitor, level));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }

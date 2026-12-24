@@ -1,22 +1,20 @@
-//! The Godot node: `main.gd` calls `GuitarNode.start`, sets knobs, and gets the guard's reports and what was
-//! played (notes, chords, beats), the looper's and the voice's reports as signals.
+//! The Godot node: `main.gd` calls `GuitarNode.start`, sets knobs, and gets what was played (notes,
+//! chords, beats) and the looper's reports as signals.
 //! Kept apart from `guitar_pal` so that only this small crate compiles against Godot.
 #![allow(clippy::too_many_arguments, reason = "the signal take_event hands GDScript all of a take at once")]
 
+#[cfg(feature = "emulated")]
+mod emulated;
 mod import;
 mod reports;
-#[cfg(feature = "share")]
-mod share;
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use godot::classes::{INode, Node};
 use godot::prelude::*;
-use guitar_pal::audio::AudioOptions;
+use guitar_pal::audio::{AudioOptions, mic_sources};
 use guitar_pal::looper::PART_NAMES;
-#[cfg(feature = "share")]
-use guitar_pal::remote::Remote;
-use guitar_pal::{Command, Export, Guitar, KNOBS, LoopAction, TakeSettings};
+use guitar_pal::{Command, Export, Guitar, KNOBS, LoopAction, MicSource, TakeSettings};
 
 struct GuitarExtension;
 
@@ -32,15 +30,15 @@ unsafe impl ExtensionLibrary for GuitarExtension {
 #[derive(GodotClass)]
 #[class(base = Node)]
 pub struct GuitarNode {
-    #[cfg(feature = "share")]
-    remote: Option<Remote>,
     guitar: Option<Guitar>,
-    /// The models' folder while the voice is on; it comes back when the audio is opened again.
-    voice: Option<std::path::PathBuf>,
-    wake: bool,
     /// The WAV file being written, until its result comes.
     exporting: Option<Receiver<guitar_pal::Result<()>>>,
+    /// The latency being measured, until its result comes.
+    measuring: Option<Receiver<guitar_pal::Result<Option<f32>>>>,
     imports: import::Imports,
+    options: AudioOptions,
+    #[cfg(feature = "emulated")]
+    player: Option<emulated::Player>,
     base: Base<Node>,
 }
 
@@ -48,13 +46,13 @@ pub struct GuitarNode {
 impl INode for GuitarNode {
     fn init(base: Base<Node>) -> Self {
         Self {
-            #[cfg(feature = "share")]
-            remote: None,
             guitar: None,
-            voice: None,
-            wake: false,
             exporting: None,
+            measuring: None,
             imports: Default::default(),
+            options: AudioOptions::default(),
+            #[cfg(feature = "emulated")]
+            player: None,
             base,
         }
     }
@@ -66,24 +64,14 @@ impl INode for GuitarNode {
             self.open(params);
         }
         self.report_export();
+        self.report_latency();
         self.report_import();
         let Some(guitar) = &self.guitar else { return };
-        let (statuses, heard, looped, voiced) =
-            (guitar.status(), guitar.music(), guitar.loop_events(), guitar.voice_events());
-        for v in voiced {
-            self.emit_voice(v);
-        }
-        for status in statuses {
-            self.emit_status(status);
-        }
+        let (heard, looped) = (guitar.music(), guitar.loop_events());
         for music in heard {
             self.emit_music(music);
         }
         for event in looped {
-            #[cfg(feature = "share")]
-            if let Some(remote) = &self.remote {
-                remote.event(&event);
-            }
             self.emit_loop_status(event);
         }
     }
@@ -92,18 +80,9 @@ impl INode for GuitarNode {
 #[godot_api]
 impl GuitarNode {
     #[signal]
-    fn started(mic: GString, sample_rate: i64, bluetooth: bool);
+    fn started(mic: GString, sample_rate: i64, bluetooth: bool, output: GString);
     #[signal]
     fn failed(message: GString);
-    /// The feedback guard is on (loudspeaker) or off (headphones).
-    #[signal]
-    fn guard(on: bool);
-    #[signal]
-    fn notch(freq: f64, depth_db: f64);
-    #[signal]
-    fn released(freq: f64);
-    #[signal]
-    fn duck(db: f64);
     /// A single note began: "E2", MIDI number, cents off.
     #[signal]
     fn note(name: GString, midi: i64, cents: f64);
@@ -121,8 +100,6 @@ impl GuitarNode {
     /// (by `undo`, with `bars`) or refused (with `why`: empty, busy, tempo, slot); `slot` is an index into `slot_names`, -1 for none.
     #[signal]
     fn loop_event(kind: GString, slot: i64, bars: i64, why: GString);
-    #[signal]
-    fn tempo_changed(bpm: f64, beats_per_bar: i64);
     /// The record button: listening, hearing (`bars`, `bpm`, `passes` so far), cutting, took (`slot`, `bars`,
     /// `bpm`, `passes`, and the bar counts `take_length` may still pick) or missed (`why`: silence, full, busy).
     #[signal]
@@ -137,13 +114,14 @@ impl GuitarNode {
         start: i64,
         available: i64,
     );
-    /// The voice: downloading, ready, heard (`text`, and whether it held a command) or failed (`text` says why).
-    #[signal]
-    fn voice_event(kind: GString, text: GString, understood: bool);
-
     /// The WAV file of `export_part` or `export_song` is written, or `error` says why not.
     #[signal]
     fn exported(error: GString);
+
+    /// What `measure_latency` found: ms, or below 0 when the tones were not heard clearly; or `error` says what went
+    /// wrong.
+    #[signal]
+    fn latency_measured(ms: f64, error: GString);
 
     /// The song of `import_open` is open: `song` holds bpm (0: no beat found), seconds and
     /// sections, each with name, group, start and end (s) and bars; or `error` says why not.
@@ -158,13 +136,44 @@ impl GuitarNode {
     }
 
     #[func]
-    fn stop(&mut self) {
-        self.guitar = None;
-    }
-
-    #[func]
     fn is_running(&self) -> bool {
         self.guitar.is_some()
+    }
+
+    /// The connected microphones to choose from: builtin, usb, headset; none on desktop.
+    #[func]
+    fn mic_sources(&self) -> PackedStringArray {
+        let sources = if self.options.emulated { MicSource::ALL.to_vec() } else { mic_sources() };
+        sources.iter().map(|s| GString::from(s.name())).collect()
+    }
+
+    /// The microphone in use; empty while stopped.
+    #[func]
+    fn mic_source(&self) -> GString {
+        self.guitar.as_ref().map(|g| GString::from(g.info().mic_source.name())).unwrap_or_default()
+    }
+
+    /// The microphone to use from the next `start` on, the built-in one while it is not connected.
+    #[func]
+    fn set_mic_source(&mut self, name: GString) {
+        let name = name.to_string();
+        self.options.mic_source = MicSource::ALL.into_iter().find(|s| s.name() == name).unwrap_or_default();
+    }
+
+    /// Whether headphones are known to be connected.
+    #[func]
+    fn headphones(&self) -> bool {
+        self.guitar.as_ref().is_some_and(|g| g.params().headphones() == Some(true))
+    }
+
+    /// Plays test tones and finds out how late the microphone hears them; `latency_measured` follows.
+    #[func]
+    fn measure_latency(&mut self) {
+        match &self.guitar {
+            Some(g) if self.measuring.is_none() => self.measuring = Some(g.measure_latency()),
+            Some(_) => {}
+            None => self.signals().latency_measured().emit(-1.0, &GString::from("the audio is not running")),
+        }
     }
 
     #[func]
@@ -177,12 +186,6 @@ impl GuitarNode {
     #[func]
     fn get_knob(&self, name: GString) -> f64 {
         self.guitar.as_ref().and_then(|g| g.get(&name.to_string())).map_or(0.0, f64::from)
-    }
-
-    /// Names of the knobs, in the order the UI shows them.
-    #[func]
-    fn knob_names(&self) -> PackedStringArray {
-        KNOBS.iter().map(|k| GString::from(k.0)).collect()
     }
 
     /// Minimum, maximum and default of a knob; empty for an unknown name.
@@ -206,13 +209,10 @@ impl GuitarNode {
         PackedFloat32Array::from(v.as_slice())
     }
 
-    /// `action`: select (record when empty, end the take, else play), record, play, clear, stop, reset; `slot`
-    /// by name, "" for stop and reset.
+    /// `action`: play, clear, stop, reset; `slot` by name, "" for stop and reset.
     #[func]
     fn loop_command(&mut self, action: GString, slot: GString) {
         let action = match action.to_string().as_str() {
-            "select" => LoopAction::Select,
-            "record" => LoopAction::Record,
             "play" => LoopAction::Play,
             "clear" => LoopAction::Clear,
             "stop" => LoopAction::Stop,
@@ -222,13 +222,6 @@ impl GuitarNode {
         let slot = slot.to_string();
         let slot = (!slot.is_empty()).then_some(slot.as_str());
         self.report(self.guitar.as_ref().map(|g| g.looper(action, slot)));
-    }
-
-    /// Only while no slot holds a loop and the looper is stopped; else `loop_event` says refused / tempo.
-    #[func]
-    fn loop_tempo(&mut self, bpm: f64, beats_per_bar: i64) {
-        let cmd = Command::LoopTempo { bpm: bpm as f32, beats_per_bar: beats_per_bar.clamp(1, 16) as u32 };
-        self.send(cmd);
     }
 
     /// The record button: the first tap listens, the second cuts the loop out of what was played.
@@ -244,10 +237,22 @@ impl GuitarNode {
     }
 
     /// Takes back the last deleted part, retake or trim, as long as `loop_state().undo` names a slot; again, and
-    /// the newer loop returns.
+    /// the newer loop returns. Else takes the newest layer off the part that plays.
     #[func]
     fn undo(&mut self) {
         self.send(Command::Undo);
+    }
+
+    /// Puts the layer back that `undo` took off, as long as `loop_state().redo` names a slot.
+    #[func]
+    fn redo(&mut self) {
+        self.send(Command::Redo);
+    }
+
+    /// Records a layer over the part that plays; again, and it is done.
+    #[func]
+    fn layer(&mut self) {
+        self.send(Command::Layer);
     }
 
     /// The other length the last take offered, in bars.
@@ -290,13 +295,7 @@ impl GuitarNode {
     fn name_part(&mut self, slot: i64, name: GString) -> GString {
         let Some(guitar) = &self.guitar else { return "Start the looper first".into() };
         match guitar.name_part(slot as usize, &name.to_string()) {
-            Ok(_actual) => {
-                #[cfg(feature = "share")]
-                if let Some(remote) = &self.remote {
-                    remote.rename_part(slot as usize, _actual);
-                }
-                GString::new()
-            }
+            Ok(_) => GString::new(),
             Err(error) => GString::from(&error.to_string()),
         }
     }
@@ -320,18 +319,6 @@ impl GuitarNode {
         self.send(Command::StopFade { seconds: seconds as f32 });
     }
 
-    /// Whether this build understands voice commands.
-    #[func]
-    fn has_voice(&self) -> bool {
-        Guitar::has_voice()
-    }
-
-    /// Whether this build can share loops with a Mac; without it the functions in `share.rs` don't exist.
-    #[func]
-    fn has_share(&self) -> bool {
-        Guitar::has_share()
-    }
-
     /// Microphone samples that arrived clipped since the start: the phone's input is too hot.
     #[func]
     fn input_clipped(&self) -> i64 {
@@ -343,31 +330,21 @@ impl GuitarNode {
         self.send(Command::Metronome { on });
     }
 
-    /// A queued slot takes over at the end of the playing loop instead of on the next bar line.
-    #[func]
-    fn loop_switch(&mut self, at_loop_end: bool) {
-        self.send(Command::LoopSwitch { at_loop_end });
-    }
-
-    #[func]
-    fn rename_slot(&mut self, slot: GString, name: GString) {
-        self.send(Command::RenameSlot { slot: slot.to_string(), name: name.to_string() });
-    }
-
     #[func]
     fn slot_names(&self) -> PackedStringArray {
         self.guitar.as_ref().map(|g| g.slot_names().iter().map(GString::from).collect()).unwrap_or_default()
     }
 
-    /// running, counting_in, recording / playing / queued (slot or -1), fading (a loop on its way out), bar, bars, beat, beat_phase,
-    /// switch_in_beats (-1 for none), bpm, beats_per_bar, metronome, slot_bars (bars per slot, 0 = empty),
-    /// slot_gain (volume per slot).
+    /// running, counting_in, recording / playing / queued / undo / redo (slot or -1), fading (a loop on its way
+    /// out), layering, bar, bars, beat, beat_phase, bpm, beats_per_bar, metronome, song_part (or -1), slot_bars
+    /// (bars per slot, 0 = empty), slot_gain (volume per slot), slot_layers (layers heard per slot).
     #[func]
     fn loop_state(&self) -> VarDictionary {
         let st = self.guitar.as_ref().map(Guitar::loop_state).unwrap_or_default();
         let slot = |s: Option<usize>| s.map_or(-1, |s| s as i64);
         let slot_bars: PackedInt32Array = st.slot_bars.iter().map(|&b| b as i32).collect();
         let slot_gain = PackedFloat32Array::from(st.slot_gain);
+        let slot_layers: PackedInt32Array = st.slot_layers.iter().map(|&n| n as i32).collect();
         vdict! {
             "running" => st.running,
             "counting_in" => st.counting_in,
@@ -379,7 +356,6 @@ impl GuitarNode {
             "bars" => st.bars as i64,
             "beat" => st.beat as i64,
             "beat_phase" => st.beat_phase as f64,
-            "switch_in_beats" => st.switch_in_beats.map_or(-1, |b| b as i64),
             "bpm" => st.bpm as f64,
             "beats_per_bar" => st.beats_per_bar as i64,
             "metronome" => st.metronome,
@@ -387,38 +363,10 @@ impl GuitarNode {
             "slot_gain" => &slot_gain,
             "song_part" => slot(st.song_part),
             "undo" => slot(st.undo),
+            "redo" => slot(st.redo),
+            "layering" => st.layering,
+            "slot_layers" => &slot_layers,
         }
-    }
-
-    /// Listens for voice commands; downloads the models into `models_dir` first (about 700 MB) if needed.
-    #[func]
-    fn start_voice(&mut self, models_dir: GString) {
-        self.voice = Some(models_dir.to_string().into());
-        self.open_voice();
-    }
-
-    #[func]
-    fn stop_voice(&mut self) {
-        self.voice = None;
-        if let Some(g) = &mut self.guitar {
-            g.stop_voice();
-        }
-    }
-
-    /// With `on`, only words after "Pal" count.
-    #[func]
-    fn voice_wake(&mut self, on: bool) {
-        self.wake = on;
-        if let Some(g) = &self.guitar {
-            g.set_voice_wake(on);
-        }
-    }
-
-    /// The running download: done and total bytes, both 0 without one.
-    #[func]
-    fn voice_progress(&self) -> VarDictionary {
-        let (done, total) = self.guitar.as_ref().map_or((0, 0), Guitar::voice_progress);
-        vdict! { "done" => done as i64, "total" => total as i64 }
     }
 
     /// The songs saved in `dir`, by name.
@@ -460,12 +408,6 @@ impl GuitarNode {
     fn export_song(&mut self, parts: PackedInt32Array, path: GString) {
         self.export(Export::Song(song_parts(&parts)), path);
     }
-
-    /// The delay the app adds between microphone and output, in ms (the devices add their own).
-    #[func]
-    fn buffer_ms(&self) -> f64 {
-        self.guitar.as_ref().map_or(0.0, |g| g.buffer_ms() as f64)
-    }
 }
 
 /// What the thread behind `pending` came to, once; an error when it ended without a word.
@@ -503,6 +445,15 @@ impl GuitarNode {
         self.signals().exported().emit(&error);
     }
 
+    fn report_latency(&mut self) {
+        let Some(result) = take_result(&mut self.measuring) else { return };
+        let (ms, error) = match result {
+            Ok(ms) => (ms.map_or(-1.0, f64::from), GString::new()),
+            Err(e) => (-1.0, GString::from(&e.to_string())),
+        };
+        self.signals().latency_measured().emit(ms, &error);
+    }
+
     fn send(&self, cmd: Command) {
         self.report(self.guitar.as_ref().map(|g| g.send(&cmd)));
     }
@@ -521,25 +472,14 @@ impl GuitarNode {
         }
     }
 
-    fn open_voice(&mut self) {
-        if let (Some(g), Some(models)) = (&mut self.guitar, &self.voice) {
-            g.set_voice_wake(self.wake);
-            g.start_voice(models.clone());
-        }
-    }
-
     fn open(&mut self, params: Option<std::sync::Arc<guitar_pal::Params>>) {
-        match Guitar::start(AudioOptions::default(), params) {
+        match Guitar::start(self.options, params) {
             Ok(g) => {
                 let info = g.info();
-                #[cfg(feature = "share")]
-                if let Some(r) = &self.remote {
-                    r.attach(&g);
-                }
                 self.guitar = Some(g);
-                self.open_voice();
                 let mic = format!("{} ({})", info.mic_name, info.mic_source.name());
-                self.signals().started().emit(&GString::from(&mic), info.sample_rate as i64, info.bluetooth);
+                let output = GString::from(&info.output);
+                self.signals().started().emit(&GString::from(&mic), info.sample_rate as i64, info.bluetooth, &output);
             }
             Err(e) => self.signals().failed().emit(&GString::from(&e.to_string())),
         }

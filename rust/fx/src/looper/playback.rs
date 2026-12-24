@@ -3,7 +3,7 @@
 use super::*;
 
 impl Looper {
-    pub(super) fn play(&mut self, slot: usize, switch: Switch, late: u64, sink: &mut impl Sink) {
+    pub(super) fn play(&mut self, slot: usize, switch: Switch, sink: &mut impl Sink) {
         if slot >= SLOTS {
             return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Slot });
         }
@@ -11,7 +11,7 @@ impl Looper {
             return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Empty });
         }
         self.song = None;
-        if self.speaker && self.take.is_some() {
+        if self.speaker() && self.take.is_some() {
             return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Busy });
         }
         if self.voice.is_some_and(|v| v.slot == slot) && self.stop_at.is_none() {
@@ -28,18 +28,14 @@ impl Looper {
                 let len = self.slots[v.slot].len.max(1);
                 v.start + (self.now - v.start).div_ceil(len) * len
             }
-            _ => self.bar_line(late),
+            _ => self.next_bar(),
         };
         self.stop_at = None;
-        if at < self.now {
-            self.queued = None;
-            return self.switch_to(slot, at, sink);
-        }
         self.queued = Some((slot, at));
         sink.event(LoopEvent::Queued { slot });
     }
 
-    pub(super) fn stop(&mut self, late: u64, fade_s: Option<f32>, sink: &mut impl Sink) {
+    pub(super) fn stop(&mut self, fade_s: Option<f32>, sink: &mut impl Sink) {
         self.song = None;
         if self.origin.is_none() {
             return self.hurry_fade();
@@ -60,13 +56,13 @@ impl Looper {
             self.fade_out_over(fade_s.map_or(0, |s| (s.clamp(0.0, MAX_FADE_S) * self.rate) as u64));
             return sink.event(LoopEvent::Stopped);
         };
-        let end = self.end_take(t, t.end().min(self.bar_line(late)), false, sink);
-        self.stop_at = Some(end.max(self.now));
+        let end = self.end_take(t, t.end().min(self.next_bar()));
+        self.stop_at = Some(end);
         self.queued = None;
     }
 
     pub(super) fn song(&mut self, parts: [(usize, u32); SONG_PARTS], len: usize, again: usize, sink: &mut impl Sink) {
-        if self.speaker && self.take.is_some() {
+        if self.speaker() && self.take.is_some() {
             return sink.event(LoopEvent::Refused { slot: None, why: Refusal::Busy });
         }
         let len = len.min(SONG_PARTS);
@@ -148,16 +144,6 @@ impl Looper {
         self.fading.is_some_and(|f| f.voice.slot == slot)
     }
 
-    /// Ends `slot`'s sound at once, without a fade; when it was playing: since when.
-    pub(super) fn silence(&mut self, slot: usize) -> Option<u64> {
-        if self.fades(slot) {
-            self.fading = None;
-        }
-        let voice = self.voice.filter(|v| v.slot == slot)?;
-        (self.voice, self.song) = (None, None);
-        Some(voice.start)
-    }
-
     pub(super) fn set_volume(&mut self, slot: usize, gain: f32, sink: &mut impl Sink) {
         if slot >= SLOTS || !gain.is_finite() {
             return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Slot });
@@ -198,13 +184,16 @@ impl Looper {
             let k = 2 * f as usize;
             if f < s.copied && k + 1 < buf.len() { (buf[k], buf[k + 1]) } else { (0.0, 0.0) }
         };
+        let k = 2 * i as usize;
+        let layers = s.layers[..s.heard].iter().flatten();
+        let (la, lb) = layers.fold((0.0, 0.0), |(a, b), l| (a + l[k], b + l[k + 1]));
         let (a, b) = at(i);
         let g = ((now - v.entered.min(now)) as f32 / entry as f32).min(1.0);
         if pass > 0 && i < seam && s.copied >= s.start + s.len + seam {
             let x = i as f32 / seam as f32;
             let (ta, tb) = at(s.len + i);
-            return ((a * x + ta * (1.0 - x)) * g, (b * x + tb * (1.0 - x)) * g);
+            return ((a * x + ta * (1.0 - x) + la) * g, (b * x + tb * (1.0 - x) + lb) * g);
         }
-        (a * g, b * g)
+        ((a + la) * g, (b + lb) * g)
     }
 }

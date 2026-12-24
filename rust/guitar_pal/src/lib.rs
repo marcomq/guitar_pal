@@ -1,22 +1,18 @@
 //! Guitar Pal: a guitar effect for the phone, microphone in, loudspeaker or headphones out.
 //!
 //! ```text
-//! engine     Guitar::start: audio, control routes and the feedback guard together   ← start reading here
+//! engine     Guitar::start: audio, control routes and the threads beside them   ← start reading here
 //! audio      cpal duplex: the output callback pulls the microphone through fx::Chain
-//! control    mq-bridge: knob commands in, status reports out (the diagram is there)
-//! guard      the feedback guard's thread: howl detection → notches
+//! control    mq-bridge: commands in, reports out (the diagram is there)
+//! headphones watches whether headphones are connected
 //! listen     the listening thread: dry microphone → 16 kHz chunks on [audio.mic]
 //! looper     the looper's control side: slot names, buffers, reports on [loop.status]
-//! voice      voice commands as text: German and English words → Commands
-//! speech     the voice thread: VAD → Parakeet (mq-bridge-onnx) → voice → [fx.control], reports on [voice.status]
-//! vad        Silero VAD and the segmenter: where an utterance starts and ends
-//! downloader the voice models, fetched once and checked by sha256
 //! take       the record button: listen, find the loop (fx::repeat), cut it, play it on in time
+//! latency    measures how late the microphone hears the output
 //! song       songs on disk: a folder with song.json and one WAV per loop
 //! export     a part or the whole song as a WAV file, rendered faster than it plays
 //! import     a finished song from a WAV or MP3 file: its sections, kept whole or turned into parts
 //! backing    plays such a song beside the loops: commands to the audio thread, old songs back
-//! remote     the connection of a phone and a Mac over ZeroMQ, only with the feature `share`
 //! music      the mq-bridge middleware `music`: audio chunks → notes, chords, beats on [music.events]
 //! ```
 //!
@@ -27,32 +23,24 @@
 pub mod audio;
 mod backing;
 pub mod control;
-#[cfg(feature = "voice")]
-pub mod downloader;
 mod engine;
 mod export;
-mod guard;
+mod headphones;
 pub mod import;
+mod latency;
 mod listen;
 pub mod looper;
 pub mod music;
 mod platform;
-#[cfg(feature = "share")]
-pub mod remote;
 pub mod song;
-#[cfg(feature = "voice")]
-mod speech;
 mod take;
-#[cfg(feature = "voice")]
-mod vad;
-pub mod voice;
 
 pub use audio::MicSource;
-pub use control::{Command, Status, VoiceStatus};
+pub use control::Command;
 pub use engine::{Guitar, Info};
 pub use export::Export;
 pub use fx::Params;
-pub use fx::backing::{BackingCommand, BackingSnapshot};
+pub use fx::backing::BackingCommand;
 pub use fx::params::KNOBS;
 pub use import::{Import, Part, Sheet};
 pub use looper::{LoopAction, LoopStatus};
@@ -65,10 +53,6 @@ pub enum Error {
     Audio(String),
     #[error("routes: {0}")]
     Routes(String),
-    #[error("download: {0}")]
-    Download(String),
-    #[error("voice: {0}")]
-    Voice(String),
     #[error("song: {0}")]
     Song(String),
 }

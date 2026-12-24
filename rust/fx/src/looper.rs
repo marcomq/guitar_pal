@@ -6,10 +6,10 @@
 //!   slot buffer ──► voice (one playing, one fading out) ──► + output     metronome clicks ──► + output
 //! ```
 //!
-//! A take is a span of the ring between two bar lines, so it can start where it should have started, even
-//! when the command came late. `offset` moves the span later by the round trip of the audio, so what was
-//! played on the beat lands on the beat. The slot keeps a `seam` of input past its end: the next pass
-//! crossfades out of it into its start, so the loop has no click.
+//! A take is a span of the ring between two bar lines, so it can start where it should have started. `offset`
+//! moves the span later by the round trip of the audio, so what was played on the beat lands on the beat. The
+//! slot keeps a `seam` of input past its end: the next pass crossfades out of it into its start, so the loop has
+//! no click.
 //!
 //! `process` runs on the audio thread: it never allocates, locks or frees. Slot buffers come in with
 //! `LoopCommand::Record` and `Load` and go back through `Sink::free`; `Export` copies a loop out, a little
@@ -19,18 +19,23 @@
 //! loop in it (`crate::repeat`) and `Place` puts it back, playing as if it had begun where it was played. `Song`
 //! plays slots one after another, each a number of times.
 //!
+//! `Layer` adds what is played to the loop that plays: a buffer as long as the loop, summed up pass after pass
+//! and heard with it. The recording below stays as it was, so `Undo` and `Redo` take layers off and put them back.
+//!
 //! What a slot held before it was deleted, recorded over or trimmed stays here, one step back, for `Undo`.
 //!
 //! ```text
 //! api        what goes in and comes out: LoopCommand, LoopEvent, Sink
 //! state      LoopState, what the UI reads while it runs
 //! take       recording: count-in, start and end on a bar line, copy out of the ring, trim
+//! layers     what is played over a loop, on top of it
 //! playback   the voice that plays and the one that fades, songs, volume
 //! slots      what the slots hold: clear, delete, undo
-//! transfer   loops in and out: load, place, receive, export, capture
+//! transfer   loops in and out: load, place, export, capture
 //! ```
 
 mod api;
+mod layers;
 mod playback;
 mod slots;
 mod state;
@@ -49,6 +54,8 @@ pub use api::{LoopCommand, LoopEvent, Refusal, Sink, Switch};
 pub use state::{LoopSnapshot, LoopState};
 
 pub const SLOTS: usize = 8;
+/// Layers on top of one loop.
+pub const LAYERS: usize = 8;
 /// 30 minutes of 2/4 at 240 BPM.
 pub const MAX_BARS: u64 = 3600;
 /// The longest take until `LoopCommand::Ring` sets another: 10 minutes of stereo are 230 MB at 48 kHz.
@@ -95,6 +102,11 @@ pub fn export_buffer(rate: f32, bpm: f32, beats_per_bar: u32, bars: u32) -> Box<
     vec![0.0; 2 * frames as usize].into_boxed_slice()
 }
 
+/// A buffer for a layer over a loop of `bars` bars, for `LoopCommand::Layer`. Allocate it off the audio thread.
+pub fn layer_buffer(rate: f32, bpm: f32, beats_per_bar: u32, bars: u32) -> Box<[f32]> {
+    vec![0.0; 2 * bars as usize * BarClock::new(rate, bpm, beats_per_bar).samples_per_bar() as usize].into_boxed_slice()
+}
+
 fn capacity_frames(clock: &BarClock, take_s: f32) -> u64 {
     let bar = clock.samples_per_bar();
     let bars = MAX_BARS.min((take_s * clock.rate) as u64 / bar).max(1);
@@ -117,6 +129,9 @@ struct Slot {
     recorded_bars: u32,
     suggested_bars: u32,
     bar_energy: [f32; MAX_BARS as usize],
+    /// As long as the loop each, stereo. The first `heard` play; `Redo` can put back the ones after them.
+    layers: [Option<Box<[f32]>>; LAYERS],
+    heard: usize,
 }
 
 impl Default for Slot {
@@ -129,6 +144,8 @@ impl Default for Slot {
             recorded_bars: 0,
             suggested_bars: 0,
             bar_energy: [0.0; MAX_BARS as usize],
+            layers: Default::default(),
+            heard: 0,
         }
     }
 }
@@ -156,7 +173,6 @@ enum Before {
 enum Clearing {
     Deleted,
     ToRecord,
-    Forgotten,
 }
 
 /// A span of the ring on its way into a slot. All positions are on the looper's own frame count.
@@ -177,6 +193,17 @@ impl Take {
     fn end(&self) -> u64 {
         self.end.unwrap_or(self.limit)
     }
+}
+
+/// The newest layer of `slot` while it is recorded, over the voice that began at `start`.
+#[derive(Clone, Copy)]
+struct Layering {
+    slot: usize,
+    start: u64,
+    /// The first and the last frame of input that belong to it.
+    from: u64,
+    end: Option<u64>,
+    offset: u64,
 }
 
 /// A loop on its way out: `done` of its `frames` copied into `into`.
@@ -209,7 +236,7 @@ struct SongPlay {
 struct Voice {
     slot: usize,
     start: u64,
-    /// When it is first heard: later than `start` when it took over on a bar line that was past.
+    /// When it is first heard: later than `start` when it took over mid-way.
     entered: u64,
 }
 
@@ -249,6 +276,7 @@ pub struct Looper {
     take: Option<Take>,
     /// The take before, ended, while the rest of it is copied.
     finishing: Option<Take>,
+    layering: Option<Layering>,
     voice: Option<Voice>,
     fading: Option<Fade>,
     queued: Option<(usize, u64)>,
@@ -259,7 +287,8 @@ pub struct Looper {
     click_beat: u64,
     click: (u64, f32),
     offset: u64,
-    speaker: bool,
+    /// Whether headphones are connected, if anybody can tell.
+    headphones: Option<bool>,
     /// Off: the input is recorded, but only the loops and clicks come out.
     monitor: bool,
     export: Option<Export>,
@@ -285,6 +314,7 @@ impl Looper {
             gains: std::array::from_fn(|_| Gain { set: 1.0, now: Smoothed::new(rate, GAIN_MS, 1.0) }),
             take: None,
             finishing: None,
+            layering: None,
             voice: None,
             fading: None,
             queued: None,
@@ -295,7 +325,7 @@ impl Looper {
             click_beat: 0,
             click: (0, 0.0),
             offset: 0,
-            speaker: false,
+            headphones: Some(true),
             monitor: true,
             export: None,
             capture: None,
@@ -315,9 +345,13 @@ impl Looper {
         self.offset = (ms.max(0.0) * self.rate / 1000.0) as u64;
     }
 
-    /// Over the loudspeaker the microphone hears the loop: then nothing is recorded while one plays.
-    pub fn set_speaker(&mut self, on: bool) {
-        self.speaker = on;
+    /// Without headphones the microphone hears the loop: then nothing is recorded while one plays.
+    pub fn set_headphones(&mut self, connected: Option<bool>) {
+        self.headphones = connected;
+    }
+
+    fn speaker(&self) -> bool {
+        self.headphones != Some(true)
     }
 
     /// Whether the input comes out too, besides being recorded.
@@ -340,17 +374,6 @@ impl Looper {
         }
     }
 
-    /// The bar line nearest to `late` frames ago, never inside the count-in; without a grid, now.
-    fn bar_line(&self, late: u64) -> u64 {
-        let Some(o) = self.origin else { return self.now };
-        if late == 0 {
-            return self.next_bar();
-        }
-        let said = self.now.saturating_sub(late).max(o).max(self.count_in_until) - o;
-        let bar = self.clock.samples_per_bar();
-        o + (said + bar / 2) / bar * bar
-    }
-
     fn start_transport(&mut self) {
         self.hurry_fade();
         self.origin = Some(self.now);
@@ -359,45 +382,27 @@ impl Looper {
     }
 
     pub fn command(&mut self, cmd: LoopCommand, sink: &mut impl Sink) {
-        self.command_late(cmd, 0, sink);
-    }
-
-    /// As `command`, for one meant `late` frames ago, e.g. spoken: `Record`, `Play` and `Stop` then take the bar
-    /// line nearest to when it was meant, even one that is past. The ring still holds what was played since.
-    pub fn command_late(&mut self, cmd: LoopCommand, late: u64, sink: &mut impl Sink) {
         match cmd {
-            LoopCommand::Align { downbeat } => self.align(downbeat),
-            LoopCommand::Receive { slot, audio, bars, bpm, meter, gain, revision, replace } => {
-                self.receive(slot, audio, bars, bpm, meter, gain, revision, replace, sink)
-            }
             LoopCommand::Tempo { bpm, beats_per_bar } => self.set_tempo(bpm, beats_per_bar, sink),
-            LoopCommand::Record { slot, buffer } => self.record(slot, buffer, late, None, sink),
-            LoopCommand::RecordAligned { slot, buffer, downbeat } => {
-                self.record(slot, buffer, late, Some(downbeat), sink)
-            }
+            LoopCommand::Record { slot, buffer } => self.record(slot, buffer, sink),
             LoopCommand::FinishTake { slot } => {
                 if let Some(t) = self.take.as_mut().filter(|t| t.slot == slot) {
                     t.trim_quiet = true;
-                    self.record(slot, Box::new([]), late, None, sink);
+                    self.record(slot, Box::new([]), sink);
                 }
             }
             LoopCommand::TrimRecorded { slot, start, end } => self.trim_recorded(slot, start, end, sink),
-            LoopCommand::Play { slot, switch } => self.play(slot, switch, late, sink),
-            LoopCommand::Stop => self.stop(late, None, sink),
-            LoopCommand::FadeOut { seconds } => self.stop(late, Some(seconds), sink),
+            LoopCommand::Play { slot, switch } => self.play(slot, switch, sink),
+            LoopCommand::Stop => self.stop(None, sink),
+            LoopCommand::FadeOut { seconds } => self.stop(Some(seconds), sink),
             LoopCommand::Volume { slot, gain } => self.set_volume(slot, gain, sink),
             LoopCommand::Clear { slot } => self.clear_when_silent(slot, Clearing::ToRecord, sink),
             LoopCommand::Delete { slot } => self.clear_when_silent(slot, Clearing::Deleted, sink),
-            LoopCommand::ClearReceived { slot, revision } => {
-                if slot >= SLOTS || self.state.slot_revision[slot].load(Relaxed) == revision {
-                    self.clear_when_silent(slot, Clearing::Forgotten, sink);
-                }
-            }
             LoopCommand::Undo { slot } => self.undo(slot, sink),
+            LoopCommand::Layer { slot, buffer } => self.layer(slot, buffer, sink),
+            LoopCommand::Redo { slot } => self.redo_layer(slot, sink),
             LoopCommand::Export { slot, into } => self.export(slot, into, sink),
-            LoopCommand::Load { slot, audio, bars } => {
-                self.load(slot, audio, bars, sink);
-            }
+            LoopCommand::Load { slot, audio, bars } => self.load(slot, audio, bars, sink),
             LoopCommand::Metronome(on) => self.metronome = on,
             LoopCommand::Capture { from, into } => {
                 if self.capture.is_some() {
@@ -416,15 +421,6 @@ impl Looper {
                 }
             }
             LoopCommand::Reset => self.reset(sink),
-        }
-    }
-
-    /// Moves the bar lines of a running transport onto `downbeat`, unless something waits for one of them.
-    fn align(&mut self, downbeat: u64) {
-        let waiting =
-            self.take.is_some() || self.finishing.is_some() || self.queued.is_some() || self.stop_at.is_some();
-        if self.origin.is_some() && !waiting && downbeat <= self.now && self.now >= self.count_in_until {
-            self.origin = Some(downbeat);
         }
     }
 
@@ -457,6 +453,7 @@ impl Looper {
             let at = 2 * (self.now % ring_frames) as usize;
             self.ring[at] = *l;
             self.ring[at + 1] = *r;
+            let input = (*l, *r);
             if !self.monitor {
                 (*l, *r) = (0.0, 0.0);
             }
@@ -479,6 +476,8 @@ impl Looper {
                 pr += b * g;
                 self.fading = (f.left > 1).then_some(Fade { left: f.left - 1, ..f });
             }
+            // After the voice: it plays what is there, not what comes in now.
+            self.layer_frame(input.0, input.1, sink);
             let c = self.click_sample();
             *l += pl + c;
             *r += pr + c;
@@ -487,7 +486,6 @@ impl Looper {
         for slot in 0..SLOTS {
             if let Some(why) = self.clearing[slot]
                 && !self.fades(slot)
-                && !self.taking(slot)
             {
                 self.clearing[slot] = None;
                 self.clear(slot, why, sink);

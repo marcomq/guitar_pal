@@ -3,14 +3,7 @@
 use super::*;
 
 impl Looper {
-    pub(super) fn record(
-        &mut self,
-        slot: usize,
-        buffer: Box<[f32]>,
-        late: u64,
-        downbeat: Option<u64>,
-        sink: &mut impl Sink,
-    ) {
+    pub(super) fn record(&mut self, slot: usize, buffer: Box<[f32]>, sink: &mut impl Sink) {
         fn refuse(sink: &mut impl Sink, slot: usize, why: Refusal, buffer: Box<[f32]>) {
             sink.event(LoopEvent::Refused { slot: Some(slot), why });
             sink.free(buffer);
@@ -21,7 +14,7 @@ impl Looper {
         self.song = None;
         if let Some(t) = self.take.filter(|t| t.slot == slot) {
             if t.end.is_none() {
-                self.end_take(t, self.bar_line(late), true, sink);
+                self.end_take(t, self.next_bar());
             }
             return sink.free(buffer);
         }
@@ -38,21 +31,23 @@ impl Looper {
         if playing
             || exporting
             || self.finishing.is_some_and(|t| t.slot == slot)
-            || (self.speaker && self.voice.is_some())
+            || (self.speaker() && self.voice.is_some())
         {
             return refuse(sink, slot, Refusal::Busy, buffer);
         }
         let start = if self.origin.is_none() {
-            self.count_in(downbeat);
+            // One bar of count-in.
+            self.start_transport();
+            self.count_in_until = self.now + bar;
             sink.event(LoopEvent::CountIn { slot });
             self.count_in_until
         } else {
-            self.bar_line(late)
+            self.next_bar()
         };
         // Record over another take: that one ends where this one begins.
         if let Some(t) = self.take.take() {
             let t = Take { end: Some(self.end_of(&t, t.end().min(start))), ..t };
-            if t.end() < self.now { self.end_past(t, false, sink) } else { self.finish(t, sink) }
+            self.finish(t, sink);
         }
         if self.queued.is_some_and(|(s, _)| s == slot) {
             self.queued = None;
@@ -61,7 +56,7 @@ impl Looper {
         self.slots[slot] = Slot { buffer: Some(buffer), ..Slot::default() };
         self.invalidate_slot(slot);
         let keep_playing = self.voice.is_some();
-        let take = Take {
+        self.take = Some(Take {
             slot,
             start,
             end: None,
@@ -69,24 +64,7 @@ impl Looper {
             offset: self.offset,
             keep_playing,
             trim_quiet: false,
-        };
-        self.take = Some(take);
-        if start < self.now {
-            self.began(take, sink);
-        }
-    }
-
-    /// Starts the transport with one bar of count-in; with a `downbeat`, on the next bar of that remote grid.
-    fn count_in(&mut self, downbeat: Option<u64>) {
-        let bar = self.clock.samples_per_bar();
-        self.start_transport();
-        self.count_in_until = self.now + bar;
-        if let Some(downbeat) = downbeat {
-            let origin = downbeat + self.now.saturating_sub(downbeat).div_ceil(bar) * bar;
-            self.origin = Some(origin);
-            self.next_click = origin;
-            self.count_in_until = origin + bar;
-        }
+        });
     }
 
     /// Where a take ends that should end at `at`: on a bar line, at least one bar long, within its buffer.
@@ -94,24 +72,11 @@ impl Looper {
         at.max(t.start + self.clock.samples_per_bar()).min(t.limit)
     }
 
-    /// Lets the running take `t` end at `at`, at once when that is past; returns where it ends.
-    pub(super) fn end_take(&mut self, t: Take, at: u64, switch: bool, sink: &mut impl Sink) -> u64 {
+    /// Lets the running take `t` end at `at`; returns where it ends.
+    pub(super) fn end_take(&mut self, t: Take, at: u64) -> u64 {
         let end = self.end_of(&t, at);
-        let t = Take { end: Some(end), ..t };
-        if end < self.now {
-            self.take = None;
-            self.end_past(t, switch, sink);
-        } else {
-            self.take = Some(t);
-        }
+        self.take = Some(Take { end: Some(end), ..t });
         end
-    }
-
-    /// A take ended on a bar line that is past: what `on_bar_line` would have done there, at once.
-    fn end_past(&mut self, t: Take, switch: bool, sink: &mut impl Sink) {
-        self.finish(t, sink);
-        self.copy(t, self.now);
-        self.recorded(t, switch, sink);
     }
 
     pub(super) fn recorded(&mut self, t: Take, switch: bool, sink: &mut impl Sink) {
@@ -189,9 +154,10 @@ impl Looper {
         if slot >= SLOTS || start >= end || end > self.slots[slot].recorded_bars || !self.holds(slot) {
             return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Slot });
         }
-        if self.taking(slot) {
+        if self.taking(slot) || self.slots[slot].heard > 0 {
             return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Busy });
         }
+        self.drop_undone(slot, sink);
         if !self.keeps_loop(slot) {
             let before = Before::Range { start: self.slots[slot].start, len: self.slots[slot].len };
             self.set_undo(Some(Undo { slot, clock: self.clock, before }), sink);
@@ -201,7 +167,7 @@ impl Looper {
         self.slots[slot].len = (end - start) as u64 * bar;
         self.invalidate_slot(slot);
         self.grid_take_event(slot, sink);
-        self.play(slot, Switch::NextBar, 0, sink);
+        self.play(slot, Switch::NextBar, sink);
     }
 
     fn grid_take_event(&self, slot: usize, sink: &mut impl Sink) {

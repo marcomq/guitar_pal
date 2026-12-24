@@ -2,36 +2,69 @@
 //! clean signal and the effects stay adjustable afterwards:
 //!
 //! ```text
-//!         front                          (looper)              back
-//! mic ─ gain ─ high-pass ─ notches ─ L, R ─ + loops ─┬───────────── + ─┬────────────── dry ─┐
-//!                                                    └─ echo · mix ─┘   └─ reverb ─── wet ──┴─ output gain · duck ─ limiter ─ L, R
+//!      front            (looper)              back
+//! mic ─ high-pass ─ L, R ─ + loops ─┬───────────── + ─┬────────────── dry ─┐
+//!                                          └─ echo · mix ─┘   └─ reverb ─── wet ──┴─ low, high ─ output gain ─ limiter ─ L, R
 //! ```
 //!
 //! The echo is added to the signal, the reverb is cross-faded with it (equal power: mix 0 is the dry signal
-//! unchanged, 0.5 both at -3 dB). Settings are read once per block of `BLOCK` samples; gains glide per sample.
+//! unchanged, 0.5 both at -3 dB). With the effects off both mixes are 0. Settings are read once per block of `BLOCK` samples; gains glide per sample.
 
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 
 use crate::delay::Echo;
 use crate::filter::Biquad;
-use crate::notch::NotchBank;
 use crate::params::{Params, Smoothed, db_to_gain};
 use crate::reverb::{Reverb, Settings};
 
 const BLOCK: usize = 32;
 /// Takes out handling noise and rumble; the guitar's low E (82 Hz) passes.
 const HIGHPASS_HZ: f32 = 60.0;
+const LOW_HZ: f32 = 200.0;
+const HIGH_HZ: f32 = 3000.0;
 const LIMIT: f32 = 0.89;
 const LIMITER_RELEASE_MS: f32 = 150.0;
+
+/// One tone control: a shelf for each side, its gain gliding from block to block.
+struct Shelf {
+    sample_rate: f32,
+    hz: f32,
+    high: bool,
+    gain_db: Smoothed,
+    set_db: f32,
+    sides: [Biquad; 2],
+}
+
+impl Shelf {
+    fn new(sample_rate: f32, hz: f32, high: bool) -> Self {
+        let gain_db = Smoothed::new(sample_rate / BLOCK as f32, 30.0, 0.0);
+        Self { sample_rate, hz, high, gain_db, set_db: 0.0, sides: [Biquad::passthrough(); 2] }
+    }
+
+    /// Once per block.
+    fn set(&mut self, target_db: f32) {
+        if self.set_db == target_db {
+            return;
+        }
+        let glided = self.gain_db.next(target_db);
+        self.set_db = if (glided - target_db).abs() < 0.01 { target_db } else { glided };
+        self.gain_db.reset(self.set_db);
+        self.sides.iter_mut().for_each(|f| f.set_shelf(self.sample_rate, self.hz, self.set_db, self.high));
+    }
+
+    fn process(&mut self, (l, r): (f32, f32)) -> (f32, f32) {
+        (self.sides[0].process(l), self.sides[1].process(r))
+    }
+}
 
 pub struct Chain {
     params: Arc<Params>,
     highpass: Biquad,
-    notches: NotchBank,
     echo: Echo,
     reverb: Reverb,
-    input_gain: Smoothed,
+    low: Shelf,
+    high: Shelf,
     output_gain: Smoothed,
     echo_mix: Smoothed,
     reverb_mix: Smoothed,
@@ -46,10 +79,10 @@ impl Chain {
         Self {
             params,
             highpass: Biquad::highpass(sample_rate, HIGHPASS_HZ, std::f32::consts::FRAC_1_SQRT_2),
-            notches: NotchBank::new(sample_rate),
             echo: Echo::new(sample_rate),
             reverb: Reverb::new(sample_rate),
-            input_gain: ms(20.0),
+            low: Shelf::new(sample_rate, LOW_HZ, false),
+            high: Shelf::new(sample_rate, HIGH_HZ, true),
             output_gain: ms(20.0),
             echo_mix: ms(30.0),
             reverb_mix: ms(30.0),
@@ -83,28 +116,26 @@ impl Chain {
     }
 
     fn front_block(&mut self, input: &[f32], left: &mut [f32], right: &mut [f32]) {
-        let p = &*self.params;
-        self.notches.update(&p.notches);
-        let input_gain = db_to_gain(p.input_gain_db.get());
         for ((&x, l), r) in input.iter().zip(left.iter_mut()).zip(right.iter_mut()) {
-            let x = self.notches.process(self.highpass.process(x * self.input_gain.next(input_gain)));
+            let x = self.highpass.process(x);
             (*l, *r) = (x, x);
         }
     }
 
     fn back_block(&mut self, left: &mut [f32], right: &mut [f32]) {
         let p = &*self.params;
-        self.echo.set_tone(p.echo_tone.get());
         self.reverb.set(Settings {
             room: p.room.get(),
             decay_s: p.decay_s.get(),
             tone: p.tone.get(),
-            predelay_ms: p.predelay_ms.get(),
             wood: p.wood.get(),
         });
-        let output_gain = db_to_gain(p.output_gain_db.get() + p.duck_db.get().min(0.0));
-        let (echo_mix, echo_ms, feedback) = (p.echo_mix.get(), p.echo_ms.get(), p.echo_feedback.get());
-        let reverb_mix = p.reverb_mix.get().clamp(0.0, 1.0);
+        self.low.set(p.low_db.get());
+        self.high.set(p.high_db.get());
+        let effects = if p.effects.get() > 0.5 { 1.0 } else { 0.0 };
+        let output_gain = db_to_gain(p.output_gain_db.get());
+        let (echo_mix, echo_ms, feedback) = (p.echo_mix.get() * effects, p.echo_ms.get(), p.echo_feedback.get());
+        let reverb_mix = p.reverb_mix.get().clamp(0.0, 1.0) * effects;
 
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
             let (el, er) = self.echo.process((*l + *r) * 0.5, echo_ms, feedback);
@@ -114,11 +145,12 @@ impl Chain {
             let m = self.reverb_mix.next(reverb_mix) * FRAC_PI_2;
             let (dry, wet) = (m.cos(), m.sin());
             let gain = self.output_gain.next(output_gain);
-            (*l, *r) = self.limit((sl * dry + wl * wet) * gain, (sr * dry + wr * wet) * gain);
+            let (ol, or) = self.high.process(self.low.process((sl * dry + wl * wet, sr * dry + wr * wet)));
+            (*l, *r) = self.limit(ol * gain, or * gain);
         }
     }
 
-    /// Stereo-linked peak limiter: instant attack, smooth release, a hard clip behind it as the last guard.
+    /// Stereo-linked peak limiter: instant attack, smooth release, a hard clip behind it.
     fn limit(&mut self, l: f32, r: f32) -> (f32, f32) {
         let peak = l.abs().max(r.abs());
         let released = self.limiter_gain + (1.0 - self.limiter_gain) * self.limiter_release;

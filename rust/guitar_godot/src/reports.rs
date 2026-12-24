@@ -1,7 +1,7 @@
 //! Reports from the audio side, passed on as signals.
 
 use godot::prelude::*;
-use guitar_pal::{LoopStatus, Music, Status, VoiceStatus};
+use guitar_pal::{LoopStatus, Music};
 
 use super::GuitarNode;
 
@@ -25,26 +25,6 @@ impl Default for TakeEvent<'_> {
 }
 
 impl GuitarNode {
-    pub(super) fn emit_voice(&mut self, status: VoiceStatus) {
-        let (kind, text, understood) = match status {
-            VoiceStatus::Downloading => ("downloading", String::new(), false),
-            VoiceStatus::Ready => ("ready", String::new(), false),
-            VoiceStatus::Heard { text, understood } => ("heard", text, understood),
-            VoiceStatus::Failed { message } => ("failed", message, false),
-        };
-        self.signals().voice_event().emit(&GString::from(kind), &GString::from(&text), understood);
-    }
-
-    pub(super) fn emit_status(&mut self, status: Status) {
-        let mut s = self.signals();
-        match status {
-            Status::Guard { on } => s.guard().emit(on),
-            Status::Notch { freq, depth_db } => s.notch().emit(freq as f64, depth_db as f64),
-            Status::Released { freq } => s.released().emit(freq as f64),
-            Status::Duck { db } => s.duck().emit(db as f64),
-        }
-    }
-
     pub(super) fn emit_music(&mut self, music: Music) {
         let mut s = self.signals();
         match music {
@@ -66,14 +46,11 @@ impl GuitarNode {
             LoopStatus::Queued { slot } => self.emit_loop("queued", Some(slot), 0, ""),
             LoopStatus::Stopped => self.emit_loop("stopped", None, 0, ""),
             LoopStatus::Cleared { slot } => self.emit_loop("cleared", Some(slot), 0, ""),
-            // Only the remote needs it; `Cleared` follows.
-            LoopStatus::Deleted { .. } => {}
             LoopStatus::Loaded { slot, bars } => self.emit_loop("loaded", Some(slot), bars, ""),
             LoopStatus::Restored { slot, bars } => self.emit_loop("restored", Some(slot), bars, ""),
+            LoopStatus::Layers { slot, layers } => self.emit_loop("layers", Some(slot), layers, ""),
             LoopStatus::Refused { slot, why } => self.emit_loop("refused", slot, 0, &why),
-            LoopStatus::Tempo { bpm, beats_per_bar } => {
-                self.signals().tempo_changed().emit(bpm as f64, beats_per_bar as i64)
-            }
+            LoopStatus::Tempo { .. } => {}
             LoopStatus::Listening => self.emit_take(TakeEvent { kind: "listening", ..Default::default() }),
             LoopStatus::Cutting => self.emit_take(TakeEvent { kind: "cutting", ..Default::default() }),
             LoopStatus::Hearing { bars, passes, bpm } => {

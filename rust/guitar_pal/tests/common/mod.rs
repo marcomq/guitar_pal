@@ -204,7 +204,7 @@ pub struct Tap {
 }
 
 pub fn tap(at_s: f32, action: LoopAction, slot: Option<&'static str>) -> Tap {
-    Tap { at_s, command: Command::Loop { action, slot: slot.map(String::from), late_ms: 0 } }
+    Tap { at_s, command: Command::Loop { action, slot: slot.map(String::from) } }
 }
 
 /// The record button.

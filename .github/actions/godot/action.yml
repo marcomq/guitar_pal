@@ -1,11 +1,11 @@
 name: Godot
-description: Installs the Godot editor and the export templates it needs, and sets GODOT.
+description: Installs the Godot editor and the export templates asked for, and sets GODOT.
 inputs:
   version:
     required: true
   templates:
-    description: Files of the template archive, separated by spaces
-    required: true
+    description: Files of the template archive, separated by spaces; none for running the editor only
+    default: ""
 
 runs:
   using: composite
@@ -29,12 +29,14 @@ runs:
         base="https://github.com/godotengine/godot/releases/download/$VERSION-stable"
         cd "$RUNNER_TEMP"
         curl -fsSL --retry 3 -o godot.zip "$base/Godot_v$VERSION-stable_$zip"
-        curl -fsSL --retry 3 -o templates.tpz "$base/Godot_v$VERSION-stable_export_templates.tpz"
         unzip -q godot.zip -d godot
+        rm godot.zip
         echo "GODOT=$PWD/godot/$exe" >> "$GITHUB_ENV"
+        [ -n "$TEMPLATES" ] || exit 0
+        curl -fsSL --retry 3 -o templates.tpz "$base/Godot_v$VERSION-stable_export_templates.tpz"
         files=(templates/version.txt)
         for t in $TEMPLATES; do files+=("templates/$t"); done
         unzip -q templates.tpz "${files[@]}"
         mkdir -p "$data/export_templates"
         mv templates "$data/export_templates/$VERSION.stable"
-        rm godot.zip templates.tpz
+        rm templates.tpz

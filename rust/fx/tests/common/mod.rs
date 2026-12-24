@@ -1,4 +1,4 @@
-//! Test signals: plucked strings (Karplus-Strong) as a stand-in for a guitar, and a growing sine as a howl.
+//! Test signals: plucked strings (Karplus-Strong) as a stand-in for a guitar.
 #![allow(dead_code)]
 
 use std::f32::consts::{PI, TAU};
@@ -66,17 +66,6 @@ fn pluck(out: &mut [f32], freq: f32, level: f32, noise: &mut Noise) {
         buf[i] = v;
         i = next;
     }
-}
-
-/// A sine at `freq` that starts at `start_db` and grows by `db_per_s` up to `max_db`.
-pub fn howl(freq: f32, start_db: f32, db_per_s: f32, max_db: f32, seconds: f32) -> Vec<f32> {
-    (0..(seconds * SR) as usize)
-        .map(|i| {
-            let t = i as f32 / SR;
-            let db = (start_db + db_per_s * t).min(max_db);
-            10f32.powf(db / 20.0) * (TAU * freq * t).sin()
-        })
-        .collect()
 }
 
 /// `x` at `SR / 3` (16 kHz), through a windowed-sinc low-pass at 7.2 kHz.

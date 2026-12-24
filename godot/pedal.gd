@@ -1,5 +1,5 @@
 extends Node
-## The looper by foot: Bluetooth pedals and page turners act as keyboards, so three keys do what the buttons do.
+## The looper by foot: Bluetooth pedals and page turners act as keyboards, so these keys do what the buttons do.
 ## Only while no dialog is open: those get the keys themselves.
 
 ## Each action: the setting that holds its key, and its name on screen.
@@ -7,6 +7,7 @@ const ACTIONS := {
 	"pedal_record": "Record / Done",
 	"pedal_play": "Play song / Stop",
 	"pedal_next": "Next part",
+	"pedal_layer": "Layer / Done",
 }
 var _settings: Dictionary
 

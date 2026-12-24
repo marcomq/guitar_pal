@@ -13,22 +13,6 @@ pub enum Switch {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant, reason = "a boxed song would be freed on the audio thread")]
 pub enum LoopCommand {
-    /// Align the silent recorder with the playback device between takes.
-    Align {
-        downbeat: u64,
-    },
-    /// A remote transfer uses an empty slot or replaces the expected revision of its copy.
-    Receive {
-        slot: usize,
-        audio: Box<[f32]>,
-        bars: u32,
-        bpm: f32,
-        meter: u32,
-        /// As for `Volume`.
-        gain: f32,
-        revision: u64,
-        replace: Option<u64>,
-    },
     /// Only while stopped and with all slots empty: the loops are cut to the grid.
     Tempo {
         bpm: f32,
@@ -40,12 +24,6 @@ pub enum LoopCommand {
     Record {
         slot: usize,
         buffer: Box<[f32]>,
-    },
-    /// Like Record, with a remote downbeat on the local frame clock for a stopped transport.
-    RecordAligned {
-        slot: usize,
-        buffer: Box<[f32]>,
-        downbeat: u64,
     },
     FinishTake {
         slot: usize,
@@ -78,15 +56,21 @@ pub enum LoopCommand {
         slot: usize,
     },
     /// Swaps what `slot` holds with what it held before the last `Delete`, `Clear`, `Record`, `Place` or
-    /// `TrimRecorded`: a second `Undo` brings the newer loop back. Only for `LoopSnapshot::undo`.
+    /// `TrimRecorded`: a second `Undo` brings the newer loop back. Else takes the newest layer off. Only for `LoopSnapshot::undo`.
     Undo {
         slot: usize,
     },
-    ClearReceived {
+    /// Adds what is played to the loop that plays in `slot`, as a layer of its own, until the next `Layer` or until
+    /// another loop plays. `buffer` from `layer_buffer`. Refused over a loudspeaker and above `LAYERS`.
+    Layer {
         slot: usize,
-        revision: u64,
+        buffer: Box<[f32]>,
     },
-    /// Copies the loop in `slot`, its seam included, into `into` and hands both to `Sink::exported`.
+    /// Puts back the layer `Undo` took off. Only for `LoopSnapshot::redo`.
+    Redo {
+        slot: usize,
+    },
+    /// Copies the loop in `slot`, its layers and its seam included, into `into` and hands both to `Sink::exported`.
     /// One at a time; refused while the slot is empty or records.
     Export {
         slot: usize,
@@ -144,6 +128,8 @@ pub enum Refusal {
     Tempo,
     /// No such slot.
     Slot,
+    /// A layer over the loudspeaker would record the loop with it.
+    Speaker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -176,9 +162,6 @@ pub enum LoopEvent {
     Cleared {
         slot: usize,
     },
-    Deleted {
-        slot: usize,
-    },
     Loaded {
         slot: usize,
         bars: u32,
@@ -187,6 +170,11 @@ pub enum LoopEvent {
     Restored {
         slot: usize,
         bars: u32,
+    },
+    /// A layer is recorded, undone or put back: so many play now.
+    Layers {
+        slot: usize,
+        layers: u32,
     },
     Tempo {
         bpm: f32,

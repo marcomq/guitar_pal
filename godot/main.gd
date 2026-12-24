@@ -4,16 +4,16 @@ extends Control
 ## or delete it) and the effect faders folded away. Everything else is under ⚙, saved in settings.cfg, with
 ## "back to default".
 ## The record button listens: tap, play, tap again whenever; the app finds the loop and plays it on in time.
+## + Layer adds what is played to the part that plays, pass after pass, until it is tapped again.
 
 const RECORD_AUDIO := "android.permission.RECORD_AUDIO"
 const HEADER_BUTTON_SIZE := Vector2(96, 76)
 ## Between the pedal and the edge of the screen, and between the pedal's edge and its controls.
 const PEDAL_MARGIN := 16
 const PEDAL_PAD := 20
-## The flower's colour: idle, while recording, and while the howl guard holds a howl down.
+## The flower's colour: idle and while recording.
 const IDLE := Color(0.1, 0.55, 0.45)
 const RECORDING := Color(0.9, 0.15, 0.1)
-const HOWL := Color(0.9, 0.2, 0.75)
 const Ui = preload("res://ui.gd")
 const Settings = preload("res://settings.gd")
 const Song = preload("res://song.gd")
@@ -22,17 +22,28 @@ const Parts = preload("res://parts.gd")
 const SLOT_COLORS = Parts.SLOT_COLORS
 ## How long a loop fades out with "Fade out on Stop".
 const FADE_OUT_S := 4.0
+## Layers on one part, as in the looper.
+const MAX_LAYERS := 8
+const MICS := {"builtin": "built-in", "usb": "USB", "headset": "headset"}
 @onready var guitar: Node = $Guitar
 @onready var visual: ColorRect = $Visual
 var _settings := Settings.DEFAULTS.duplicate()
 var _knobs := {}
+## The measured latency in ms for each `_route`: what plays, and which microphone hears it.
+var _latency := {}
+var _route := ""
+## The route the first + Layer asked to measure for: it asks once, then it does without.
+var _asked_route := ""
+var _mic_sources := PackedStringArray()
+var _mic_check := 0.0
 var _dirty := false
 var _save_in := 0.0
 ## Seconds until the loops are kept as the session, after a part or the song changed; below 0 nothing waits.
 var _session_in := -1.0
 var _info: Label
 var _audio_hint: Label
-var _guard := preload("res://guard_status.gd").new()
+var _mic_button: Button
+var _measure_button: Button
 var _dial := preload("res://dial.gd").new()
 var _tint := IDLE
 var _lamp: Panel
@@ -55,12 +66,15 @@ var _part_menu := preload("res://part_menu.gd").new()
 var _song_menu := preload("res://song_menu.gd").new()
 var _songs_menu := preload("res://songs_menu.gd").new()
 var _settings_menu := preload("res://settings_menu.gd").new()
+var _latency_dialog := preload("res://latency_dialog.gd").new()
 var _exporter := preload("res://exporter.gd").new()
 var _importer := preload("res://importer.gd").new()
 var _pedal := preload("res://pedal.gd").new()
 var _effects := preload("res://effects.gd").new()
 var _rename_button: Button
 var _undo_button: Button
+var _redo_button: Button
+var _layer_button: Button
 var _retake_button: Button
 var _delete_button: Button
 var _confirm: ConfirmationDialog
@@ -76,7 +90,8 @@ var _pedal_body: VBoxContainer
 
 func _ready() -> void:
 	_fit_window()
-	Settings.restore(_settings, _knobs)
+	Settings.restore(_settings, _knobs, _latency)
+	guitar.set_mic_source(_settings.mic_source)
 	_library = Library.new(guitar, _song)
 	_build_ui()
 	guitar.started.connect(_on_started)
@@ -95,9 +110,9 @@ func _ready() -> void:
 
 func _process(delta: float) -> void:
 	var mat := visual.material as ShaderMaterial
-	var alarm := _analyzer.update(guitar, mat, delta, 1.0 if _guard.howling() else 0.0)
+	_analyzer.update(guitar, mat, delta)
 	var on := Color(0.35, 1.0, 0.55) if guitar.is_running() else Color(0.2, 0.2, 0.2)
-	(_lamp.get_theme_stylebox("panel") as StyleBoxFlat).bg_color = on.lerp(HOWL, alarm)
+	(_lamp.get_theme_stylebox("panel") as StyleBoxFlat).bg_color = on
 	_loop = guitar.loop_state()
 	_show_dial(mat, delta)
 	_blink = fmod(_blink + delta * 2.0, 1.0)
@@ -106,12 +121,19 @@ func _process(delta: float) -> void:
 		_names_in = 0.25
 		_slot_names = guitar.slot_names()
 	_clip_check -= delta
-	if _clip_check <= 0.0:
+	if _latency_dialog.is_measuring():
+		_clipped = guitar.input_clipped() # its own tones, not the guitar
+	elif _clip_check <= 0.0:
 		_clip_check = 1.0
 		var clipped: int = guitar.input_clipped()
 		if clipped > _clipped:
 			_info.text = "The input clips: move the phone a bit away from the guitar."
 		_clipped = clipped
+	_mic_check -= delta
+	if _mic_check <= 0.0:
+		_mic_check = 2.0
+		_mic_sources = guitar.mic_sources()
+		_use_mic()
 	if _dirty:
 		_save_in -= delta
 		if _save_in <= 0.0:
@@ -124,12 +146,17 @@ func _process(delta: float) -> void:
 			else:
 				_save_session()
 	_parts.refresh(_loop, _slot_names, _blink)
+	_show_audio_buttons()
 	_show_buttons()
 	_fit_pedal()
 
 
 func _is_busy() -> bool:
-	return _take != "" or _song.is_loading() or _loop.get("recording", -1) >= 0
+	return _take != "" or _song.is_loading() or _loop.get("recording", -1) >= 0 or _is_layering()
+
+
+func _is_layering() -> bool:
+	return _loop.get("layering", false)
 
 
 func _on_permission_result(permission: String, granted: bool) -> void:
@@ -137,14 +164,14 @@ func _on_permission_result(permission: String, granted: bool) -> void:
 		if granted:
 			guitar.start()
 		else:
-			_info.text = "Microphone off." + (" The connection to the Mac still works." if guitar.has_share() else "")
+			_info.text = "Microphone off."
 
 
 # --- Settings ---------------------------------------------------------------------------------------------
 
 func _save_settings() -> void:
 	_dirty = false
-	Settings.save(_settings, _effects.values())
+	Settings.save(_settings, _effects.values(), _latency)
 
 
 func _changed() -> void:
@@ -180,6 +207,53 @@ func _restore_defaults() -> void:
 	_settings_menu.refresh()
 	_apply_settings()
 	_save_settings()
+	_use_mic()
+
+
+# --- Microphone and latency -------------------------------------------------------------------------------
+
+## Goes on to the next connected microphone.
+func _next_mic() -> void:
+	_put("mic_source", _mic_sources[(_mic_sources.find(guitar.mic_source()) + 1) % _mic_sources.size()])
+	_use_mic()
+
+
+## Starts the audio again when the microphone chosen is connected but not the one in use.
+func _use_mic() -> void:
+	if not guitar.is_running() or _is_busy() or guitar.mic_source() == _settings.mic_source \
+			or not _settings.mic_source in _mic_sources:
+		return
+	if not _library.save_session():
+		_msg.text = "The microphone stays: the parts could not be saved."
+		_put("mic_source", guitar.mic_source())
+		return
+	guitar.set_mic_source(_settings.mic_source)
+	guitar.start()
+
+
+func _open_latency() -> void:
+	if _is_busy():
+		_msg.text = "Finish the recording first."
+	else:
+		_latency_dialog.open()
+
+
+func _measure_latency() -> void:
+	_stop_loops()
+	guitar.backing_stop()
+	guitar.measure_latency()
+
+
+func _on_latency(ms: float) -> void:
+	_latency[_route] = ms
+	_save_settings()
+	_use_latency()
+
+
+## Hands the engine what was measured for the devices in use.
+func _use_latency() -> void:
+	guitar.set_knob("latency_ms", _latency.get(_route, 0.0))
+	_settings_menu.show_delay("%d ms" % roundi(_latency[_route]) if _route in _latency else "not measured")
 
 
 # --- Building the screen ----------------------------------------------------------------------------------
@@ -187,14 +261,8 @@ func _restore_defaults() -> void:
 func _build_ui() -> void:
 	_build_top()
 	var body := _build_pedal()
-	var remote: Window = null
-	if guitar.has_share():
-		remote = preload("res://remote.gd").new()
-		add_child(remote)
-	_build_header(body, remote)
+	_build_header(body)
 	_build_looper(body)
-	if remote:
-		_build_transfer_status(body, remote)
 	_build_effects(body)
 	_build_menus()
 	_build_confirm()
@@ -218,7 +286,7 @@ func _build_menus() -> void:
 	_song_menu.endless_toggled.connect(func(on: bool) -> void: _put("endless", on))
 	add_child(_song_menu)
 
-	_settings_menu.setup(guitar, _settings)
+	_settings_menu.setup(_settings)
 	_settings_menu.changed.connect(_put)
 	_settings_menu.delete_all.connect(func() -> void: _ask("Delete all parts?", "Delete all", _delete_all))
 	_settings_menu.restore_defaults.connect(_restore_defaults)
@@ -242,6 +310,12 @@ func _build_menus() -> void:
 	_pedal.setup(_settings)
 	_pedal.pressed.connect(_on_pedal)
 	add_child(_pedal)
+
+	_settings_menu.measure_delay.connect(_open_latency)
+	_latency_dialog.setup(guitar)
+	_latency_dialog.start_requested.connect(_measure_latency)
+	_latency_dialog.measured.connect(_on_latency)
+	add_child(_latency_dialog)
 
 	_exporter.setup(guitar)
 	_exporter.message.connect(func(text: String) -> void: _msg.text = text)
@@ -283,56 +357,40 @@ func _build_pedal() -> VBoxContainer:
 	return _pedal_body
 
 
-## Lamp, title with the howl guard below it, and the buttons for the remote and the settings; `remote` is null
-## in a build without sharing.
-func _build_header(parent: Node, remote: Window) -> void:
+## Lamp, title and the button for the settings; below them microphone and headphones, when there is a choice.
+func _build_header(parent: Node) -> void:
 	var head := Ui.row(parent)
 	_lamp = Panel.new()
 	_lamp.custom_minimum_size = Vector2(28, 28)
 	_lamp.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	_lamp.add_theme_stylebox_override("panel", Ui.box(Color(0.2, 0.2, 0.2), 14, Color(0, 0, 0, 0.6), 3, 0))
 	head.add_child(_lamp)
-	var titles := Ui.column(head, 0)
-	titles.alignment = BoxContainer.ALIGNMENT_CENTER
-	titles.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var title := Ui.label(titles, "GUITAR PAL", 30)
+	var title := Ui.label(head, "GUITAR PAL", 30)
+	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	title.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	title.add_theme_color_override("font_color", Ui.CREAM)
 	title.autowrap_mode = TextServer.AUTOWRAP_OFF
-	_guard.setup(guitar)
-	titles.add_child(_guard)
-	if remote:
-		var badge := _header_button(head, "LINK", 20, "Looper", Ui.PEDAL.darkened(0.35), func() -> void:
-			remote.popup_centered_clamped(Vector2i(640, 1050), 0.96))
-		remote.setup(guitar, badge)
-		remote.busy = _is_busy
-	_header_button(head, "⚙", 32, "Settings", Color(0.15, 0.2, 0.2), _settings_menu.open)
+	var settings := Ui.big(head, "⚙", Color(0.15, 0.2, 0.2), _settings_menu.open)
+	settings.custom_minimum_size = HEADER_BUTTON_SIZE
+	settings.size_flags_horizontal = Control.SIZE_SHRINK_END
+	settings.add_theme_font_size_override("font_size", 32)
+	settings.tooltip_text = "Settings"
+	var audio := Ui.row(parent)
+	_mic_button = Ui.button(audio, "", _next_mic)
+	_measure_button = Ui.button(audio, "Measure the headphone delay …", _open_latency)
+	_measure_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_mic_button.hide()
+	_measure_button.hide()
 
 
-func _header_button(parent: Node, text: String, font_size: int, tooltip: String, color: Color,
-		on_press: Callable) -> Button:
-	var b := Ui.big(parent, text, color, on_press)
-	b.custom_minimum_size = HEADER_BUTTON_SIZE
-	b.size_flags_horizontal = Control.SIZE_SHRINK_END
-	b.add_theme_font_size_override("font_size", font_size)
-	b.tooltip_text = tooltip
-	return b
-
-
-## What the remote says about loops on their way to or from the Mac; hidden while there is nothing to say.
-func _build_transfer_status(parent: Node, remote: Window) -> void:
-	var transfer_status := Ui.label(parent, "")
-	transfer_status.hide()
-	remote.transfer_status.connect(func(message: String) -> void:
-		if transfer_status.text != message:
-			transfer_status.text = message
-			transfer_status.visible = not message.is_empty())
-
-
-## The faders, folded away under "EFFECTS".
+## The faders, folded away under "EFFECTS", with their switch beside it.
 func _build_effects(parent: Node) -> void:
+	var header := Ui.row(parent)
 	var fold := Button.new()
-	parent.add_child(fold)
+	fold.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	header.add_child(fold)
 	_effects.setup(guitar, _knobs)
+	header.add_child(_effects.on_switch)
 	_effects.changed.connect(_changed)
 	_effects.hide()
 	parent.add_child(_effects)
@@ -369,13 +427,17 @@ func _build_looper(parent: Node) -> void:
 	_retake_button = Ui.big(edit_row, "↻ Retake", Ui.PEDAL.darkened(0.35), func() -> void: _retake(_loop.get("playing", -1)))
 	_delete_button = Ui.big(edit_row, "✕ Delete", Ui.PEDAL.darkened(0.35), func() -> void: _delete(_loop.get("playing", -1)))
 	_undo_button = Ui.big(edit_row, "↶ Undo", Ui.PEDAL.darkened(0.35), func() -> void: guitar.undo())
-	for b in [_rename_button, _retake_button, _delete_button, _undo_button]:
+	_redo_button = Ui.big(edit_row, "↷", Ui.PEDAL.darkened(0.35), func() -> void: guitar.redo())
+	_redo_button.tooltip_text = "Redo"
+	for b in [_rename_button, _retake_button, _delete_button, _undo_button, _redo_button]:
 		b.custom_minimum_size.y = 68
 
 	var main := Ui.row(box)
 	_rec = Ui.big(main, "● Record", Ui.ALARM.darkened(0.2), _record)
 	_rec.add_theme_font_size_override("font_size", 30)
 	_rec.size_flags_stretch_ratio = 1.6
+	_layer_button = Ui.big(main, "+ Layer", Ui.ALARM.darkened(0.2), _layer)
+	_layer_button.add_theme_font_size_override("font_size", 30)
 	_song_button = Ui.big(main, "▶ Song", Ui.PEDAL.lightened(0.25), _play_or_stop)
 	_song_button.add_theme_font_size_override("font_size", 30)
 
@@ -518,6 +580,11 @@ func _gain(slot: int) -> float:
 	return gains[slot] if slot >= 0 and slot < gains.size() else 1.0
 
 
+func _layers(slot: int) -> int:
+	var layers: PackedInt32Array = _loop.get("slot_layers", PackedInt32Array())
+	return layers[slot] if slot >= 0 and slot < layers.size() else 0
+
+
 func _show_song() -> void:
 	var parts: PackedStringArray = []
 	for e in _song.entries():
@@ -528,6 +595,18 @@ func _show_song() -> void:
 func _record() -> void:
 	_choices.hide()
 	guitar.take()
+
+
+## Starts or ends a layer over the part that plays.
+func _layer() -> void:
+	if not _is_layering() and guitar.headphones() and not _route in _latency and _asked_route != _route:
+		_asked_route = _route
+		_open_latency()
+		return
+	if not _is_layering():
+		_choices.hide() # another cut of the part would not fit the layer
+		_msg.text = "Play over %s: each pass adds to the layer.\nTap ■ Done whenever you like." % _name(_loop.get("playing", -1))
+	guitar.layer()
 
 
 func _stop_loops() -> void:
@@ -556,6 +635,9 @@ func _on_pedal(action: String) -> void:
 			_play_or_stop()
 		"pedal_next":
 			_play_next()
+		"pedal_layer":
+			if _layer_button.visible and not _layer_button.disabled:
+				_layer()
 
 
 ## The part after the one playing, or after the one waiting to play.
@@ -580,17 +662,27 @@ func _on_part_released(i: int, held: float) -> void:
 		_open_part_menu(i)
 	elif _loop.get("playing", -1) != i:
 		guitar.loop_command("play", _name(i))
-	elif guitar.has_share():
-		guitar.replay_shared_part(i)
 
 
 func _open_part_menu(slot: int) -> void:
+	if _is_layering():
+		_msg.text = "Finish the layer first: tap ■ Done."
+		return
 	_part_menu.open(slot, _name(slot), _gain(slot))
+
+
+## The microphone, where there is a choice; the measuring, until it is done for these headphones.
+func _show_audio_buttons() -> void:
+	var free: bool = guitar.is_running() and not _is_busy()
+	_mic_button.visible = free and _mic_sources.size() > 1
+	_mic_button.text = "Mic: " + MICS.get(guitar.mic_source(), "")
+	_measure_button.visible = free and guitar.headphones() and not _route in _latency
 
 
 func _show_buttons() -> void:
 	var recording: bool = _loop.get("recording", -1) >= 0 or _loop.get("counting_in", false)
-	_rec.disabled = _take == "cutting"
+	var layering := _is_layering()
+	_rec.disabled = _take == "cutting" or layering
 	match _take:
 		"listening":
 			_rec.text = "■ Done"
@@ -602,10 +694,16 @@ func _show_buttons() -> void:
 			_rec.text = "■ Done" if recording else "● Record"
 			Ui.paint(_rec, Ui.ALARM if recording and _blink < 0.5 else Ui.ALARM.darkened(0.2))
 	var playing: bool = _loop.get("playing", -1) >= 0
-	_rename_button.visible = (playing or not _song.order.is_empty()) and _take == ""
-	_undo_button.visible = _loop.get("undo", -1) >= 0 and _take == ""
+	var idle := _take == "" and not layering
+	_rename_button.visible = (playing or not _song.order.is_empty()) and idle
+	_undo_button.visible = _loop.get("undo", -1) >= 0 and idle
+	_redo_button.visible = _loop.get("redo", -1) >= 0 and idle
 	for b in [_retake_button, _delete_button]:
-		b.visible = playing and _take == ""
+		b.visible = playing and idle
+	_layer_button.visible = layering or (playing and _take == "" and not recording)
+	_layer_button.disabled = not layering and _layers(_loop.get("playing", -1)) >= MAX_LAYERS
+	_layer_button.text = "■ Done" if layering else "+ Layer"
+	Ui.paint(_layer_button, Ui.ALARM if layering and _blink < 0.5 else Ui.ALARM.darkened(0.2))
 	var sounds := _sounds()
 	_song_button.disabled = not sounds and _song.entries().is_empty()
 	_song_button.text = "■ Stop" if sounds else "▶ Song"
@@ -620,7 +718,7 @@ func _on_take_event(kind: String, slot: int, bars: int, bpm: float, passes: int,
 		_take = kind if kind in ["listening", "cutting"] else ""
 	match kind:
 		"listening":
-			_quiet_for_take()
+			guitar.backing_stop()
 			_opened = ""
 			_choices.visible = false
 			_msg.text = "Listening: just play.\nTap ■ Done whenever you like."
@@ -649,12 +747,6 @@ func _on_take_event(kind: String, slot: int, bars: int, bpm: float, passes: int,
 			_msg.text = reasons.get(why, why)
 
 
-## Through the loudspeaker, the preview of a song being imported would be in the recording.
-func _quiet_for_take() -> void:
-	if guitar.get_knob("speaker") > 0.5:
-		guitar.backing_stop()
-
-
 func _show_choices(choices: PackedInt32Array, start: int, bars: int, available: int, grid: bool) -> void:
 	for c in _choices.get_children():
 		_choices.remove_child(c)
@@ -679,11 +771,11 @@ func _on_loop_event(kind: String, slot: int, bars: int, why: String) -> void:
 	match kind:
 		"count_in":
 			_choices.hide()
-			_quiet_for_take()
+			guitar.backing_stop()
 			_msg.text = "Counting in …"
 		"recording":
 			_choices.hide()
-			_quiet_for_take()
+			guitar.backing_stop()
 			_msg.text = "Recording %s: tap ■ Done at the end" % _name(slot)
 		"recorded":
 			_song.add(slot)
@@ -717,12 +809,16 @@ func _on_loop_event(kind: String, slot: int, bars: int, why: String) -> void:
 			_session_changed()
 			_msg.text = "%s is back: %d bars" % [_name(slot), bars]
 			_show_song()
+		"layers":
+			_session_changed()
+			_msg.text = "%s: %s" % [_name(slot), "no layer" if bars == 0 else "1 layer" if bars == 1 else "%d layers" % bars]
 		"refused":
 			var reasons := {
 				"empty": "%s is empty" % _name(slot),
 				"busy": "%s is playing: ■ Stop first" % _name(slot) if slot >= 0 else "Busy right now",
 				"tempo": "The tempo is fixed while there are parts",
 				"slot": "There is no such part",
+				"speaker": "Layers need headphones: the microphone would record the loop again.",
 			}
 			_msg.text = reasons.get(why, why)
 
@@ -739,13 +835,15 @@ func _fit_window() -> void:
 	window.position = free.position + (free.size - size) / 2
 
 
-func _on_started(mic: String, sample_rate: int, bluetooth: bool) -> void:
-	print("guitar_pal: started, Microphone: %s, %d Hz" % [mic, sample_rate])
+func _on_started(mic: String, sample_rate: int, bluetooth: bool, output: String) -> void:
+	print("guitar_pal: started, Microphone: %s, Output: %s, %d Hz" % [mic, output, sample_rate])
+	_route = output + " | " + mic
 	_info.text = "Bluetooth audio" if bluetooth else "Microphone ready"
 	_audio_hint.text = "Loop playback works over Bluetooth. Live monitoring has a delay." if bluetooth else ""
 	_audio_hint.visible = bluetooth
 	_effects.send()
 	_apply_settings()
+	_use_latency()
 	_slot_names = guitar.slot_names()
 	_song.clear()
 	_show_song()
@@ -757,7 +855,7 @@ func _on_started(mic: String, sample_rate: int, bluetooth: bool) -> void:
 ## The flower takes the colour of the part playing (red while recording, its rim pulsing on the beat).
 func _show_dial(mat: ShaderMaterial, delta: float) -> void:
 	var recording: bool = _loop.get("recording", -1) >= 0 or _loop.get("counting_in", false) \
-		or _take == "listening"
+		or _take == "listening" or _is_layering()
 	var playing: int = _loop.get("playing", -1)
 	var want := IDLE
 	if recording:

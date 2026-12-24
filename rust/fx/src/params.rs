@@ -1,6 +1,6 @@
 //! The knobs, shared lock-free between the control side and the audio thread.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 /// One `f32` behind an atomic.
 pub struct Param(AtomicU32);
@@ -19,17 +19,13 @@ impl Param {
     }
 }
 
-pub const NOTCHES: usize = 8;
-
-/// A notch against acoustic feedback; `depth_db` 0 is off.
-pub struct Notch {
-    pub freq: Param,
-    pub depth_db: Param,
-}
-
 pub struct Params {
-    pub input_gain_db: Param,
     pub output_gain_db: Param,
+    /// Bass and treble of everything heard, in dB; 0 leaves the sound as it is.
+    pub low_db: Param,
+    pub high_db: Param,
+    /// 0 bypasses echo and reverb, whatever their knobs say. 1 is the default.
+    pub effects: Param,
     /// Reverb dry/wet, 0 = dry only, 1 = reverb only.
     pub reverb_mix: Param,
     /// 0 = small room, 1 = large hall.
@@ -38,48 +34,37 @@ pub struct Params {
     pub decay_s: Param,
     /// 0 = dark (heavy damping), 1 = bright.
     pub tone: Param,
-    pub predelay_ms: Param,
     /// 0 = plain room, 1 = small wooden room: dense, dark early reflections, warm low mids, a shorter tail.
     pub wood: Param,
     /// Level of the echoes added to the signal, 0 = off.
     pub echo_mix: Param,
     pub echo_ms: Param,
     pub echo_feedback: Param,
-    /// 0 = dark repeats, 1 = bright.
-    pub echo_tone: Param,
-    /// How hard the feedback guard works, 0..1 (`howl::Tuning`).
-    pub guard_strength: Param,
-    /// Set by the feedback guard: ≤ 0 dB, pulls the output down while feedback grows despite the notches.
-    pub duck_db: Param,
-    /// Shifts where a loop take is cut, to make up for the latency from output to input.
-    pub loop_offset_ms: Param,
-    /// 1: the guitar itself is heard over the loudspeaker too; 0 (default): only the loops, against feedback.
+    /// How late the microphone hears the output, measured by `latency`: a take to the click is cut that much later.
+    pub latency_ms: Param,
+    /// 1: the guitar itself is heard too, not only the loops; never over a loudspeaker. 0 is the default.
     pub monitor: Param,
-    /// Set by the feedback guard: 1 while the sound may come out of a loudspeaker, 0 with headphones.
-    pub speaker: Param,
-    /// The paired computer plays the loops. Keep the microphone and the local grid running.
-    pub remote_output: Param,
-    pub notches: [Notch; NOTCHES],
+    /// 0 nobody can tell, 1 no, 2 yes; see `headphones`.
+    headphones: AtomicU8,
 }
 
 /// Name, minimum, maximum and default of each knob the control side may set.
 /// The defaults are a usual start for an acoustic guitar: a small, warm room at 20-30 % mix with a decay of
-/// about 1.5 s and 15 ms pre-delay, and a soft echo with a few darker repeats.
-pub const KNOBS: [(&str, f32, f32, f32); 15] = [
-    ("input_gain_db", -12.0, 24.0, 0.0),
-    ("output_gain_db", -40.0, 6.0, -6.0),
+/// about 1.5 s, and a soft echo with a few repeats.
+pub const KNOBS: [(&str, f32, f32, f32); 14] = [
+    ("output_gain_db", -40.0, 24.0, -6.0),
+    ("low_db", -12.0, 12.0, 0.0),
+    ("high_db", -12.0, 12.0, 0.0),
+    ("effects", 0.0, 1.0, 1.0),
     ("reverb_mix", 0.0, 1.0, 0.25),
     ("room", 0.0, 1.0, 0.4),
     ("decay_s", 0.3, 8.0, 1.5),
     ("tone", 0.0, 1.0, 0.45),
-    ("predelay_ms", 0.0, 100.0, 15.0),
     ("wood", 0.0, 1.0, 0.5),
     ("echo_mix", 0.0, 1.0, 0.2),
     ("echo_ms", 30.0, 1500.0, 300.0),
     ("echo_feedback", 0.0, 0.9, 0.3),
-    ("echo_tone", 0.0, 1.0, 0.35),
-    ("guard_strength", 0.0, 1.0, crate::howl::DEFAULT_STRENGTH),
-    ("loop_offset_ms", 0.0, 250.0, 0.0),
+    ("latency_ms", 0.0, 1000.0, 0.0),
     ("monitor", 0.0, 1.0, 0.0),
 ];
 
@@ -87,25 +72,21 @@ impl Default for Params {
     fn default() -> Self {
         let d = |name: &str| KNOBS.iter().find(|k| k.0 == name).map_or(0.0, |k| k.3);
         Self {
-            input_gain_db: Param::new(d("input_gain_db")),
             output_gain_db: Param::new(d("output_gain_db")),
+            low_db: Param::new(d("low_db")),
+            high_db: Param::new(d("high_db")),
+            effects: Param::new(d("effects")),
             reverb_mix: Param::new(d("reverb_mix")),
             room: Param::new(d("room")),
             decay_s: Param::new(d("decay_s")),
             tone: Param::new(d("tone")),
-            predelay_ms: Param::new(d("predelay_ms")),
             wood: Param::new(d("wood")),
             echo_mix: Param::new(d("echo_mix")),
             echo_ms: Param::new(d("echo_ms")),
             echo_feedback: Param::new(d("echo_feedback")),
-            echo_tone: Param::new(d("echo_tone")),
-            guard_strength: Param::new(d("guard_strength")),
-            duck_db: Param::new(0.0),
-            loop_offset_ms: Param::new(d("loop_offset_ms")),
+            latency_ms: Param::new(d("latency_ms")),
             monitor: Param::new(d("monitor")),
-            speaker: Param::new(1.0),
-            remote_output: Param::new(0.0),
-            notches: std::array::from_fn(|_| Notch { freq: Param::new(1000.0), depth_db: Param::new(0.0) }),
+            headphones: AtomicU8::new(0),
         }
     }
 }
@@ -113,20 +94,19 @@ impl Default for Params {
 impl Params {
     fn knob(&self, name: &str) -> Option<&Param> {
         Some(match name {
-            "input_gain_db" => &self.input_gain_db,
             "output_gain_db" => &self.output_gain_db,
+            "low_db" => &self.low_db,
+            "high_db" => &self.high_db,
+            "effects" => &self.effects,
             "reverb_mix" => &self.reverb_mix,
             "room" => &self.room,
             "decay_s" => &self.decay_s,
             "tone" => &self.tone,
-            "predelay_ms" => &self.predelay_ms,
             "wood" => &self.wood,
             "echo_mix" => &self.echo_mix,
             "echo_ms" => &self.echo_ms,
             "echo_feedback" => &self.echo_feedback,
-            "echo_tone" => &self.echo_tone,
-            "guard_strength" => &self.guard_strength,
-            "loop_offset_ms" => &self.loop_offset_ms,
+            "latency_ms" => &self.latency_ms,
             "monitor" => &self.monitor,
             _ => return None,
         })
@@ -146,6 +126,18 @@ impl Params {
 
     pub fn get(&self, name: &str) -> Option<f32> {
         self.knob(name).map(Param::get)
+    }
+
+    /// Whether headphones are connected; `None` when nobody can tell.
+    pub fn headphones(&self) -> Option<bool> {
+        match self.headphones.load(Ordering::Relaxed) {
+            0 => None,
+            v => Some(v == 2),
+        }
+    }
+
+    pub fn set_headphones(&self, connected: Option<bool>) {
+        self.headphones.store(connected.map_or(0, |yes| 1 + yes as u8), Ordering::Relaxed);
     }
 }
 

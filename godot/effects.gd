@@ -1,5 +1,5 @@
 extends VBoxContainer
-## The effect faders.
+## The effect faders, and the switch that turns hall and echo off.
 
 const Ui = preload("res://ui.gd")
 ## Groups of [knob, label, unit]; unit "" shows 0..10.
@@ -16,31 +16,41 @@ const GROUPS := [
 		["echo_ms", "Time", "ms"],
 		["echo_feedback", "Repeat", ""],
 	]],
-	["", [
-		["guard_strength", "Guard", ""],
+	["OUTPUT", [
 		["output_gain_db", "Volume", "dB"],
-		["loop_offset_ms", "Sync", "ms"],
+		["low_db", "Low", "dB"],
+		["high_db", "High", "dB"],
 	]],
 ]
 var _guitar: Node
 var _faders := {}
+## Hall and echo on or off; shown next to the "EFFECTS" fold, so it can be reached while that is closed.
+var on_switch: CheckButton
 
-## A fader was moved.
+## A fader or the switch was moved.
 signal changed
 
 
 ## `knobs`: the values saved last; a knob missing there starts at its default.
 func setup(guitar: Node, knobs: Dictionary) -> void:
 	_guitar = guitar
+	on_switch = CheckButton.new()
+	on_switch.text = "On"
+	on_switch.button_pressed = knobs.get("effects", 1.0) > 0.5
+	on_switch.toggled.connect(func(on: bool) -> void:
+		_guitar.set_knob("effects", float(on))
+		changed.emit())
 	add_theme_constant_override("separation", 18)
 	_group(self, GROUPS[0], knobs).size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var lower := Ui.row(self, 20)
 	for g in GROUPS.slice(1):
-		_group(lower, g, knobs).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		var box := _group(lower, g, knobs)
+		box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		box.size_flags_stretch_ratio = g[1].size()
 
 
 func values() -> Dictionary:
-	var out := {}
+	var out := {"effects": float(on_switch.button_pressed)}
 	for knob in _faders:
 		out[knob] = (_faders[knob] as Slider).value
 	return out
@@ -48,11 +58,13 @@ func values() -> Dictionary:
 
 ## Hands every knob to the engine, which starts with its own defaults.
 func send() -> void:
+	_guitar.set_knob("effects", float(on_switch.button_pressed))
 	for knob in _faders:
 		_guitar.set_knob(knob, _faders[knob].value)
 
 
 func restore_defaults() -> void:
+	on_switch.button_pressed = true
 	for knob in _faders:
 		var r: PackedFloat32Array = _guitar.knob_range(knob)
 		if r.size() == 3:

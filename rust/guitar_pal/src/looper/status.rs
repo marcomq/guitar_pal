@@ -8,9 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoopAction {
-    /// The one button per slot: record it when empty, end the take when it is recording, else play it.
-    Select,
-    /// Record it, also over what it holds.
+    /// Record it, also over what it holds; again, and the take ends.
     Record,
     /// Without a slot: the one that played last, else the first that holds a loop.
     Play,
@@ -45,9 +43,6 @@ pub enum LoopStatus {
     Cleared {
         slot: usize,
     },
-    Deleted {
-        slot: usize,
-    },
     /// From a saved song.
     Loaded {
         slot: usize,
@@ -58,11 +53,16 @@ pub enum LoopStatus {
         slot: usize,
         bars: u32,
     },
+    /// So many layers play over the part now: one is recorded, undone or put back.
+    Layers {
+        slot: usize,
+        layers: u32,
+    },
     Tempo {
         bpm: f32,
         beats_per_bar: u32,
     },
-    /// `why`: empty, busy, tempo or slot.
+    /// `why`: empty, busy, tempo, slot or speaker.
     Refused {
         slot: Option<usize>,
         why: String,
@@ -114,9 +114,9 @@ impl From<LoopEvent> for LoopStatus {
             LoopEvent::Queued { slot } => Self::Queued { slot },
             LoopEvent::Stopped => Self::Stopped,
             LoopEvent::Cleared { slot } => Self::Cleared { slot },
-            LoopEvent::Deleted { slot } => Self::Deleted { slot },
             LoopEvent::Loaded { slot, bars } => Self::Loaded { slot, bars },
             LoopEvent::Restored { slot, bars } => Self::Restored { slot, bars },
+            LoopEvent::Layers { slot, layers } => Self::Layers { slot, layers },
             LoopEvent::Tempo { bpm, beats_per_bar } => Self::Tempo { bpm, beats_per_bar },
             LoopEvent::Refused { slot, why } => {
                 let why = match why {
@@ -124,6 +124,7 @@ impl From<LoopEvent> for LoopStatus {
                     Refusal::Busy => "busy",
                     Refusal::Tempo => "tempo",
                     Refusal::Slot => "slot",
+                    Refusal::Speaker => "speaker",
                 };
                 Self::Refused { slot, why: why.into() }
             }

@@ -1,20 +1,18 @@
 #!/bin/sh
-# Usage: ./build.sh test | test-ui | demo | godot | desktop | android | release | install | log | version
+# Usage: ./build.sh test | test-ui | test-app | demo | godot | desktop | android | release | install | log | version
 # desktop: the app for this computer (macOS arm64, Linux x86_64, Windows x86_64 in Git Bash), packed in build/.
 # android: debug APK in build/; install: also installs it. demo: renders build/demo-*.wav to listen to.
 # release: signed with GODOT_ANDROID_KEYSTORE_RELEASE_PATH / _USER / _PASSWORD. The version comes from
 # rust/Cargo.toml; bump it, then tag the release as v<version>. version/code is major*10000 + minor*100 + patch,
 # so minor and patch must stay below 100.
-# FEATURES="share voice" in the environment builds these optional features into the app, see README.md.
 set -eu
 cd "$(dirname "$0")"
 GODOT="${GODOT:-godot}"
 NDK="${ANDROID_NDK_HOME:-/opt/homebrew/share/android-commandlinetools/ndk/29.0.14206865}"
-FEATURES="${FEATURES:-}"
 APK=build/guitar_pal.apk
 LIB=libguitar_pal_godot
 
-# Godot extension for this computer.
+# Godot extension for this computer; $1: Cargo features.
 build_lib() {
     case "$(uname -s)" in
         Darwin) os=macos; file=$LIB.dylib ;;
@@ -22,7 +20,7 @@ build_lib() {
         MINGW* | MSYS*) os=windows; file=${LIB#lib}.dll ;;
         *) echo "unsupported OS: $(uname -s)" >&2; exit 1 ;;
     esac
-    (cd rust && cargo build --release -p guitar_godot --features "$FEATURES")
+    (cd rust && cargo build --release -p guitar_godot --features "${1:-}")
     mkdir -p "godot/bin/$os"
     # A new file, not an overwrite: macOS kills a process that maps a signed library changed in place.
     rm -f "godot/bin/$os/$file"
@@ -65,12 +63,24 @@ build_desktop() {
 # The screens, without a window or the audio engine. A script error doesn't fail Godot, hence the look at its output.
 test_ui() {
     (cd godot && "$GODOT" --headless --import > /dev/null 2>&1) || true
-    out=$("$GODOT" --headless --path godot --script res://tests/ui_test.gd --quit-after 5000 2>&1) || true
-    if ! echo "$out" | grep -q '^UI tests: ok$' || echo "$out" | grep -q 'SCRIPT ERROR'; then
+    godot_test ui_test "UI tests: ok" --quit-after 5000
+}
+
+# The real app with the real engine on an emulated audio device: presses every control and measures the sound.
+test_app() {
+    build_lib emulated > /dev/null
+    godot_test app_test "App tests: ok"
+}
+
+# Runs godot/tests/$1.gd, which ends with the line $2; the rest goes to Godot.
+godot_test() {
+    name=$1; ok=$2; shift 2
+    out=$("$GODOT" --headless --path godot --script "res://tests/$name.gd" "$@" 2>&1) || true
+    if ! echo "$out" | grep -q "^$ok\$" || echo "$out" | grep -q 'SCRIPT ERROR'; then
         echo "$out" >&2
         exit 1
     fi
-    echo "UI tests: ok"
+    echo "$ok"
 }
 
 demo() {
@@ -101,21 +111,11 @@ sync_version() {
     mv godot/export_presets.cfg.tmp godot/export_presets.cfg
 }
 
-# Android permissions only for what is built in: the network for share and voice, the camera for share's QR code.
-sync_permissions() {
-    internet=false camera=false
-    case "$FEATURES" in *share*) internet=true camera=true ;; *voice*) internet=true ;; esac
-    sed -E "s/^(permissions\/internet)=.*/\1=$internet/; s/^(permissions\/camera)=.*/\1=$camera/" \
-        godot/export_presets.cfg > godot/export_presets.cfg.tmp
-    mv godot/export_presets.cfg.tmp godot/export_presets.cfg
-}
-
 # Godot extension for arm64 Android, then the APK.
 build_android() {
     sync_version
-    sync_permissions
     export ANDROID_NDK_HOME="$NDK"
-    (cd rust && cargo ndk -t arm64-v8a --platform 26 build --release -p guitar_godot --features "$FEATURES")
+    (cd rust && cargo ndk -t arm64-v8a --platform 26 build --release -p guitar_godot)
     mkdir -p godot/bin/android build
     out=rust/target/aarch64-linux-android/release
     # The unstripped library stays in $out, for ndk-stack.
@@ -125,8 +125,9 @@ build_android() {
 }
 
 case "${1:-}" in
-    test) test_ui && (cd rust && cargo test --workspace --features guitar_pal/share) ;;
+    test) test_ui; test_app; (cd rust && cargo test --workspace) ;;
     test-ui) test_ui ;;
+    test-app) test_app ;;
     demo) demo ;;
     godot) run_godot ;;
     desktop) build_desktop ;;
@@ -136,5 +137,5 @@ case "${1:-}" in
     # A standalone call, so `set -e` stops on a failed build instead of installing an old APK.
     install) build_android && adb install -r "$APK" ;;
     log) adb logcat -s guitar_pal godot ;;
-    *) echo "usage: $0 test | test-ui | demo | godot | desktop | android | release | install | log | version" >&2; exit 1 ;;
+    *) echo "usage: $0 test | test-ui | test-app | demo | godot | desktop | android | release | install | log | version" >&2; exit 1 ;;
 esac

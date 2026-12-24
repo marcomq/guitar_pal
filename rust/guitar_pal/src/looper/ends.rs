@@ -12,9 +12,9 @@ use super::LoopStatus;
 
 const IDLE: Duration = Duration::from_millis(5);
 
-/// The audio thread's ends of the rings, for `Audio::start_with_looper`.
+/// The audio thread's ends of the rings, for `Audio::start`.
 pub struct LoopAudio {
-    pub(super) commands: rtrb::Consumer<(LoopCommand, u64)>,
+    pub(super) commands: rtrb::Consumer<LoopCommand>,
     pub(super) events: rtrb::Producer<LoopEvent>,
     pub(super) freed: rtrb::Producer<Box<[f32]>>,
     pub(super) exported: rtrb::Producer<Exported>,
@@ -25,8 +25,8 @@ pub struct LoopAudio {
 pub type Exported = (usize, Box<[f32]>, u64, u64);
 
 impl LoopAudio {
-    /// The commands that came in since the last callback, each with how many frames ago it was meant.
-    pub fn next_command(&mut self) -> Option<(LoopCommand, u64)> {
+    /// The commands that came in since the last callback.
+    pub fn next_command(&mut self) -> Option<LoopCommand> {
         self.commands.pop().ok()
     }
 }

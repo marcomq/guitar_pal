@@ -1,24 +1,22 @@
 extends AcceptDialog
-## Everything under ⚙: how takes are cut, the click, the pedal, the voice, and "back to default".
+## Everything under ⚙: how takes are cut, the click, the pedal, and "back to default".
 
 const Ui = preload("res://ui.gd")
 const KeyButton = preload("res://key_button.gd")
 const Pedal = preload("res://pedal.gd")
 const METERS := [2, 3, 4, 5, 6, 7]
-var _guitar: Node
 ## The app's settings, only read here; `changed` asks to set one.
 var _settings: Dictionary
 var _controls := {}
-var _voice_msg: Label
-var _downloading := false
+var _delay: Label
 
 signal changed(key: String, value: Variant)
 signal delete_all
+signal measure_delay
 signal restore_defaults
 
 
-func setup(guitar: Node, settings: Dictionary) -> void:
-	_guitar = guitar
+func setup(settings: Dictionary) -> void:
 	_settings = settings
 	title = "Settings"
 	ok_button_text = "Done"
@@ -34,7 +32,15 @@ func setup(guitar: Node, settings: Dictionary) -> void:
 	_check(box, "endless", "Endless song (intro only the first time)")
 	_check(box, "metronome", "Click (metronome)")
 	_check(box, "fade_out", "Fade out on Stop (tap again to cut it short)")
-	_check(box, "monitor", "Hear the guitar through the speaker (may howl)")
+	_check(box, "monitor", "Hear the guitar live (headphones)")
+
+	var delay_row := HBoxContainer.new()
+	box.add_child(delay_row)
+	_delay = Ui.label(delay_row, "")
+	_delay.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	Ui.button(delay_row, "Measure …", func() -> void:
+		hide()
+		measure_delay.emit())
 
 	_build_meter(box)
 
@@ -44,6 +50,11 @@ func setup(guitar: Node, settings: Dictionary) -> void:
 	_spin(range_row, "min_bpm", 40, 200)
 	Ui.row_label(range_row, "to")
 	_spin(range_row, "max_bpm", 60, 300)
+	# The slowest tempo is never above the fastest: the other one goes along.
+	_controls.min_bpm.value_changed.connect(func(v: float) -> void:
+		_controls.max_bpm.value = maxf(_controls.max_bpm.value, v))
+	_controls.max_bpm.value_changed.connect(func(v: float) -> void:
+		_controls.min_bpm.value = minf(_controls.min_bpm.value, v))
 
 	_check(box, "fallback", "Fallback: count-in, then whole bars")
 	var bpm_row := HBoxContainer.new()
@@ -58,14 +69,11 @@ func setup(guitar: Node, settings: Dictionary) -> void:
 	Ui.label(box, "Uses 23 MB of memory per minute. Of a longer take, only the end is kept.", 20)
 
 	_build_pedal(box)
-	if _guitar.has_voice():
-		_build_voice(box)
 
 	Ui.button(box, "Delete all parts", func() -> void:
 		hide()
 		delete_all.emit(), Vector2(0, 72))
 	Ui.button(box, "Restore defaults", func() -> void: restore_defaults.emit(), Vector2(0, 80))
-	guitar.voice_event.connect(_on_voice_event)
 
 
 func open() -> void:
@@ -73,15 +81,13 @@ func open() -> void:
 	popup_centered(Vector2i(640, 1000))
 
 
-func _process(_delta: float) -> void:
-	if _downloading:
-		var p: Dictionary = _guitar.voice_progress()
-		if p.total > 0:
-			_voice_msg.text = "Loading the voice models: %d / %d MB" % [p.done >> 20, p.total >> 20]
+func show_delay(text: String) -> void:
+	_delay.text = "Headphone delay: " + text
 
 
 ## The controls show the settings, without sending them again.
 func refresh() -> void:
+	dialog_close_on_escape = true
 	for key in _controls:
 		var c: Control = _controls[key]
 		var v = _settings.get(key)
@@ -117,6 +123,7 @@ func _build_pedal(parent: Node) -> void:
 		var button := KeyButton.new()
 		button.key_chosen.connect(func(key: Key) -> void: _choose_key(action, key))
 		button.waiting.connect(func() -> void:
+			dialog_close_on_escape = false
 			for other in Pedal.ACTIONS:
 				_controls[other].give_up())
 		row.add_child(button)
@@ -151,40 +158,3 @@ func _spin(parent: Node, key: String, lo: float, hi: float, unit := "BPM") -> vo
 	s.value_changed.connect(func(v: float) -> void: changed.emit(key, v))
 	parent.add_child(s)
 	_controls[key] = s
-
-
-func _build_voice(parent: Node) -> void:
-	var row := Ui.row(parent, 8)
-	var voice := CheckButton.new()
-	voice.text = "Voice"
-	voice.tooltip_text = "Record and play parts by voice (700 MB download the first time)."
-	voice.toggled.connect(func(on: bool) -> void:
-		if on:
-			_voice_msg.text = "Starting voice …"
-			_guitar.start_voice(OS.get_user_data_dir().path_join("models"))
-		else:
-			_downloading = false
-			_voice_msg.text = ""
-			_guitar.stop_voice())
-	row.add_child(voice)
-	var wake := CheckButton.new()
-	wake.text = "Only after \"Pal\""
-	wake.toggled.connect(func(on: bool) -> void: _guitar.voice_wake(on))
-	row.add_child(wake)
-	_voice_msg = Ui.label(parent, "", 20)
-
-
-func _on_voice_event(kind: String, text: String, understood: bool) -> void:
-	_downloading = kind == "downloading"
-	if _voice_msg == null:
-		return
-	match kind:
-		"downloading":
-			_voice_msg.text = "Loading the voice models …"
-		"ready":
-			_voice_msg.text = "Listening"
-		"heard":
-			_voice_msg.text = ("Heard: %s" if understood else "Heard, no command: %s") % text
-		"failed":
-			_voice_msg.text = "Voice: " + text
-			printerr("guitar_pal: voice: ", text)

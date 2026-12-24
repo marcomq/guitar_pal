@@ -1,67 +1,9 @@
-//! Loops on their way in and out: loaded, placed, received, exported, and spans of the ring captured.
+//! Loops on their way in and out: loaded, placed, exported, and spans of the ring captured.
 
 use super::*;
 
 impl Looper {
-    /// Takes in a loop from another device and plays it; a loop it replaces while playing goes on in place.
-    #[allow(clippy::too_many_arguments, reason = "the fields of `LoopCommand::Receive`")]
-    pub(super) fn receive(
-        &mut self,
-        slot: usize,
-        audio: Box<[f32]>,
-        bars: u32,
-        bpm: f32,
-        meter: u32,
-        gain: f32,
-        revision: u64,
-        replace: Option<u64>,
-        sink: &mut impl Sink,
-    ) {
-        if !self.can_receive(slot, replace) {
-            sink.free(audio);
-            return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Busy });
-        }
-        if self.origin.is_none() && self.slots.iter().all(|s| s.buffer.is_none()) {
-            self.clock = BarClock::new(self.rate, bpm, meter);
-            sink.event(LoopEvent::Tempo { bpm, beats_per_bar: meter });
-        }
-        if self.clock.bpm != bpm || self.clock.beats_per_bar != meter {
-            sink.free(audio);
-            return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Tempo });
-        }
-        let fills_its_bars = bars > 0 && (audio.len() / 2) as u64 >= bars as u64 * self.clock.samples_per_bar();
-        let resume = if replace.is_some() && fills_its_bars { self.silence(slot) } else { None };
-        if !self.load(slot, audio, bars, sink) {
-            return;
-        }
-        self.set_volume(slot, gain, sink);
-        self.state.received[slot].store(revision, Relaxed);
-        if let Some(start) = resume {
-            (self.queued, self.stop_at) = (None, None);
-            self.switch_to(slot, start, sink);
-        } else {
-            self.play(slot, Switch::NextBar, 0, sink);
-        }
-    }
-
-    /// Whether `slot` is free for a received loop, or still holds the revision `replace` that one is to replace.
-    fn can_receive(&self, slot: usize, replace: Option<u64>) -> bool {
-        if slot >= SLOTS
-            || self.take.is_some()
-            || self.finishing.is_some()
-            || self.taking(slot)
-            || self.clearing[slot].is_some()
-        {
-            return false;
-        }
-        match replace {
-            Some(expected) => self.holds(slot) && self.state.slot_revision[slot].load(Relaxed) == expected,
-            None => self.slots[slot].buffer.is_none(),
-        }
-    }
-
-    /// `true` once the loop is in.
-    pub(super) fn load(&mut self, slot: usize, audio: Box<[f32]>, bars: u32, sink: &mut impl Sink) -> bool {
+    pub(super) fn load(&mut self, slot: usize, audio: Box<[f32]>, bars: u32, sink: &mut impl Sink) {
         let frames = bars as u64 * self.clock.samples_per_bar();
         let why = if slot >= SLOTS || bars == 0 || ((audio.len() / 2) as u64) < frames {
             Some(Refusal::Slot)
@@ -74,13 +16,11 @@ impl Looper {
         };
         if let Some(why) = why {
             sink.event(LoopEvent::Refused { slot: Some(slot), why });
-            sink.free(audio);
-            return false;
+            return sink.free(audio);
         }
         self.forget(slot, sink);
         self.reset_volume_of_new_part(slot);
         self.put(slot, audio, bars, sink);
-        true
     }
 
     /// `slot` holds the `bars` bars in `audio` from now on, instead of what is still there.
@@ -108,7 +48,8 @@ impl Looper {
         let short = ((audio.len() / 2) as u64) < bars as u64 * clock.samples_per_bar();
         let why = if slot >= SLOTS || bars == 0 || short {
             Some(Refusal::Slot)
-        } else if self.taking(slot) || (self.speaker && self.take.is_some()) {
+        } else if self.taking(slot) || (self.speaker() && self.take.is_some()) || (adjust && self.slots[slot].heard > 0)
+        {
             Some(Refusal::Busy)
         } else if clock != self.clock && self.tempo_fixed(slot) {
             Some(Refusal::Tempo)
@@ -165,11 +106,18 @@ impl Looper {
     /// Copies the next piece of the export; hands it over once complete.
     pub(super) fn export_step(&mut self, sink: &mut impl Sink) {
         let Some(e) = &mut self.export else { return };
-        let Some(buf) = &self.slots[e.slot].buffer else { return };
-        let n = ((EXPORT_S * self.rate) as u64).max(1).min(e.frames - e.done);
+        let s = &self.slots[e.slot];
+        let Some(buf) = &s.buffer else { return };
+        // Every layer is as much work as the loop itself.
+        let n = ((EXPORT_S * self.rate) as u64 / (1 + s.heard as u64)).max(1).min(e.frames - e.done);
         let (a, b) = (2 * e.done as usize, 2 * (e.done + n) as usize);
-        let start = 2 * self.slots[e.slot].start as usize;
+        let start = 2 * s.start as usize;
         e.into[a..b].copy_from_slice(&buf[start + a..start + b]);
+        for layer in s.layers[..s.heard].iter().flatten() {
+            // The seam is the start of the loop again.
+            let layer = layer[a % layer.len()..].iter().chain(layer.iter());
+            e.into[a..b].iter_mut().zip(layer).for_each(|(o, l)| *o += l);
+        }
         e.done += n;
         if e.done == e.frames
             && let Some(e) = self.export.take()

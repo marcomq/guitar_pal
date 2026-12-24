@@ -1,6 +1,6 @@
 # cargo deny check licenses bans sources
 # Project is MIT OR Apache-2.0: permissive dependencies only (MPL-2.0 is fine as a dependency), no GPL.
-# C is allowed (onig for Parakeet's tokenizer, ring for HTTPS); oboe stays out to keep the C++ runtime off the APK.
+# oboe stays out to keep the C++ runtime off the APK.
 
 [graph]
 all-features = false
@@ -12,13 +12,10 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "Zlib",
-    "ISC",
     "Unicode-3.0",
     "MPL-2.0",
 ]
 confidence-threshold = 0.9
-# Mozilla's root certificates, as data under a permissive license.
-exceptions = [{ allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" }]
 
 [bans]
 multiple-versions = "allow"

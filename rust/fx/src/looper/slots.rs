@@ -3,18 +3,13 @@
 use super::*;
 
 impl Looper {
-    /// Clears `slot`, or marks it to be cleared once its fade-out or copy is done.
+    /// Clears `slot`, or marks it to be cleared once its fade-out is done.
     pub(super) fn clear_when_silent(&mut self, slot: usize, why: Clearing, sink: &mut impl Sink) {
         if slot >= SLOTS {
             return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Slot });
         }
-        let received = matches!(why, Clearing::Forgotten);
-        let recording = [self.take, self.finishing].iter().flatten().any(|t| t.slot == slot);
-        if recording || (self.taking(slot) && !received) {
+        if self.taking(slot) {
             return sink.event(LoopEvent::Refused { slot: Some(slot), why: Refusal::Busy });
-        }
-        if matches!(why, Clearing::Deleted) && self.holds(slot) {
-            sink.event(LoopEvent::Deleted { slot });
         }
         if self.queued.is_some_and(|(s, _)| s == slot) {
             self.queued = None;
@@ -31,7 +26,7 @@ impl Looper {
                 sink.event(LoopEvent::Stopped);
             }
         }
-        if self.fades(slot) || self.taking(slot) {
+        if self.fades(slot) {
             self.clearing[slot] = Some(why);
             self.invalidate_slot(slot);
         } else {
@@ -45,13 +40,17 @@ impl Looper {
             sink.free(e.into);
         }
         (self.origin, self.song) = (None, None);
-        (self.take, self.finishing) = (None, None);
+        (self.take, self.finishing, self.layering) = (None, None, None);
         (self.voice, self.fading) = (None, None);
         (self.queued, self.stop_at) = (None, None);
         (self.count_in_until, self.clearing) = (0, [None; SLOTS]);
         for slot in 0..SLOTS {
-            self.clear(slot, Clearing::Forgotten, sink);
             self.forget(slot, sink);
+            if self.slots[slot].buffer.is_some() {
+                self.empty(slot, sink);
+                self.invalidate_slot(slot);
+                sink.event(LoopEvent::Cleared { slot });
+            }
         }
         sink.event(LoopEvent::Stopped);
     }
@@ -60,22 +59,18 @@ impl Looper {
         if self.slots[slot].buffer.is_none() {
             return;
         }
-        match why {
-            Clearing::Forgotten => {
-                self.forget(slot, sink);
-                self.empty(slot, sink);
-            }
-            _ => self.keep(slot, why == Clearing::Deleted, sink),
-        }
+        self.keep(slot, why == Clearing::Deleted, sink);
         self.invalidate_slot(slot);
         sink.event(LoopEvent::Cleared { slot });
     }
 
     /// Empties `slot` and lets its buffer go.
     pub(super) fn empty(&mut self, slot: usize, sink: &mut impl Sink) {
-        if let Some(b) = std::mem::take(&mut self.slots[slot]).buffer {
-            sink.free(b);
-        }
+        Self::free(std::mem::take(&mut self.slots[slot]), sink);
+    }
+
+    fn free(slot: Slot, sink: &mut impl Sink) {
+        slot.buffer.into_iter().chain(slot.layers.into_iter().flatten()).for_each(|b| sink.free(b));
     }
 
     /// Moves the loop in `slot`, if it holds one, to where `Undo` finds it.
@@ -115,10 +110,8 @@ impl Looper {
     }
 
     pub(super) fn set_undo(&mut self, next: Option<Undo>, sink: &mut impl Sink) {
-        if let Some(Undo { before: Before::Loop { held: Slot { buffer: Some(b), .. }, .. }, .. }) =
-            std::mem::replace(&mut self.undo, next)
-        {
-            sink.free(b);
+        if let Some(Undo { before: Before::Loop { held, .. }, .. }) = std::mem::replace(&mut self.undo, next) {
+            Self::free(held, sink);
         }
     }
 
@@ -140,8 +133,16 @@ impl Looper {
         }
     }
 
+    /// The slot whose loop from before `Undo` can bring back now.
+    pub(super) fn undoable(&self) -> Option<usize> {
+        self.undo.as_ref().filter(|u| self.undo_refusal(u).is_none()).map(|u| u.slot)
+    }
+
     /// A part that plays goes on playing, at the same place of the grid; a stopped one stays stopped.
     pub(super) fn undo(&mut self, slot: usize, sink: &mut impl Sink) {
+        if self.undoable() != Some(slot) && self.top_layer() == Some(slot) {
+            return self.undo_layer(slot, sink);
+        }
         let why = match self.undo.as_ref().filter(|u| u.slot == slot) {
             None => Some(Refusal::Empty),
             Some(u) => self.undo_refusal(u),
@@ -186,7 +187,6 @@ impl Looper {
     }
 
     pub(super) fn invalidate_slot(&self, slot: usize) {
-        self.state.received[slot].store(0, Relaxed);
         self.state.slot_revision[slot].fetch_add(1, Relaxed);
     }
 
@@ -195,9 +195,10 @@ impl Looper {
         self.slots[slot].len > 0 && self.clearing[slot].is_none()
     }
 
-    /// Whether `slot` is being recorded or copied out.
+    /// Whether `slot` is being recorded, played over or copied out.
     pub(super) fn taking(&self, slot: usize) -> bool {
         [self.take, self.finishing].iter().flatten().any(|t| t.slot == slot)
+            || self.layering.is_some_and(|l| l.slot == slot)
             || self.export.as_ref().is_some_and(|e| e.slot == slot)
     }
 }

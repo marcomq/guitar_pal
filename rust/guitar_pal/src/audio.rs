@@ -6,6 +6,6 @@ mod duplex;
 pub mod memory;
 mod process;
 
-pub use devices::{MicSource, headphones_connected};
+pub use devices::{MicSource, headphones_connected, mic_sources};
 pub use duplex::{Audio, AudioOptions, Stats};
 pub use memory::{IN, OUT};
