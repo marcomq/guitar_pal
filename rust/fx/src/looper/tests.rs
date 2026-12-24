@@ -594,6 +594,31 @@ fn undo_after_a_trim_gives_the_range_back() {
     }
 }
 
+/// A part from a song has no take any more, but the bars it holds can still be chosen from.
+#[test]
+fn a_loaded_and_a_retimed_part_can_be_trimmed() {
+    let (mut l, mut c) = looper();
+    let audio: Vec<f32> = (0..2 * (4 * BAR + 40)).map(|i| (i / (2 * BAR)) as f32 * 0.1).collect();
+    l.command(LoopCommand::Load { slot: 0, audio: audio.into(), bars: 4 }, &mut c);
+    let range = |l: &mut Looper, c: &mut Collect| {
+        run(l, c, 1, |_| 0.0);
+        let st = l.state().snapshot();
+        (st.slot_start[0], st.slot_bars[0], st.slot_available[0])
+    };
+    l.command(LoopCommand::TrimRecorded { slot: 0, start: 2, end: 3 }, &mut c);
+    assert_eq!(range(&mut l, &mut c), (2, 1, 4));
+    assert_eq!(level(&mut l, &mut c), 0.2);
+    l.command(LoopCommand::TrimRecorded { slot: 0, start: 1, end: 4 }, &mut c);
+    assert_eq!(range(&mut l, &mut c), (1, 3, 4), "wider again");
+    l.command(LoopCommand::Undo { slot: 0 }, &mut c);
+    assert_eq!(range(&mut l, &mut c), (2, 1, 4));
+    l.command(LoopCommand::Stop, &mut c);
+    run(&mut l, &mut c, BAR, |_| 0.0);
+    let cmd = retime(&l, 150.0, std::array::from_fn(|s| (s == 0).then_some(0.5)));
+    l.command(cmd, &mut c);
+    assert_eq!(range(&mut l, &mut c), (0, 1, 1), "the bars cut off are gone with the old tempo");
+}
+
 #[test]
 fn undo_is_not_offered_when_the_old_tempo_no_longer_fits() {
     let (mut l, mut c) = looper();

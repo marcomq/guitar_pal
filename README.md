@@ -6,7 +6,7 @@ An Android and macOS guitar looper with reverb, echo and a display for notes, ch
 
 1. Build with the [commands below](#build). Allow microphone access for recording. Start at low volume.
 2. Tap **Record**, play a repeating phrase, then tap **Done**. Listen to the detected loop and choose
-   another length if needed. Hold a part to rename it. Arrange parts in **Song**.
+   another length if needed. Hold a part, or tap **Edit**, to rename or trim it or to change the tempo. Arrange parts in **Song**.
 3. To get a part or the song onto a computer, export it as a WAV file: hold the part, or open **Songs**.
 
 No account or network is required.

@@ -20,7 +20,7 @@ use crate::export::{Export, LoopCopy, Recording};
 use crate::headphones::Headphones;
 use crate::latency::LatencyDesk;
 use crate::listen::Listen;
-use crate::looper::{Desk, LoopAction, LoopStatus, Reporter};
+use crate::looper::{Desk, LoopAction, LoopStatus, Reporter, TrimRange};
 use crate::music::Music;
 use crate::song::{self, SavedLoop, Song};
 use crate::take::Taker;
@@ -152,6 +152,11 @@ impl Guitar {
 
     pub fn slot_names(&self) -> [String; SLOTS] {
         self.desk().slots().names().clone()
+    }
+
+    /// What the part in `slot` can be trimmed to with `Command::TrimTake`.
+    pub fn trim_range(&self, slot: usize) -> TrimRange {
+        self.desk().trim_range(slot)
     }
 
     pub fn name_part(&self, slot: usize, name: &str) -> Result<String> {

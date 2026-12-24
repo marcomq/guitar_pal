@@ -35,7 +35,8 @@ impl Looper {
         self.clearing[slot] = None;
         self.empty(slot, sink);
         let (len, copied) = (bars as u64 * self.clock.samples_per_bar(), (audio.len() / 2) as u64);
-        self.slots[slot] = Slot { buffer: Some(audio), len, copied, ..Slot::default() };
+        self.slots[slot] =
+            Slot { buffer: Some(audio), len, copied, recorded_bars: bars, suggested_bars: bars, ..Slot::default() };
         self.invalidate_slot(slot);
         sink.event(LoopEvent::Loaded { slot, bars });
     }
@@ -69,9 +70,11 @@ impl Looper {
         self.set_undo(None, sink);
         for (slot, audio) in audio.into_iter().enumerate() {
             let Some(audio) = audio else { continue };
-            let (len, copied) = (self.slots[slot].len / old_bar * bar, (audio.len() / 2) as u64);
+            let bars = self.slots[slot].len / old_bar;
+            let (len, copied, bars) = (bars * bar, (audio.len() / 2) as u64, bars as u32);
             self.empty(slot, sink);
-            self.slots[slot] = Slot { buffer: Some(audio), len, copied, ..Slot::default() };
+            self.slots[slot] =
+                Slot { buffer: Some(audio), len, copied, recorded_bars: bars, suggested_bars: bars, ..Slot::default() };
             self.invalidate_slot(slot);
         }
         let old = self.click_clock();

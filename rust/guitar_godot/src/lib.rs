@@ -269,6 +269,16 @@ impl GuitarNode {
         self.send(Command::TrimTake { slot: slot.max(0) as usize, start: start.max(0) as u32, end: end.max(1) as u32 });
     }
 
+    /// What `trim_take` can choose from in `slot`: x the bar the loop starts at, y how many bars there are, z the
+    /// length `take_length` suggests, 0 once the take itself is gone.
+    #[func]
+    fn trim_range(&self, slot: i64) -> Vector3i {
+        self.guitar.as_ref().map_or(Vector3i::ZERO, |g| {
+            let r = g.trim_range(slot.max(0) as usize);
+            Vector3i::new(r.start as i32, r.available as i32, r.suggested.unwrap_or(0) as i32)
+        })
+    }
+
     /// quantize, repeats, beats_per_bar, min_bpm, max_bpm, fallback, bpm, take_minutes; missing keys keep their default.
     #[func]
     fn take_settings(&mut self, s: VarDictionary) {

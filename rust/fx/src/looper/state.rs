@@ -31,6 +31,9 @@ pub struct LoopState {
     pub metronome: AtomicBool,
     /// Bars recorded in each slot, 0 = empty.
     pub slot_bars: [AtomicU32; SLOTS],
+    /// The bars `LoopCommand::TrimRecorded` can choose from, and the one of them the loop starts at.
+    pub slot_available: [AtomicU32; SLOTS],
+    pub slot_start: [AtomicU32; SLOTS],
     /// Volume of each part, from `LoopCommand::Volume`.
     pub slot_gain: [Param; SLOTS],
     /// Frames processed so far, for `LoopCommand::Capture` and `Place`.
@@ -69,6 +72,8 @@ pub struct LoopSnapshot {
     pub beats_per_bar: u32,
     pub metronome: bool,
     pub slot_bars: [u32; SLOTS],
+    pub slot_available: [u32; SLOTS],
+    pub slot_start: [u32; SLOTS],
     pub slot_gain: [f32; SLOTS],
     pub frame: u64,
     pub song_part: Option<usize>,
@@ -100,6 +105,8 @@ impl Default for LoopState {
             beats_per_bar: AtomicU32::new(4),
             metronome: AtomicBool::new(false),
             slot_bars: std::array::from_fn(|_| AtomicU32::new(0)),
+            slot_available: std::array::from_fn(|_| AtomicU32::new(0)),
+            slot_start: std::array::from_fn(|_| AtomicU32::new(0)),
             slot_gain: std::array::from_fn(|_| Param::new(1.0)),
             frame: AtomicU64::new(0),
             song_part: AtomicI32::new(-1),
@@ -133,6 +140,8 @@ impl LoopState {
             beats_per_bar: self.beats_per_bar.load(Relaxed),
             metronome: self.metronome.load(Relaxed),
             slot_bars: std::array::from_fn(|i| self.slot_bars[i].load(Relaxed)),
+            slot_available: std::array::from_fn(|i| self.slot_available[i].load(Relaxed)),
+            slot_start: std::array::from_fn(|i| self.slot_start[i].load(Relaxed)),
             slot_gain: std::array::from_fn(|i| self.slot_gain[i].get()),
             frame: self.frame.load(Relaxed),
             song_part: slot(&self.song_part),
@@ -183,6 +192,8 @@ impl Looper {
         st.layering.store(self.layering.is_some(), Relaxed);
         for (i, s) in self.slots.iter().enumerate() {
             st.slot_bars[i].store((s.len / bar) as u32, Relaxed);
+            st.slot_available[i].store(s.recorded_bars, Relaxed);
+            st.slot_start[i].store((s.start / bar) as u32, Relaxed);
             st.slot_gain[i].set(self.gains[i].set);
             st.slot_layers[i].store(s.heard as u32, Relaxed);
         }

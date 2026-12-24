@@ -33,7 +33,7 @@ Simpler code:
   nobody uses it (to be decided first).
 - Split `godot/main.gd`, which runs the whole main screen in almost 900 lines.
 - Three counters track "changed since" (`Desk::generation`, `slot_edits`, `slot_revision`): check whether one is enough.
-- Rename, Retake and Delete exist twice, as buttons and in the menu on a long press.
+- Edit, Retake and Delete exist twice, as buttons and in the menu on a long press.
 
 Odd or missing in the app:
 - Tapping the part that is playing does nothing.

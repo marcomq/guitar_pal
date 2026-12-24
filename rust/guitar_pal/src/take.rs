@@ -26,7 +26,7 @@ use mq_bridge::Publisher;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::Guitar;
-use crate::looper::{Desk, LoopAction, LoopStatus};
+use crate::looper::{Desk, LoopAction, LoopStatus, TrimRange};
 
 /// A length within this many bars of a whole bar count is that bar count.
 const SNAP_BARS: f32 = 0.15;
@@ -232,7 +232,7 @@ impl Worker {
             None => {
                 // Also when nothing plays: a loop may still be fading out, and the microphone would hear it.
                 let _ = lock(&self.desk).send(LoopCommand::Stop);
-                self.kept = None;
+                self.forget_take();
                 let _ = lock(&self.desk).send(LoopCommand::Listening(true));
                 let generation = lock(&self.desk).generation();
                 let from = st.frame + (click_left_s(&st) * rate) as u64;
@@ -266,8 +266,15 @@ impl Worker {
             let _ = desk.tempo(self.settings.bpm, self.settings.beats_per_bar);
         }
         if desk.act(LoopAction::Record, Some(&name)).is_ok() {
-            (self.armed, self.kept) = (Some(Armed::Recording { slot }), None);
+            drop(desk);
+            self.armed = Some(Armed::Recording { slot });
+            self.forget_take();
         }
+    }
+
+    fn forget_take(&mut self) {
+        self.kept = None;
+        lock(&self.desk).keep_take(None);
     }
 
     /// While listening: what the take holds so far, every few seconds.
@@ -403,7 +410,8 @@ impl Worker {
             return;
         }
         let Some((rate, _)) = self.state() else { return };
-        let Some(k) = self.kept.as_ref().filter(|k| k.slot == slot) else {
+        let whole_take = lock(&self.desk).kept_range(slot).is_some();
+        let Some(k) = self.kept.as_ref().filter(|k| k.slot == slot && whole_take) else {
             let _ = lock(&self.desk).send(LoopCommand::TrimRecorded { slot, start, end });
             return;
         };
@@ -452,7 +460,7 @@ impl Worker {
             audio[slot] = Some(stretch(&o.stereo, recorded, frames(clock), seam, rate).into());
         }
         lock(&self.desk).send(LoopCommand::Retime { bpm: clock.bpm, audio, revisions }).map_err(|_| "busy")?;
-        self.kept = None;
+        self.forget_take();
         let start = Instant::now();
         for (slot, original) in self.originals.iter_mut().enumerate() {
             let Some(o) = original.as_mut().filter(|_| st.slot_bars[slot] > 0) else {
@@ -510,11 +518,14 @@ impl Worker {
         let mut desk = lock(&self.desk);
         if desk.generation() != generation || desk.slot_edits(slot) != k.edits {
             drop(desk);
-            self.kept = None;
+            self.forget_take();
             return self.say(LoopStatus::Missed { why: "reset".into() });
         }
         if desk.send(place).is_ok() {
             k.edits = desk.slot_edits(slot);
+            let suggested = k.choices.first().map(|c| c.bars);
+            let range = TrimRange { start: start_bar as u32, available: available as u32, suggested };
+            desk.keep_take(Some((slot, range)));
             drop(desk);
             self.say(LoopStatus::Took {
                 slot,

@@ -37,7 +37,7 @@ func _run() -> void:
 	await process_frame
 	await _start()
 	var parts: Array[Callable] = [_live_guitar, _faders, _tuner, _metronome, _first_part, _trim, _delete_undo_retake, _layers, _names,
-			_next_part, _part_menu, _order, _songs, _import, _playing_settings, _pedal, _restart, _take_settings,
+			_next_part, _part_menu, _edit_cut_and_tempo, _order, _songs, _import, _playing_settings, _pedal, _restart, _take_settings,
 			_latency, _mics, _defaults]
 	var names := parts.map(func(part: Callable) -> String: return part.get_method().trim_prefix("_"))
 	var only := Array(OS.get_environment("ONLY").split(",", false)).map(
@@ -538,7 +538,7 @@ func _named(slot: int, name: String) -> Callable:
 
 
 func _names() -> void:
-	await press(app._rename_button, "Rename", _shown(app._part_menu))
+	await press(app._edit_button, "Edit", _shown(app._part_menu))
 	await press(button(app._part_menu, "Bridge"), "Bridge", _named(0, "Bridge"))
 	for name in ["Verse", "Chorus", "Solo", "Intro"]:
 		await _open_part(0)
@@ -592,6 +592,41 @@ func _part_menu() -> void:
 	await press(button(app._part_menu, "Export as WAV …"), "Part: Export",
 		func() -> bool: return app._msg.text == "Exported: part.wav", 0.0, 20.0)
 	_check_wav(path, 4 * BAR)
+
+
+## Trim and tempo from Edit: the part recorded last has its whole take, the others what they hold.
+func _edit_cut_and_tempo() -> void:
+	check(app.guitar.trim_range(1) == Vector3i(0, 4, 0), "the older part has its own bars: %s" % app.guitar.trim_range(1))
+	check(app.guitar.trim_range(0).y > 4, "the last take is there whole: %s" % app.guitar.trim_range(0))
+	for bars in [2, 4]:
+		await _open_part(1)
+		await press(button(app._part_menu, "Trim …"), "Part: Trim …", func() -> bool: return _trim_dialog() != null)
+		var dialog := _trim_dialog()
+		if dialog == null:
+			return
+		if bars == 2:
+			var steps := dialog.find_children("*", "HBoxContainer", true, false).filter(
+				func(row: Node) -> bool: return row.get_script() == Stepper)
+			await _step(steps[0], 2)
+			await _step(steps[1], 3)
+			await press(dialog.get_ok_button(), "Trim: Apply", func() -> bool: return app._bars(1) == 2, 0.0, 10.0)
+			check(app.guitar.trim_range(1) == Vector3i(1, 4, 0), "all bars stay: %s" % app.guitar.trim_range(1))
+		else:
+			await press(button(dialog, "Use all 4 bars"), "Trim: all", func() -> bool: return app._bars(1) == 4, 0.0, 10.0)
+		check(await until(_is("playing", 1), 10.0), "the trimmed part plays")
+		await fade_away()
+		check(level(await hear(BAR)) > LOUD, "and sounds")
+	check(app._song.order == [0, 1], "the parts are the same: %s" % [app._song.order])
+	var recorded: float = app._loop.bpm
+	for bpm in [roundi(recorded) + 20, roundi(recorded)]:
+		await _open_part(1)
+		await _step(app._part_menu._tempo, bpm)
+		await press(app._part_menu._retime, "Part: tempo",
+			func() -> bool: return roundi(app._loop.bpm) == bpm and app._loop.playing == 1, 0.0, 20.0)
+		check(app._bars(0) == 4 and app._bars(1) == 4, "as many bars as before: %s" % [app._loop.slot_bars])
+		await fade_away()
+		check(level(await hear(BAR)) > LOUD, "it plays on at %d BPM" % bpm)
+	check(app._loop.bpm == recorded, "back at the recorded tempo: %s, was %s" % [app._loop.bpm, recorded])
 
 
 func _check_wav(path: String, seconds: float) -> void:

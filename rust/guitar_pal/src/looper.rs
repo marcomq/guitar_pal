@@ -34,6 +34,15 @@ const COMMANDS: usize = 32;
 /// Events and returned buffers: room for more than the commands can cause between two looks.
 const EVENTS: usize = 256;
 
+/// What `Command::TrimTake` can choose from in a slot: the loop starts at bar `start` of the `available` ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrimRange {
+    pub start: u32,
+    pub available: u32,
+    /// The bars `Command::TakeLength` takes for the cut the app suggested; none once the take itself is gone.
+    pub suggested: Option<u32>,
+}
+
 /// Where `Command::Loop` goes: names to slots, allocation, the queue to the audio thread.
 pub struct Desk {
     slots: Slots,
@@ -53,6 +62,8 @@ pub struct Desk {
     /// Counts `LoopAction::Reset`s: a take begun before one belongs to parts that are gone.
     generation: u64,
     slot_edits: [u64; SLOTS],
+    /// The slot the last take went to, as long as the whole take is kept, with its `slot_edits` then.
+    kept_take: Option<(usize, u64, TrimRange)>,
     /// The name each slot's loop had before it was deleted or replaced, for `undo`: another part may take the
     /// name meanwhile.
     deleted: [Option<String>; SLOTS],
@@ -79,6 +90,7 @@ impl Desk {
             jobs: None,
             generation: 0,
             slot_edits: [0; SLOTS],
+            kept_take: None,
             deleted: Default::default(),
             replacing: Default::default(),
         };
@@ -110,6 +122,25 @@ impl Desk {
 
     pub(crate) fn slot_edits(&self, slot: usize) -> u64 {
         self.slot_edits[slot]
+    }
+
+    /// The whole last take can be trimmed as `range` until `slot` is edited; `None` once the take is gone.
+    pub(crate) fn keep_take(&mut self, kept: Option<(usize, TrimRange)>) {
+        self.kept_take = kept.map(|(slot, range)| (slot, self.slot_edits[slot], range));
+    }
+
+    /// The range of the last take, if `slot` still holds a cut of it.
+    pub(crate) fn kept_range(&self, slot: usize) -> Option<TrimRange> {
+        self.kept_take.filter(|&(s, edits, _)| s == slot && self.slot_edits[s] == edits).map(|k| k.2)
+    }
+
+    /// What the part in `slot` can be trimmed to: bars of the whole last take, or else of what the slot holds.
+    pub fn trim_range(&self, slot: usize) -> TrimRange {
+        self.kept_range(slot).unwrap_or_else(|| {
+            let Some((_, state)) = self.attached.as_ref().filter(|_| slot < SLOTS) else { return TrimRange::default() };
+            let st = state.snapshot();
+            TrimRange { start: st.slot_start[slot], available: st.slot_available[slot], suggested: None }
+        })
     }
 
     pub(crate) fn set_jobs(&mut self, jobs: std::sync::mpsc::Sender<Job>) {
@@ -325,6 +356,7 @@ impl Desk {
         self.commands.push(cmd).map_err(|_| "the looper's queue is full".to_string())?;
         if reset {
             self.generation += 1;
+            self.kept_take = None;
         }
         if reset {
             (self.deleted, self.replacing) = Default::default();

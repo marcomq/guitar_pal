@@ -97,16 +97,27 @@ func _part_menu() -> void:
 	var menu: AcceptDialog = preload("res://part_menu.gd").new()
 	menu.setup(_guitar)
 	root.add_child(menu)
-	var open := func() -> void: menu.open(2, "Riff", 1.0)
+	var open := func() -> void: menu.open(2, "Riff", 1.0, 100.4, 8, 0)
 	await _fits("Part", menu, open)
 	await _press(menu, open, "Chorus", menu.name_changed, [2, "Chorus"])
 	await _press(menu, open, "OK", menu.name_changed, [2, "Riff"])
+	await _press(menu, open, "Trim …", menu.trim, [2])
+	open.call()
+	_check(menu.title == "Edit Riff" and menu._retime.disabled, "the parts have this tempo already")
+	menu._tempo.value += 5
+	var tempos := []
+	menu.tempo_chosen.connect(func(slot: int, bpm: int) -> void: tempos.append([slot, bpm]))
+	menu._retime.pressed.emit()
+	_check(tempos == [[2, 105]] and not menu.visible, "the tempo chosen: %s" % [tempos])
+	menu.open(2, "Riff", 1.0, 100.4, 8, 1)
+	_check(menu._trim.disabled and menu._trim.text.contains("layers"), "a part with layers can't be trimmed")
 	await _press(menu, open, "↻ Record again", menu.retake, [2])
 	await _press(menu, open, "✕ Delete", menu.delete, [2])
 	await _press(menu, open, "Export as WAV …", menu.export, [2])
 	var volumes := []
 	menu.volume.connect(func(slot: int, gain: float) -> void: volumes.append([slot, gain]))
-	menu.open(2, "Riff", 0.02)
+	menu.open(2, "Riff", 0.02, 100.4, 1, 0)
+	_check(menu._trim.disabled, "one bar can't be trimmed")
 	_check(volumes.is_empty(), "opening a part leaves its volume: %s" % [volumes])
 	menu._volume.value = 0.5
 	_check(volumes == [[2, 0.5]], "the slider sets the volume: %s" % [volumes])
@@ -302,7 +313,7 @@ func _looper_buttons() -> void:
 	await process_frame
 	await process_frame
 	_check(pedal.size.x <= SCREEN.x - 124, "the looper's rows fit the pedal: %s" % pedal.size.x)
-	var top := _button(pedal, "Rename").global_position.y
+	var top := _button(pedal, "Edit").global_position.y
 	var expected := {
 		"↻ Retake": ["retake", 1], "✕ Delete": ["clear", "Chorus"], "↶ Undo": ["undo"], "↷": ["redo"],
 		"● Record": ["take"], "+ Layer": ["layer"], "■ Stop": ["stop", ""],
@@ -314,7 +325,7 @@ func _looper_buttons() -> void:
 			button.pressed.emit()
 		_check(_guitar.calls == [expected[text]], "%s asks for %s: %s" % [text, expected[text], _guitar.calls])
 	for text in ["↻ Retake", "✕ Delete", "↶ Undo", "↷"]:
-		_check(_button(pedal, text).global_position.y == top, "%s is in one row with Rename" % text)
+		_check(_button(pedal, text).global_position.y == top, "%s is in one row with Edit" % text)
 	main._choices.show()
 	_button(pedal, "+ Layer").pressed.emit()
 	main._show_buttons()

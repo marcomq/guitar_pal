@@ -1,7 +1,7 @@
 extends Control
 ## A flower that moves with the sound (flower.gdshader) above a pedal with the looper: two big buttons
-## (● record; ▶ song, ■ stop while a loop plays), one button per recorded part (tap: play it next; hold: name
-## or delete it) and the effect faders folded away. Everything else is under ⚙, saved in settings.cfg, with
+## (● record; ▶ song, ■ stop while a loop plays), one button per recorded part (tap: play it next; hold:
+## edit it) and the effect faders folded away. Everything else is under ⚙, saved in settings.cfg, with
 ## "back to default".
 ## The record button listens: tap, play, tap again whenever; the app finds the loop and plays it on in time.
 ## + Layer adds what is played to the part that plays, pass after pass, until it is tapped again.
@@ -60,6 +60,9 @@ var _blink := 0.0
 var _msg: Label
 var _choices: HBoxContainer
 var _trim_slot := -1
+## The tempo all parts get once it is quiet, 0 for none; then `_resume` goes on with what played.
+var _new_bpm := 0
+var _resume := Callable()
 var _song := Song.new()
 var _library: Library
 var _song_label: Label
@@ -75,7 +78,7 @@ var _exporter := preload("res://exporter.gd").new()
 var _importer := preload("res://importer.gd").new()
 var _pedal := preload("res://pedal.gd").new()
 var _effects := preload("res://effects.gd").new()
-var _rename_button: Button
+var _edit_button: Button
 var _undo_button: Button
 var _redo_button: Button
 var _layer_button: Button
@@ -126,6 +129,7 @@ func _process(delta: float) -> void:
 	var on := Color(0.35, 1.0, 0.55) if guitar.is_running() else Color(0.2, 0.2, 0.2)
 	(_lamp.get_theme_stylebox("panel") as StyleBoxFlat).bg_color = on
 	_loop = guitar.loop_state()
+	_retime_when_quiet()
 	_metronome.refresh(_loop, _settings, _tuner.visible or _latency_dialog.visible, _is_busy() or _sounds(),
 		_route in _latency, delta)
 	_show_dial(mat, delta)
@@ -342,6 +346,8 @@ func _build_menus() -> void:
 	_part_menu.volume.connect(func(slot: int, gain: float) -> void:
 		guitar.part_volume(slot, gain)
 		_session_changed())
+	_part_menu.tempo_chosen.connect(_retime)
+	_part_menu.trim.connect(_trim_part)
 	_part_menu.retake.connect(_retake)
 	_part_menu.delete.connect(_delete)
 	_part_menu.export.connect(func(slot: int) -> void: _exporter.export_part(slot, _name(slot)))
@@ -518,7 +524,7 @@ func _build_looper(parent: Node) -> void:
 	box.add_child(_parts)
 	_parts.selected.connect(_on_part_released)
 	var edit_row := Ui.row(box)
-	_rename_button = Ui.big(edit_row, "Rename", Ui.PEDAL.darkened(0.35), func() -> void:
+	_edit_button = Ui.big(edit_row, "Edit", Ui.PEDAL.darkened(0.35), func() -> void:
 		var current: int = _loop.get("playing", -1)
 		if current < 0 and not _song.order.is_empty():
 			current = _song.order.back()
@@ -529,7 +535,7 @@ func _build_looper(parent: Node) -> void:
 	_undo_button = Ui.big(edit_row, "↶ Undo", Ui.PEDAL.darkened(0.35), func() -> void: guitar.undo())
 	_redo_button = Ui.big(edit_row, "↷", Ui.PEDAL.darkened(0.35), func() -> void: guitar.redo())
 	_redo_button.tooltip_text = "Redo"
-	for b in [_rename_button, _retake_button, _delete_button, _undo_button, _redo_button]:
+	for b in [_edit_button, _retake_button, _delete_button, _undo_button, _redo_button]:
 		b.custom_minimum_size.y = 68
 
 	var main := Ui.row(box)
@@ -767,7 +773,46 @@ func _open_part_menu(slot: int) -> void:
 	if _is_layering():
 		_msg.text = "Finish the layer first: tap ■ Done."
 		return
-	_part_menu.open(slot, _name(slot), _gain(slot))
+	_part_menu.open(slot, _name(slot), _gain(slot), _loop.bpm, guitar.trim_range(slot).y, _layers(slot))
+
+
+## Another tempo for all parts. The engine wants it quiet for that: what plays stops, and goes on afterwards.
+func _retime(_slot: int, bpm: int) -> void:
+	if _is_busy():
+		_msg.text = "Finish the recording first."
+		return
+	_new_bpm = bpm
+	_resume = Callable()
+	var playing: int = _loop.get("playing", -1)
+	if playing >= 0:
+		_resume = _play_song if _loop.get("song_part", -1) >= 0 \
+			else func() -> void: guitar.loop_command("play", _name(playing))
+	_stop_loops()
+	_msg.text = "Changing the tempo …"
+
+
+func _retime_when_quiet() -> void:
+	if _new_bpm == 0 or _sounds() or _loop.get("running", false):
+		return
+	guitar.retime(_new_bpm)
+	_new_bpm = 0
+
+
+func _resume_after_retime() -> void:
+	var resume := _resume
+	_resume = Callable()
+	if resume.is_valid() and not _is_busy():
+		resume.call()
+
+
+## Cuts the part anew: out of the whole take while that is there, else out of what the part holds.
+func _trim_part(slot: int) -> void:
+	if _is_busy():
+		_msg.text = "Finish the recording first."
+		return
+	_trim_slot = slot
+	var bars: Vector3i = guitar.trim_range(slot)
+	_open_trim(bars.x, _bars(slot), bars.y, bars.z, false)
 
 
 ## The microphone, where there is a choice; the measuring, until it is done for these headphones; for the
@@ -798,7 +843,7 @@ func _show_buttons() -> void:
 			Ui.paint(_rec, Ui.ALARM if recording and _blink < 0.5 else Ui.ALARM.darkened(0.2))
 	var playing: bool = _loop.get("playing", -1) >= 0
 	var idle := _take == "" and not layering
-	_rename_button.visible = (playing or not _song.order.is_empty()) and idle
+	_edit_button.visible = (playing or not _song.order.is_empty()) and idle
 	_undo_button.visible = _loop.get("undo", -1) >= 0 and idle
 	_redo_button.visible = _loop.get("redo", -1) >= 0 and idle
 	for b in [_retake_button, _delete_button]:
@@ -892,10 +937,13 @@ func _on_loop_event(kind: String, slot: int, bars: int, why: String) -> void:
 			_show_song()
 		"playing":
 			guitar.backing_stop()
+			# The player started something else meanwhile.
+			_new_bpm = 0
+			_resume = Callable()
 		"queued":
 			_msg.text = "%s comes at the loop end" % _name(slot)
 		"stopped":
-			if _take == "":
+			if _take == "" and _new_bpm == 0:
 				_msg.text = "Stopped. ● for a new part, ▶ for the song."
 		"cleared":
 			if slot == _trim_slot:
@@ -921,6 +969,7 @@ func _on_loop_event(kind: String, slot: int, bars: int, why: String) -> void:
 			_choices.hide()
 			_session_changed()
 			_msg.text = "The parts play at %d BPM now" % bars
+			_resume_after_retime()
 		"refused":
 			var reasons := {
 				"empty": "%s is empty" % _name(slot),
@@ -931,6 +980,8 @@ func _on_loop_event(kind: String, slot: int, bars: int, why: String) -> void:
 				"speaker": "Layers need headphones: the microphone would record the loop again.",
 			}
 			_msg.text = reasons.get(why, why)
+			if slot < 0 and _new_bpm == 0:
+				_resume_after_retime()
 
 
 ## On the desktop: as tall as the screen allows, in the phone's 9:16.
