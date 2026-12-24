@@ -14,6 +14,7 @@ var _failures := 0
 class FakeGuitar extends Node:
 	signal imported(song: Dictionary, error: String)
 	signal latency_measured(ms: float, error: String)
+	signal pitch(freq: float, clarity: float)
 	var calls := []
 	var problem := ""
 
@@ -43,13 +44,14 @@ class BrokenLibrary extends "res://library.gd":
 
 
 func _initialize() -> void:
-	root.size = SCREEN
 	root.add_child(_guitar)
 	_run()
 
 
 func _run() -> void:
 	await process_frame
+	# Headless, the first frame puts the window back to 64 x 64.
+	root.size = SCREEN
 	_scripts_load()
 	await _import_dialog()
 	await _part_menu()
@@ -58,6 +60,7 @@ func _run() -> void:
 	await _other_dialogs()
 	await _looper_buttons()
 	_copying()
+	_loading_a_song()
 	await _failed_saves()
 	print("UI tests: ok" if _failures == 0 else "UI tests: %d failed" % _failures)
 	quit(mini(_failures, 1))
@@ -141,6 +144,14 @@ func _other_dialogs() -> void:
 	var settings: AcceptDialog = preload("res://settings_menu.gd").new()
 	settings.setup(preload("res://settings.gd").DEFAULTS.duplicate())
 	root.add_child(settings)
+	settings.show_mics(["builtin", "x"], ["system default", "A USB microphone with quite a long name, as some of them have"])
+	settings.mic_chosen.connect(func(source: String) -> void: settings._settings.mic_source = source)
+	settings._mic.item_selected.emit(1)
+	settings.refresh()
+	_check(settings._mic.selected == 1, "the microphone chosen is shown")
+	settings.show_mics(["builtin"], ["system default"])
+	_check(settings._mic.selected == 0, "the default is shown while the one chosen is not connected")
+	settings.show_mics(["builtin", "x"], ["system default", "A USB microphone with quite a long name, as some of them have"])
 	await _fits("Settings", settings, settings.open)
 	await _press(settings, settings.open, "Delete all parts", settings.delete_all, [])
 	await _press(settings, settings.open, "Measure …", settings.measure_delay, [])
@@ -151,10 +162,10 @@ func _other_dialogs() -> void:
 	var latency: AcceptDialog = preload("res://latency_dialog.gd").new()
 	latency.setup(_guitar)
 	root.add_child(latency)
-	await _fits("Headphone delay", latency, latency.open)
-	await _press(latency, latency.open, "Measure", latency.start_requested, [])
+	await _fits("Sound delay", latency, latency.open.bind(true))
+	await _press(latency, latency.open.bind(false), "Measure", latency.start_requested, [])
 	_guitar.latency_measured.emit(-1.0, "")
-	await _fits("Headphone delay, not heard", latency, func() -> void: latency.popup_centered(Vector2i(640, 560)))
+	await _fits("Sound delay, not heard", latency, func() -> void: latency.popup_centered(Vector2i(640, 560)))
 	latency.free()
 
 	var trim: ConfirmationDialog = preload("res://trim_dialog.gd").new()
@@ -165,6 +176,33 @@ func _other_dialogs() -> void:
 	_guitar.calls.clear()
 	_button(trim, "Apply and play").pressed.emit()
 	_check(_guitar.calls == [["trim", 2, 0, 4]], "Apply and play trims: %s" % [_guitar.calls])
+
+	var tuner: AcceptDialog = preload("res://tuner_dialog.gd").new()
+	tuner.setup(_guitar)
+	root.add_child(tuner)
+	await _fits("Tuner", tuner, tuner.open)
+	tuner.open()
+	for heard in [[82.41, "E2", "In tune"], [108.0, "A2", "Too low"], [150.0, "D3", "Too high"], [329.0, "E4", "In tune"]]:
+		for _i in 5:
+			_guitar.pitch.emit(heard[0], 0.95)
+		_guitar.pitch.emit(heard[0] * 2.0, 0.95)
+		_guitar.pitch.emit(200.0, 0.5)
+		_check(tuner._string == heard[1] and tuner._advice.text.begins_with(heard[2]), "%s Hz: %s, %s" % [
+			heard[0], tuner._string, tuner._advice.text])
+	_check(tuner.note_name(440.0) == "A4" and tuner.note_name(82.41) == "E2", "notes have their names")
+	tuner.free()
+
+	var metronome: Control = preload("res://metronome.gd").new()
+	metronome.setup(_guitar, 120.0)
+	root.add_child(metronome)
+	var chosen := []
+	metronome.tempo_chosen.connect(func(bpm: float) -> void: chosen.append(bpm))
+	for at in [0, 5000, 5600, 6200, 6800]:
+		metronome.tap(at)
+	_check(chosen == [100.0], "four taps 0.6 s apart are 100 BPM: %s" % [chosen])
+	for late in [[0.0, "IN_TIME"], [30.0, "BIT_LATE"], [80.0, "LATE"], [-30.0, "BIT_EARLY"], [-80.0, "EARLY"]]:
+		_check(metronome.color_of(late[0]) == metronome.get(late[1]), "%s ms: %s" % late)
+	metronome.free()
 
 
 func _one_key_at_a_time(settings: AcceptDialog) -> void:
@@ -197,8 +235,27 @@ func _copying() -> void:
 	_check(exporter.copy(from, to) == "", "a file is replaced")
 	_check(FileAccess.get_file_as_bytes(to) == bytes, "the new file is there")
 	_check(not FileAccess.file_exists(to + ".saving"), "nothing else is left behind")
-	DirAccess.remove_absolute(from)
-	DirAccess.remove_absolute(to)
+	var mine := FileAccess.open(to + ".saving", FileAccess.WRITE)
+	mine.store_string("mine")
+	mine.close()
+	_check(exporter.copy(from, to) == "", "a file is replaced beside a file of that name")
+	_check(FileAccess.get_file_as_string(to + ".saving") == "mine", "a file of the player's stays as it was")
+	_check(not FileAccess.file_exists(to + ".saving2"), "nothing else is left behind then either")
+	for path in [from, to, to + ".saving"]:
+		DirAccess.remove_absolute(path)
+
+
+## The arrangement on disk and the loops may differ, e.g. when the app was stopped between writing the two.
+func _loading_a_song() -> void:
+	var song := preload("res://song.gd").new()
+	song.begin_loading({"order": [2, 5, 0], "song": [[5, 2], [2, 1]]}, "Old", [0, 1, 2])
+	for slot in [0, 1]:
+		song.loaded(slot)
+		_check(song.is_loading(), "a loop is still on its way")
+	song.loaded(2)
+	_check(not song.is_loading(), "the song is there without the loop it doesn't have")
+	_check(song.order == [2, 0, 1], "a loop the order doesn't know comes last: %s" % [song.order])
+	_check(song.entries() == [[2, 1]], "only parts with a loop play: %s" % [song.entries()])
 
 
 func _failed_saves() -> void:
@@ -258,9 +315,14 @@ func _looper_buttons() -> void:
 		_check(_guitar.calls == [expected[text]], "%s asks for %s: %s" % [text, expected[text], _guitar.calls])
 	for text in ["↻ Retake", "✕ Delete", "↶ Undo", "↷"]:
 		_check(_button(pedal, text).global_position.y == top, "%s is in one row with Rename" % text)
+	main._choices.show()
+	_button(pedal, "+ Layer").pressed.emit()
+	main._show_buttons()
+	_check(main._choices.visible, "the cuts stay while no layer is recorded")
 	main._loop = {"playing": 1, "layering": true, "slot_bars": PackedInt32Array([4, 8])}
 	main._show_buttons()
 	_check(_button(pedal, "■ Done") == main._layer_button and main._rec.disabled, "a layer is ended before anything else")
+	_check(not main._choices.visible, "no other cut while a layer is recorded")
 	main._loop = {"playing": -1, "fading": true}
 	main._show_buttons()
 	_check(_button(pedal, "■ Stop") != null, "a part fading out can be stopped")

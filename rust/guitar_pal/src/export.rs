@@ -112,9 +112,12 @@ impl Recording {
         let mut file = Wav::create(path, self.rate)?;
         let mut looper = self.into_looper();
         looper.command(LoopCommand::Song { parts: song, len, again: 0 }, &mut Nowhere);
+        let mut late = chain.delay();
         play(&mut looper, frames, |l, r| {
             chain.back(l, r);
-            file.write_channels(l, r)
+            let skip = late.min(l.len());
+            late -= skip;
+            file.write_channels(&l[skip..], &r[skip..])
         })?;
         looper.command(LoopCommand::Stop, &mut Nowhere);
         let mut tail = Vec::new();
@@ -162,14 +165,14 @@ fn as_heard(params: &Params) -> Params {
 
 /// Runs the looper for `frames`, block by block, and hands each block to `out`.
 fn play(looper: &mut Looper, frames: usize, mut out: impl FnMut(&mut [f32], &mut [f32]) -> Result<()>) -> Result<()> {
-    let (mut left, mut right) = ([0.0; BLOCK], [0.0; BLOCK]);
+    let (mut left, mut right, mut clicks) = ([0.0; BLOCK], [0.0; BLOCK], [0.0; BLOCK]);
     let mut todo = frames;
     while todo > 0 {
         let n = todo.min(BLOCK);
         let (l, r) = (&mut left[..n], &mut right[..n]);
         l.fill(0.0);
         r.fill(0.0);
-        looper.process(l, r, &mut Nowhere);
+        looper.process(l, r, &mut clicks[..n], &mut Nowhere);
         out(l, r)?;
         todo -= n;
     }

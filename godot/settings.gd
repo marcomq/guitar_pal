@@ -17,7 +17,6 @@ const DEFAULTS := {
 	"monitor": false,
 	"mic_source": "builtin",
 	"endless": false,
-	"metronome": false,
 	"fade_out": false,
 	"pedal_record": KEY_PAGEDOWN,
 	"pedal_play": KEY_PAGEUP,

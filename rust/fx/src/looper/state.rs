@@ -21,9 +21,12 @@ pub struct LoopState {
     pub bar: AtomicU32,
     /// Length of the playing loop; 0 while only recording.
     pub bars: AtomicU32,
+    /// Also of the metronome while it runs without a loop.
     pub beat: AtomicU32,
     pub beat_phase: Param,
     pub bpm: Param,
+    /// The metronome's tempo: `bpm`, unless it has one of its own beside the parts.
+    pub click_bpm: Param,
     pub beats_per_bar: AtomicU32,
     pub metronome: AtomicBool,
     /// Bars recorded in each slot, 0 = empty.
@@ -42,6 +45,10 @@ pub struct LoopState {
     pub layering: AtomicBool,
     /// Layers heard on each part.
     pub slot_layers: [AtomicU32; SLOTS],
+    /// Strikes on a beat of the metronome so far; the beat of the last one, and how many ms after it (before: below 0).
+    pub strikes: AtomicU32,
+    pub strike_beat: AtomicU32,
+    pub strike_ms: Param,
 }
 
 /// A plain copy of `LoopState`.
@@ -58,6 +65,7 @@ pub struct LoopSnapshot {
     pub beat: u32,
     pub beat_phase: f32,
     pub bpm: f32,
+    pub click_bpm: f32,
     pub beats_per_bar: u32,
     pub metronome: bool,
     pub slot_bars: [u32; SLOTS],
@@ -68,6 +76,9 @@ pub struct LoopSnapshot {
     pub redo: Option<usize>,
     pub layering: bool,
     pub slot_layers: [u32; SLOTS],
+    pub strikes: u32,
+    pub strike_beat: u32,
+    pub strike_ms: f32,
 }
 
 impl Default for LoopState {
@@ -85,6 +96,7 @@ impl Default for LoopState {
             beat: AtomicU32::new(0),
             beat_phase: Param::new(0.0),
             bpm: Param::new(120.0),
+            click_bpm: Param::new(120.0),
             beats_per_bar: AtomicU32::new(4),
             metronome: AtomicBool::new(false),
             slot_bars: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -95,6 +107,9 @@ impl Default for LoopState {
             redo: AtomicI32::new(-1),
             layering: AtomicBool::new(false),
             slot_layers: std::array::from_fn(|_| AtomicU32::new(0)),
+            strikes: AtomicU32::new(0),
+            strike_beat: AtomicU32::new(0),
+            strike_ms: Param::new(0.0),
         }
     }
 }
@@ -114,6 +129,7 @@ impl LoopState {
             beat: self.beat.load(Relaxed),
             beat_phase: self.beat_phase.get(),
             bpm: self.bpm.get(),
+            click_bpm: self.click_bpm.get(),
             beats_per_bar: self.beats_per_bar.load(Relaxed),
             metronome: self.metronome.load(Relaxed),
             slot_bars: std::array::from_fn(|i| self.slot_bars[i].load(Relaxed)),
@@ -124,6 +140,9 @@ impl LoopState {
             redo: slot(&self.redo),
             layering: self.layering.load(Relaxed),
             slot_layers: std::array::from_fn(|i| self.slot_layers[i].load(Relaxed)),
+            strikes: self.strikes.load(Relaxed),
+            strike_beat: self.strike_beat.load(Relaxed),
+            strike_ms: self.strike_ms.get(),
         }
     }
 }
@@ -150,10 +169,11 @@ impl Looper {
         };
         st.bar.store(bar_in as u32, Relaxed);
         st.bars.store(bars as u32, Relaxed);
-        let p = self.origin.map(|o| self.clock.position(self.now.saturating_sub(o)));
+        let p = self.origin.or(self.grid).map(|o| self.click_clock().position(self.now.saturating_sub(o)));
         st.beat.store(p.map_or(0, |p| p.beat), Relaxed);
         st.beat_phase.set(p.map_or(0.0, |p| p.phase));
         st.bpm.set(self.clock.bpm);
+        st.click_bpm.set(self.click_clock().bpm);
         st.beats_per_bar.store(self.clock.beats_per_bar, Relaxed);
         st.metronome.store(self.metronome, Relaxed);
         st.frame.store(self.now, Relaxed);

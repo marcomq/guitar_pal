@@ -229,8 +229,7 @@ func slide(slider: Slider, what: String, value: float) -> void:
 
 ## Types `text` over what is in `edit`, and Enter.
 func type(edit: LineEdit, what: String, text: String, enter := true) -> void:
-	var control: Control = edit.get_parent() if edit.get_parent() is SpinBox else edit
-	if not await _reach(control, what):
+	if not await _reach(edit, what):
 		return
 	await _touch(edit, Vector2(0.3, 0.5), 0.0)
 	edit.select_all()
@@ -316,10 +315,10 @@ func _look(node: Node) -> void:
 	for child in node.get_children(true):
 		if child is PopupMenu or child is ScrollBar or child.is_queued_for_deletion():
 			continue
-		if child is BaseButton or child is Slider or child is SpinBox or child is LineEdit:
+		if child is BaseButton or child is Slider or child is LineEdit:
 			var id := id_of(child)
 			_controls[id] = _controls.get(id, false)
-		if not child is SpinBox and not child is LineEdit:
+		if not child is LineEdit:
 			_look(child)
 
 
@@ -346,7 +345,7 @@ func id_of(c: Control) -> String:
 	if name == "":
 		name = list
 	if name == "":
-		name = c.prefix if c is SpinBox else c.get("text")
+		name = c.get("text")
 		name = name.rstrip(" ▸▾")
 		for digit in "0123456789":
 			name = name.replace(digit, "#")

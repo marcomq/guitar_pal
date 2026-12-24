@@ -62,7 +62,12 @@ pub enum LoopStatus {
         bpm: f32,
         beats_per_bar: u32,
     },
-    /// `why`: empty, busy, tempo, slot or speaker.
+    /// All parts are being brought to another tempo; `Retimed` or `Refused` follows.
+    Retiming,
+    Retimed {
+        bpm: f32,
+    },
+    /// `why`: empty, busy, tempo, slot, speaker or range (of `Command::Retime`).
     Refused {
         slot: Option<usize>,
         why: String,
@@ -118,6 +123,7 @@ impl From<LoopEvent> for LoopStatus {
             LoopEvent::Restored { slot, bars } => Self::Restored { slot, bars },
             LoopEvent::Layers { slot, layers } => Self::Layers { slot, layers },
             LoopEvent::Tempo { bpm, beats_per_bar } => Self::Tempo { bpm, beats_per_bar },
+            LoopEvent::Retimed { bpm } => Self::Retimed { bpm },
             LoopEvent::Refused { slot, why } => {
                 let why = match why {
                     Refusal::Empty => "empty",

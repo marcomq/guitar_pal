@@ -35,7 +35,6 @@ mod platform;
 pub mod song;
 mod take;
 
-pub use audio::MicSource;
 pub use control::Command;
 pub use engine::{Guitar, Info};
 pub use export::Export;

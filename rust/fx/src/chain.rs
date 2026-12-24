@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use crate::delay::Echo;
 use crate::filter::Biquad;
-use crate::params::{Params, Smoothed, db_to_gain};
+use crate::params::{Params, SILENT_BELOW_DB, Smoothed, db_to_gain};
 use crate::reverb::{Reverb, Settings};
 
 const BLOCK: usize = 32;
@@ -25,6 +25,10 @@ const LOW_HZ: f32 = 200.0;
 const HIGH_HZ: f32 = 3000.0;
 const LIMIT: f32 = 0.89;
 const LIMITER_RELEASE_MS: f32 = 150.0;
+/// The limiter hears this much ahead, which delays everything as long.
+const LIMITER_AHEAD_MS: f32 = 1.0;
+/// Longer than a cycle of the low E: a gain that moves within the cycle distorts it.
+const LIMITER_HOLD_MS: f32 = 30.0;
 
 /// One tone control: a shelf for each side, its gain gliding from block to block.
 struct Shelf {
@@ -68,8 +72,7 @@ pub struct Chain {
     output_gain: Smoothed,
     echo_mix: Smoothed,
     reverb_mix: Smoothed,
-    limiter_gain: f32,
-    limiter_release: f32,
+    limiter: Limiter,
 }
 
 impl Chain {
@@ -86,13 +89,17 @@ impl Chain {
             output_gain: ms(20.0),
             echo_mix: ms(30.0),
             reverb_mix: ms(30.0),
-            limiter_gain: 1.0,
-            limiter_release: 1.0 - (-1000.0 / (LIMITER_RELEASE_MS * sample_rate)).exp(),
+            limiter: Limiter::new(sample_rate),
         }
     }
 
     pub fn params(&self) -> &Arc<Params> {
         &self.params
+    }
+
+    /// How many frames later than it goes in the signal comes out of `back`.
+    pub fn delay(&self) -> usize {
+        self.limiter.ahead.len()
     }
 
     /// `input` mono, `left` and `right` as long as it: `front` then `back`.
@@ -133,7 +140,8 @@ impl Chain {
         self.low.set(p.low_db.get());
         self.high.set(p.high_db.get());
         let effects = if p.effects.get() > 0.5 { 1.0 } else { 0.0 };
-        let output_gain = db_to_gain(p.output_gain_db.get());
+        let volume = p.output_gain_db.get();
+        let output_gain = if volume < SILENT_BELOW_DB { 0.0 } else { db_to_gain(volume) };
         let (echo_mix, echo_ms, feedback) = (p.echo_mix.get() * effects, p.echo_ms.get(), p.echo_feedback.get());
         let reverb_mix = p.reverb_mix.get().clamp(0.0, 1.0) * effects;
 
@@ -146,16 +154,53 @@ impl Chain {
             let (dry, wet) = (m.cos(), m.sin());
             let gain = self.output_gain.next(output_gain);
             let (ol, or) = self.high.process(self.low.process((sl * dry + wl * wet, sr * dry + wr * wet)));
-            (*l, *r) = self.limit(ol * gain, or * gain);
+            (*l, *r) = self.limiter.process(ol * gain, or * gain);
+        }
+    }
+}
+
+/// Stereo-linked peak limiter: the gain is down before a peak arrives and stays there for a while, a hard clip
+/// behind it.
+struct Limiter {
+    gain: f32,
+    release: f32,
+    hold: usize,
+    held: usize,
+    /// The last few frames, each with the gain of its moment; `sum` of these gains, whose mean is what applies.
+    ahead: Box<[(f32, f32, f32)]>,
+    at: usize,
+    sum: f64,
+}
+
+impl Limiter {
+    fn new(sample_rate: f32) -> Self {
+        let frames = |ms: f32| (ms * sample_rate / 1000.0) as usize;
+        let ahead = vec![(0.0, 0.0, 1.0); frames(LIMITER_AHEAD_MS).max(1)].into_boxed_slice();
+        Self {
+            gain: 1.0,
+            release: 1.0 - (-1000.0 / (LIMITER_RELEASE_MS * sample_rate)).exp(),
+            hold: frames(LIMITER_HOLD_MS),
+            held: 0,
+            sum: ahead.len() as f64,
+            ahead,
+            at: 0,
         }
     }
 
-    /// Stereo-linked peak limiter: instant attack, smooth release, a hard clip behind it.
-    fn limit(&mut self, l: f32, r: f32) -> (f32, f32) {
+    fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
         let peak = l.abs().max(r.abs());
-        let released = self.limiter_gain + (1.0 - self.limiter_gain) * self.limiter_release;
-        let g = if peak > LIMIT { released.min(LIMIT / peak) } else { released };
-        self.limiter_gain = g;
+        let needed = if peak > LIMIT { LIMIT / peak } else { 1.0 };
+        if needed <= self.gain {
+            (self.gain, self.held) = (needed, self.hold);
+        } else if self.held > 0 {
+            self.held -= 1;
+        } else {
+            self.gain += (1.0 - self.gain) * self.release;
+        }
+        let (l, r, old) = std::mem::replace(&mut self.ahead[self.at], (l, r, self.gain));
+        self.at = (self.at + 1) % self.ahead.len();
+        self.sum += (self.gain - old) as f64;
+        let g = (self.sum / self.ahead.len() as f64) as f32;
         ((l * g).clamp(-1.0, 1.0), (r * g).clamp(-1.0, 1.0))
     }
 }

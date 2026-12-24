@@ -1,6 +1,6 @@
 //! Duplex audio: the input callback downmixes the microphone into a lock-free ring (and a copy into the
-//! listening tap); the output callback takes it from there, runs `fx::Chain` and plays the result (and a mono
-//! copy into the display tap), and the looper on top when there is one. The ring
+//! listening tap); the output callback takes it from there (`mic.rs`), runs `fx::Chain` and plays the result (and
+//! a mono copy into the display tap), and the looper on top when there is one. The ring
 //! holds only a few bursts, so the delay from microphone to loudspeaker stays at a few milliseconds plus what
 //! the devices add.
 //!
@@ -14,40 +14,43 @@ use cpal::{BufferSize, Stream, StreamConfig};
 use fx::Params;
 use fx::looper::LoopState;
 
-use super::devices::{self, MicSource};
+use super::devices;
 use super::memory::Emulated;
+use super::mic::{Breaks, MicBuffer};
 use super::process::{MAX_FRAMES, Process};
+use super::unwrap::Unwrap;
 use crate::backing::BackingAudio;
 use crate::latency::LatencyAudio;
 use crate::looper::LoopAudio;
 use crate::{Error, Result};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct AudioOptions {
     pub sample_rate: u32,
     /// Device callback size in frames; `None` lets the platform choose (AAudio: one burst).
     pub buffer_frames: Option<u32>,
-    /// Android: the preferred microphone, used when it is connected.
-    pub mic_source: MicSource,
+    /// The preferred microphone, one of `mic_sources`, used when it is connected.
+    pub mic_source: String,
     /// No devices: the microphone comes from the memory topic `audio::IN`, the output goes to `audio::OUT`.
     pub emulated: bool,
 }
 
 impl Default for AudioOptions {
     fn default() -> Self {
-        Self { sample_rate: 48_000, buffer_frames: None, mic_source: MicSource::default(), emulated: false }
+        Self { sample_rate: 48_000, buffer_frames: None, mic_source: devices::BUILTIN.into(), emulated: false }
     }
 }
 
 /// What the callbacks measure, for the UI.
 #[derive(Default)]
 pub struct Stats {
-    /// Largest output and input callback, in frames.
+    /// Largest input callback, in frames.
     pub input_burst: AtomicUsize,
     /// Set once a stream can't go on: the device is gone or the stream must be rebuilt.
     pub failed: AtomicBool,
     /// Microphone samples at full scale or above, since the start: the input clips before the app.
     pub input_clipped: AtomicUsize,
+    pub mic_breaks: Breaks,
 }
 
 /// A microphone sample this loud counts as clipped.
@@ -62,7 +65,7 @@ pub struct Audio {
     _backend: Backend,
     pub sample_rate: u32,
     pub mic_name: String,
-    pub mic_source: MicSource,
+    pub mic_source: String,
     pub bluetooth: bool,
     /// What the sound comes out of, by name.
     pub output: String,
@@ -126,24 +129,28 @@ impl Audio {
         let opts = AudioOptions { sample_rate: rate, ..opts };
         let stats = Arc::new(Stats::default());
 
-        let in_dev =
-            devices::input_device(&host, opts.mic_source, rate).ok_or_else(|| Error::Audio("no microphone".into()))?;
+        let (in_dev, mic_source) =
+            devices::input_device(&host, &opts.mic_source, rate).ok_or_else(|| Error::Audio("no microphone".into()))?;
         let in_ch = in_dev.default_input_config().map(|c| c.channels()).unwrap_or(1).clamp(1, 2) as usize;
-        let (mut mic_tx, mut mic_rx) = rtrb::RingBuffer::<f32>::new(MAX_FRAMES * 2);
-        let mic_fed = Arc::new(AtomicBool::new(false));
-        let (fed, in_stats) = (mic_fed.clone(), stats.clone());
+        let (mut mic_tx, mic_rx) = rtrb::RingBuffer::<f32>::new(MAX_FRAMES * 4);
+        let in_stats = stats.clone();
+        let mut unwrap = [Unwrap::default(); 2];
         let input = in_dev
             .build_input_stream(
                 config(&opts, in_ch as u16),
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
                     in_stats.input_burst.fetch_max(data.len() / in_ch, Ordering::Relaxed);
-                    fed.store(true, Ordering::Relaxed);
                     let clipped = data.iter().filter(|s| s.abs() >= CLIPPED).count();
                     if clipped > 0 {
                         in_stats.input_clipped.fetch_add(clipped, Ordering::Relaxed);
                     }
                     for frame in data.chunks(in_ch) {
-                        let mono = frame.iter().sum::<f32>() / in_ch as f32;
+                        // Only the phone's microphone path overflows; elsewhere a large step is just a loud sound.
+                        let fix = |(&s, u): (&f32, &mut Unwrap)| {
+                            if cfg!(target_os = "android") { u.next(s, rate as f32) } else { s }
+                        };
+                        let sum: f32 = frame.iter().zip(&mut unwrap).map(fix).sum();
+                        let mono = sum / in_ch as f32;
                         let _ = mic_tx.push(mono);
                         let _ = listen.push(mono);
                     }
@@ -153,45 +160,23 @@ impl Audio {
             )
             .map_err(|e| Error::Audio(format!("microphone: {e}")))?;
         input.play().map_err(|e| Error::Audio(format!("microphone: {e}")))?;
-        let desc = in_dev.description().ok();
-        let mic_source = desc.as_ref().and_then(devices::mic_source_of).unwrap_or(MicSource::Builtin);
-        let mic_name = desc.map_or_else(|| "?".into(), |d| d.name().to_string());
+        let mic_name = in_dev.description().map_or_else(|_| "?".into(), |d| d.name().to_string());
 
         let out_ch = 2usize;
         let mut process = Process::new(rate, params, display, looper, backing, latency);
         let loop_state = process.loop_state();
         let mut mic = vec![0.0f32; MAX_FRAMES];
-        let mut mic_last = 0.0f32;
-        let (mut out_max, mut out_run) = (0usize, 0usize);
+        let mut mic_buffer = MicBuffer::new(mic_rx, rate as f32);
         let out_stats = stats.clone();
         let output = out_dev
             .build_output_stream(
                 config(&opts, out_ch as u16),
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    let frames = data.len() / out_ch;
-                    // Keep the delay bounded: drop what piled up beyond three of the largest bursts of either
-                    // stream. An output burst is what it takes between two mic callbacks: one large callback
-                    // or several small ones back to back.
-                    if mic_fed.swap(false, Ordering::Relaxed) {
-                        out_run = 0;
-                    }
-                    out_run += frames;
-                    out_max = out_max.max(out_run);
-                    let keep = out_max.max(out_stats.input_burst.load(Ordering::Relaxed)) * 3;
-                    for _ in 0..mic_rx.slots().saturating_sub(keep) {
-                        let _ = mic_rx.pop();
-                    }
-                    // Short of a whole callback: hold the mic once so a backlog builds up, instead of a gap at the
-                    // end of every callback.
-                    let starved = mic_rx.slots() < frames;
+                    let input_block = out_stats.input_burst.load(Ordering::Relaxed);
+                    mic_buffer.begin(data.len() / out_ch, input_block, &out_stats.mic_breaks);
                     for chunk in data.chunks_mut(MAX_FRAMES * out_ch) {
                         let n = chunk.len() / out_ch;
-                        for s in &mut mic[..n] {
-                            // A gap fades out instead of dropping to zero, which would click.
-                            let fade = mic_last * 0.995;
-                            *s = if starved { fade } else { mic_rx.pop().unwrap_or(fade) };
-                            mic_last = *s;
-                        }
+                        mic_buffer.fill(&mut mic[..n]);
                         process.run(&mic[..n]);
                         for (i, frame) in chunk.chunks_mut(out_ch).enumerate() {
                             frame[0] = process.left[i];

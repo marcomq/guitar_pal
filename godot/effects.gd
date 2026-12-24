@@ -2,7 +2,7 @@ extends VBoxContainer
 ## The effect faders, and the switch that turns hall and echo off.
 
 const Ui = preload("res://ui.gd")
-## Groups of [knob, label, unit]; unit "" shows 0..10.
+## Groups of [knob, label, unit]; unit "" shows 0..10, "volume" dB with "Off" at the bottom.
 const GROUPS := [
 	["HALL", [
 		["reverb_mix", "Mix", ""],
@@ -17,9 +17,9 @@ const GROUPS := [
 		["echo_feedback", "Repeat", ""],
 	]],
 	["OUTPUT", [
-		["output_gain_db", "Volume", "dB"],
 		["low_db", "Low", "dB"],
 		["high_db", "High", "dB"],
+		["output_gain_db", "Volume", "volume"],
 	]],
 ]
 var _guitar: Node
@@ -35,11 +35,14 @@ signal changed
 func setup(guitar: Node, knobs: Dictionary) -> void:
 	_guitar = guitar
 	on_switch = CheckButton.new()
-	on_switch.text = "On"
 	on_switch.button_pressed = knobs.get("effects", 1.0) > 0.5
+	on_switch.text = "On" if on_switch.button_pressed else "Off"
 	on_switch.toggled.connect(func(on: bool) -> void:
+		on_switch.text = "On" if on else "Off"
 		_guitar.set_knob("effects", float(on))
 		changed.emit())
+	# A finger that misses a fader must not scroll the page.
+	mouse_filter = Control.MOUSE_FILTER_STOP
 	add_theme_constant_override("separation", 18)
 	_group(self, GROUPS[0], knobs).size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var lower := Ui.row(self, 20)
@@ -92,7 +95,7 @@ func _fader(knob: String, text: String, unit: String, knobs: Dictionary) -> Cont
 	var slider := VSlider.new()
 	slider.min_value = r[0]
 	slider.max_value = r[1]
-	slider.step = (r[1] - r[0]) / 200.0
+	slider.step = 1.0 if unit == "volume" else (r[1] - r[0]) / 200.0
 	slider.value = knobs.get(knob, r[2])
 	slider.custom_minimum_size = Vector2(80, 230)
 	slider.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
@@ -124,6 +127,8 @@ func _fmt(v: float, unit: String, r: PackedFloat32Array) -> String:
 			return "%.1f" % v
 		"dB":
 			return "%+d" % roundi(v)
+		"volume":
+			return "Off" if v <= r[0] else "%+d" % roundi(v)
 	return "%.1f" % (10.0 * (v - r[0]) / (r[1] - r[0]))
 
 

@@ -153,8 +153,9 @@ fn run_in(l: &mut Looper, c: &mut Collect, frames: usize, block: usize, input: i
         let mut left: Vec<f32> = (0..n).map(|i| input(l.now + i as u64)).collect();
         let mut right = left.clone();
         c.now = l.now;
-        l.process(&mut left, &mut right, c);
-        out.extend(left);
+        let mut clicks = vec![0.0; n];
+        l.process(&mut left, &mut right, &mut clicks, c);
+        out.extend(left.iter().zip(&clicks).map(|(l, c)| l + c));
         done += n;
     }
     c.now = l.now;
@@ -328,7 +329,7 @@ fn over_the_loudspeaker_nothing_records_while_a_loop_plays() {
 }
 
 #[test]
-fn tempo_is_locked_while_loops_exist() {
+fn the_loops_keep_their_tempo_and_the_metronome_can_leave_it_until_one_plays() {
     let (mut l, mut c) = looper();
     record(&mut l, &mut c, 0, 2, |_| 0.5);
     l.command(LoopCommand::Reset, &mut c);
@@ -337,6 +338,16 @@ fn tempo_is_locked_while_loops_exist() {
     record(&mut l, &mut c, 0, 1, |_| 0.5);
     l.command(LoopCommand::Stop, &mut c);
     run(&mut l, &mut c, 2 * BAR, |_| 0.0);
+    let tempi = |l: &Looper| (l.state().snapshot().bpm, l.state().snapshot().click_bpm);
+    l.command(LoopCommand::Metronome(true), &mut c);
+    l.command(LoopCommand::Tempo { bpm: 60.0, beats_per_bar: 4 }, &mut c);
+    let out = run(&mut l, &mut c, 3 * RATE as usize, |_| 0.0);
+    assert_eq!(tempi(&l), (90.0, 60.0));
+    let at = clicks(&out);
+    assert!(at.windows(2).all(|w| w[1] - w[0] == RATE as usize) && at.len() >= 2, "{at:?}");
+    l.command(LoopCommand::Play { slot: 0, switch: Switch::NextBar }, &mut c);
+    run(&mut l, &mut c, 100, |_| 0.0);
+    assert_eq!(tempi(&l), (90.0, 90.0));
     l.command(LoopCommand::Tempo { bpm: 100.0, beats_per_bar: 4 }, &mut c);
     assert_eq!(c.events.last().unwrap().1, LoopEvent::Refused { slot: None, why: Refusal::Tempo });
 }
@@ -778,6 +789,32 @@ fn a_layer_ends_with_its_loop_and_without_headphones() {
     }
 }
 
+/// What was played up to Stop arrives `offset` late: until then the layer needs its loop.
+#[test]
+fn a_part_is_not_recorded_over_while_its_layer_still_comes_in() {
+    let (mut l, mut c) = silent_bar();
+    l.set_offset_ms(300.0);
+    layer(&mut l, &mut c, 0);
+    run_in(&mut l, &mut c, 4000, 64, |_| 0.5);
+    l.command(LoopCommand::Stop, &mut c);
+    run_in(&mut l, &mut c, 128, 64, |_| 0.5);
+    l.command(LoopCommand::Record { slot: 0, buffer: buffer() }, &mut c);
+    assert_eq!(events(&c).last(), Some(&LoopEvent::Refused { slot: Some(0), why: Refusal::Busy }));
+    run_in(&mut l, &mut c, 4000, 64, |_| 0.5);
+    assert_eq!(events(&c).last(), Some(&LoopEvent::Layers { slot: 0, layers: 1 }));
+    l.command(LoopCommand::Record { slot: 0, buffer: buffer() }, &mut c);
+    assert_eq!(events(&c).last(), Some(&LoopEvent::CountIn { slot: 0 }));
+}
+
+#[test]
+fn an_export_of_30_minutes_with_all_layers_takes_no_longer_with_large_callbacks() {
+    for block in [48, 240, 480, 512, 1024, 4096] {
+        let calls = (30 * 60 * 48_000_u64).div_ceil(transfer::export_frames(48_000.0, LAYERS, block));
+        let seconds = calls as f32 * block as f32 / 48_000.0;
+        assert!(seconds < 60.0, "callbacks of {block} frames: {seconds} s");
+    }
+}
+
 #[test]
 fn a_layer_is_refused_where_it_could_not_work() {
     let (mut l, mut c) = silent_bar();
@@ -836,4 +873,224 @@ fn a_part_with_layers_is_not_cut_anew() {
     run_in(&mut l, &mut c, 64, 64, |_| 0.0);
     let st = l.state().snapshot();
     assert_eq!((st.slot_bars[0], st.redo), (1, None), "the layer taken off was for the longer loop");
+}
+
+/// The frames at which a click begins in `out`, after at least 1000 frames of silence.
+fn clicks(out: &[f32]) -> Vec<usize> {
+    let loud = |i: &usize| out[*i] != 0.0 && out[i.saturating_sub(1000)..*i].iter().all(|&v| v == 0.0);
+    // The first frame of a click is a sine at 0.
+    (0..out.len()).filter(loud).map(|i| i - 1).collect()
+}
+
+#[test]
+fn the_metronome_clicks_without_a_loop_and_follows_the_tempo() {
+    let (mut l, mut c) = looper();
+    let beat = BAR / 4;
+    l.command(LoopCommand::Metronome(true), &mut c);
+    let out = run_in(&mut l, &mut c, BAR + beat / 2, 256, |_| 0.0);
+    assert_eq!(clicks(&out), [0, beat, 2 * beat, 3 * beat, BAR]);
+    let st = l.state().snapshot();
+    assert_eq!((st.running, st.beat, st.beat_phase), (false, 0, 0.5));
+
+    // Half the tempo in the middle of a beat: the other half of it lasts twice as long.
+    l.command(LoopCommand::Tempo { bpm: 60.0, beats_per_bar: 4 }, &mut c);
+    let out = run_in(&mut l, &mut c, 4 * beat, 256, |_| 0.0);
+    assert_eq!(clicks(&out), [beat, 3 * beat]);
+    l.command(LoopCommand::Tempo { bpm: 60.0, beats_per_bar: 4 }, &mut c);
+    let out = run_in(&mut l, &mut c, 2 * beat, 256, |_| 0.0);
+    assert_eq!(clicks(&out), [beat], "the same tempo again changes nothing");
+
+    l.command(LoopCommand::Metronome(false), &mut c);
+    assert!(run_in(&mut l, &mut c, BAR, 256, |_| 0.0).iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn the_metronome_goes_on_in_time_after_a_loop_stops() {
+    let (mut l, mut c) = looper();
+    l.command(LoopCommand::Load { slot: 0, audio: vec![0.0; 2 * (BAR + 40)].into(), bars: 1 }, &mut c);
+    l.command(LoopCommand::Metronome(true), &mut c);
+    l.command(LoopCommand::Play { slot: 0, switch: Switch::NextBar }, &mut c);
+    run_in(&mut l, &mut c, BAR + 1000, 256, |_| 0.0);
+    l.command(LoopCommand::Stop, &mut c);
+    let out = run_in(&mut l, &mut c, BAR, 256, |_| 0.0);
+    let beat = BAR / 4;
+    assert_eq!(clicks(&out), [beat - 1000, 2 * beat - 1000, 3 * beat - 1000, BAR - 1000]);
+}
+
+#[test]
+fn over_a_loudspeaker_the_metronome_is_silent_for_a_take_but_keeps_counting() {
+    let (mut l, mut c) = looper();
+    l.command(LoopCommand::Metronome(true), &mut c);
+    for (headphones, heard) in [(Some(true), true), (Some(false), false), (None, false)] {
+        l.set_headphones(headphones);
+        l.command(LoopCommand::Listening(true), &mut c);
+        run_in(&mut l, &mut c, 1000, 256, |_| 0.0);
+        let out = run_in(&mut l, &mut c, BAR, 256, |_| 0.0);
+        assert_eq!(!clicks(&out).is_empty(), heard, "{headphones:?}");
+        l.command(LoopCommand::Listening(false), &mut c);
+        let out = run_in(&mut l, &mut c, BAR, 256, |_| 0.0);
+        assert_eq!(clicks(&out).len(), 4, "afterwards, {headphones:?}");
+        run_in(&mut l, &mut c, BAR - 1000, 256, |_| 0.0);
+    }
+
+    // The count-in is heard, the take that follows it is not clicked over.
+    l.command(LoopCommand::Record { slot: 0, buffer: buffer() }, &mut c);
+    let out = run_in(&mut l, &mut c, 3 * BAR, 256, |_| 0.0);
+    let at = clicks(&out);
+    assert!(at.len() == 4 && at.iter().all(|&i| i < BAR), "{at:?}");
+}
+
+/// At every tempo each click lies within a sample of its beat, a hundred beats on too: no drift.
+#[test]
+fn the_metronome_keeps_its_speed_for_a_hundred_beats() {
+    for bpm in [40.0, 97.0, 120.0, 133.0, 240.0] {
+        for block in [96, 441] {
+            let (mut l, mut c) = looper();
+            l.command(LoopCommand::Tempo { bpm, beats_per_bar: 4 }, &mut c);
+            l.command(LoopCommand::Metronome(true), &mut c);
+            let beat = 60.0 * RATE as f64 / bpm as f64;
+            let out = run_in(&mut l, &mut c, (100.5 * beat) as usize, block, |_| 0.0);
+            let at = clicks(&out);
+            let off = at.iter().enumerate().map(|(k, &i)| (i as f64 - at[0] as f64 - k as f64 * beat).abs());
+            // A bar is a whole number of samples: half a sample at most, on 25 bars.
+            let worst = off.fold(0.0, f64::max);
+            assert!(at.len() == 101 && worst <= 14.0, "{bpm} BPM, block {block}: {} clicks, {worst} off", at.len());
+        }
+    }
+}
+
+fn retime(l: &Looper, bpm: f32, levels: [Option<f32>; SLOTS]) -> LoopCommand {
+    let (state, bar) = (l.state(), BarClock::new(RATE, bpm, 4).samples_per_bar() as usize);
+    let bars = state.snapshot().slot_bars;
+    LoopCommand::Retime {
+        bpm,
+        audio: std::array::from_fn(|s| levels[s].map(|v| vec![v; 2 * (bars[s] as usize * bar + 40)].into())),
+        revisions: std::array::from_fn(|s| state.slot_revision[s].load(Relaxed)),
+    }
+}
+
+/// Two silent parts of 2 and 1 bars at 120 BPM.
+fn two_parts() -> (Looper, Collect) {
+    let (mut l, mut c) = looper();
+    l.command(place(0, 2, BAR, 0.0, 120.0, 0, false), &mut c);
+    l.command(LoopCommand::Stop, &mut c);
+    l.command(LoopCommand::Load { slot: 1, audio: vec![0.0; 2 * (BAR + 40)].into(), bars: 1 }, &mut c);
+    run(&mut l, &mut c, BAR, |_| 0.0);
+    c.events.clear();
+    (l, c)
+}
+
+const BOTH: [Option<f32>; SLOTS] = {
+    let mut both = [None; SLOTS];
+    (both[0], both[1]) = (Some(0.0), Some(0.0));
+    both
+};
+
+#[test]
+fn all_parts_take_another_tempo_and_the_click_and_the_loop_follow() {
+    let (mut l, mut c) = two_parts();
+    let freed = c.freed;
+    let cmd = retime(&l, 150.0, BOTH);
+    l.command(cmd, &mut c);
+    assert_eq!(events(&c), [LoopEvent::Retimed { bpm: 150.0 }]);
+    assert_eq!(c.freed, freed + 2, "the old loops go back");
+    run(&mut l, &mut c, 1, |_| 0.0);
+    let st = l.state().snapshot();
+    assert_eq!((st.bpm, st.click_bpm, st.slot_bars[0], st.slot_bars[1]), (150.0, 150.0, 2, 1));
+
+    l.command(LoopCommand::Metronome(true), &mut c);
+    l.command(LoopCommand::Play { slot: 0, switch: Switch::NextBar }, &mut c);
+    let beat = BAR / 5; // 0.4 s of a bar of 2 s
+    let out = run_in(&mut l, &mut c, 16 * beat + 100, 256, |_| 0.0);
+    assert_eq!(clicks(&out), (0..=16).map(|k| k * beat).collect::<Vec<_>>());
+}
+
+#[test]
+fn another_tempo_is_refused_whole_while_a_part_plays_or_when_one_changed() {
+    let (mut l, mut c) = two_parts();
+    let busy = LoopEvent::Refused { slot: None, why: Refusal::Busy };
+    let stale = retime(&l, 150.0, BOTH);
+    l.command(LoopCommand::Load { slot: 1, audio: vec![0.0; 2 * (BAR + 40)].into(), bars: 1 }, &mut c);
+    let freed = c.freed;
+    l.command(stale, &mut c);
+    assert_eq!((events(&c).last(), c.freed), (Some(&busy), freed + 2), "a part was replaced meanwhile");
+
+    let one_missing = std::array::from_fn(|s| BOTH[s].filter(|_| s == 0));
+    let cmd = retime(&l, 150.0, one_missing);
+    l.command(cmd, &mut c);
+    assert_eq!(events(&c).last(), Some(&busy), "a part would be left behind");
+
+    l.command(LoopCommand::Play { slot: 0, switch: Switch::NextBar }, &mut c);
+    run(&mut l, &mut c, 10, |_| 0.0);
+    let cmd = retime(&l, 150.0, BOTH);
+    l.command(cmd, &mut c);
+    assert_eq!(events(&c).last(), Some(&busy), "a part plays");
+    assert_eq!(l.state().snapshot().bpm, 120.0);
+}
+
+/// The microphone's delay: the quiet last bar is only known once the shorter loop already plays.
+#[test]
+fn a_part_that_waits_for_the_loop_end_comes_at_the_end_of_the_shortened_loop() {
+    let (mut l, mut c) = looper();
+    l.set_offset_ms(100.0);
+    l.command(LoopCommand::Record { slot: 0, buffer: buffer() }, &mut c);
+    let playing = |f: u64| if f < (2 * BAR) as u64 { 0.5 } else { 0.0 };
+    run_in(&mut l, &mut c, 3 * BAR - 100, 64, playing);
+    l.command(LoopCommand::FinishTake { slot: 0 }, &mut c);
+    run_in(&mut l, &mut c, 164, 64, playing);
+    l.command(LoopCommand::Load { slot: 1, audio: vec![0.1; 2 * (BAR + 40)].into(), bars: 1 }, &mut c);
+    assert_eq!(l.slots[0].len, 2 * BAR as u64, "not known yet");
+    l.command(LoopCommand::Play { slot: 1, switch: Switch::LoopEnd }, &mut c);
+    run_in(&mut l, &mut c, 2_000, 64, playing);
+    let start = l.voice.unwrap().start;
+    assert_eq!(l.slots[0].len, BAR as u64);
+    run_in(&mut l, &mut c, BAR + BAR / 2, 64, playing);
+    let voice = l.voice.unwrap();
+    assert_eq!((voice.slot, voice.start), (1, start + BAR as u64));
+}
+
+#[test]
+fn a_new_ring_waits_while_the_app_listens() {
+    let (mut l, mut c) = looper();
+    let old = l.ring_frames();
+    l.command(LoopCommand::Listening(true), &mut c);
+    l.command(LoopCommand::Ring { buffer: ring_buffer(RATE, 60.0) }, &mut c);
+    run(&mut l, &mut c, 10, ramp);
+    assert_eq!(l.ring_frames(), old, "what was played is still wanted");
+    l.command(LoopCommand::Listening(false), &mut c);
+    run(&mut l, &mut c, 1, ramp);
+    assert_ne!(l.ring_frames(), old);
+}
+
+#[test]
+fn a_new_tempo_right_on_a_beat_does_not_swallow_its_click() {
+    let (mut l, mut c) = looper();
+    let beat = BAR / 4;
+    l.command(LoopCommand::Metronome(true), &mut c);
+    run_in(&mut l, &mut c, BAR + beat, 100, |_| 0.0);
+    l.command(LoopCommand::Tempo { bpm: 60.0, beats_per_bar: 4 }, &mut c);
+    let out = run_in(&mut l, &mut c, 4 * beat + 100, 100, |_| 0.0);
+    // `clicks` wants silence before a click, so the first one is looked at by itself.
+    assert!(out[..100].iter().any(|&v| v != 0.0), "the beat it changed on");
+    assert_eq!(clicks(&out[1000..]), [2 * beat - 1000, 4 * beat - 1000]);
+}
+
+/// Stopped over a delayed microphone, the layer still gets what was played until then.
+#[test]
+fn another_tempo_is_refused_while_the_last_of_a_layer_arrives() {
+    let (mut l, mut c) = silent_bar();
+    l.set_offset_ms(100.0);
+    layer(&mut l, &mut c, 0);
+    run_in(&mut l, &mut c, BAR / 2, 64, |_| 0.1);
+    l.command(LoopCommand::Stop, &mut c);
+    run_in(&mut l, &mut c, 400, 64, |_| 0.1);
+    assert!(l.layering.is_some() && l.fading.is_none(), "only the layer is still under way");
+    let parts = std::array::from_fn(|s| BOTH[s].filter(|_| s == 0));
+    let cmd = retime(&l, 150.0, parts);
+    l.command(cmd, &mut c);
+    assert_eq!(events(&c).last(), Some(&LoopEvent::Refused { slot: None, why: Refusal::Busy }));
+    run_in(&mut l, &mut c, 2_000, 64, |_| 0.0);
+    let cmd = retime(&l, 150.0, parts);
+    l.command(cmd, &mut c);
+    assert_eq!(events(&c).last(), Some(&LoopEvent::Retimed { bpm: 150.0 }));
 }

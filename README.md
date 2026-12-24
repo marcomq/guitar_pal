@@ -92,7 +92,8 @@ After a strum, notes wait 64 ms and chords 256 ms, until their frame holds only 
 ## Looper
 
 Up to eight named parts share a bar grid. The first automatic recording establishes the tempo.
-For manual timing choose a fixed tempo and meter in settings. The tempo stays fixed while parts exist.
+For manual timing choose a fixed tempo and meter in settings. A new part always takes the tempo of the parts there are;
+to play them all faster or slower, see [the metronome](#tuner-and-metronome).
 **Done** automatically cuts the take and starts playback. Use **Trim…** to adjust the first and last
 bar of the latest take. **Apply and play** auditions the new range, and the suggested cut can be restored.
 **Undo** takes back the last deleted part, retake or trim, one step; pressing it again after a retake or
@@ -117,19 +118,38 @@ Layers need headphones: over the loudspeaker the microphone would record the loo
 whether headphones are connected, so there it is up to you. The first **+ Layer** asks to measure the headphone
 delay if it isn't known; without it, layers from Bluetooth headphones come late.
 
-### Headphone delay
+### Sound delay
 
-Headphones play late; Bluetooth ones by a few hundred ms. **Measure the headphone delay** plays five short tones
-while you hold one earphone to the microphone, and finds how late they arrive (up to 1 s). The app asks for it
-when headphones without a value are connected, and keeps the value for each pair of headphones and microphone;
+Headphones play late; Bluetooth ones by a few hundred ms. **Measure the sound delay** plays five short tones
+while you hold one earphone to the microphone (over the loudspeaker: just keep quiet), and finds how late they arrive (up to 1 s). The app asks for it
+when headphones without a value are connected, and for the loudspeaker while the metronome is on, and keeps the value for each pair of output and microphone;
 **Measure …** in the settings does it again. Tones not heard clearly give no value. Layers and what is recorded
 after a count-in are moved by it.
 
+### Tuner and metronome
+
+**Tuner** finds the string you play (standard tuning, E A D G B E) and shows how many cents it is off; green is
+within 5 cents.
+
+**Metronome** clicks at the tempo set with − and +, or with **Tap**, and shows the beats as dots. The first part
+recorded with it takes its tempo; after that it
+starts at the tempo of the parts. While nothing plays you can still set it to practise; as soon as a part plays or is
+recorded, it goes back to theirs. **Play the parts at … BPM** takes all parts along to the tempo set, at the same
+pitch, from half to double the tempo they were recorded at; layers become part of their loop, and Undo starts anew. As
+long as the app stays open, going back brings the original recording back. Over the loudspeaker the click is silent while
+the microphone records, so it is never in the recording, and the dots go on. With headphones it stays audible.
+The effects and the volume leave the click as it is.
+
+Play along, and each beat's dot shows whether you are in time: green within 20 ms, yellow-green a little late,
+yellow late (over 45 ms), brown a little early, orange early. What you play between the beats is not judged. This
+needs the sound delay measured once, and over the loudspeaker it pauses while a loop plays.
+
 ### Microphone
 
-On Android, **Mic: built-in** under the title goes on to the next connected microphone (built-in, USB, headset). The
-button is there when more than one is connected. A headset's microphone is not used unless chosen; Bluetooth
-microphones are left out, as Android offers them only in call quality.
+**Microphone** in the settings (⚙) lists the connected microphones. On Android these are the built-in one, the one at
+the back of the phone, USB and headset; on a computer the system's default and every input by name. With more than
+one, **Mic: …** under the title goes on to the next. A headset's microphone is not used unless chosen. On Android,
+Bluetooth microphones are left out, as they come only in call quality.
 
 The same commands go to `fx.control` as JSON, slots by name:
 
@@ -140,12 +160,14 @@ The same commands go to `fx.control` as JSON, slots by name:
 | `redo` | none; puts the layer back |
 | `layer` | none; records over the part that plays, again: done |
 | `metronome` | `on` |
+| `tempo` | `bpm`, `beats_per_bar`; refused while there are parts |
+| `retime` | `bpm`; all parts at another tempo and the same pitch, while nothing plays |
 | `part_volume` | `slot`, `gain` (1 = as recorded) |
 | `stop_fade` | `seconds`; 0 stops at once |
 
 `loop.status` reports `count_in`, `recording`, `recorded` (`bars`), `playing`, `queued`, `stopped`,
-`cleared`, `restored` (`bars`) and `layers` (`layers`), all with `slot` (an index into the names), plus `tempo`
-and `refused` (`why`: empty, busy, tempo, slot, speaker). `Guitar::loop_state` gives the bar and the beat for every UI frame.
+`cleared`, `restored` (`bars`) and `layers` (`layers`), all with `slot` (an index into the names), plus `tempo`,
+`retiming`, `retimed` (`bpm`) and `refused` (`why`: empty, busy, tempo, range, slot, speaker). `Guitar::loop_state` gives the bar and the beat for every UI frame.
 
 ### Pedal
 

@@ -23,16 +23,14 @@ impl Looper {
         if bars == 0 {
             return refuse(sink, slot, Refusal::Slot, buffer);
         }
+        if self.taking(slot) {
+            return refuse(sink, slot, Refusal::Busy, buffer);
+        }
         if self.origin.is_none() && self.fades(slot) {
             self.fading = None;
         }
         let playing = self.voice.is_some_and(|v| v.slot == slot) || self.fades(slot);
-        let exporting = self.export.as_ref().is_some_and(|e| e.slot == slot);
-        if playing
-            || exporting
-            || self.finishing.is_some_and(|t| t.slot == slot)
-            || (self.speaker() && self.voice.is_some())
-        {
+        if playing || (self.speaker() && self.voice.is_some()) {
             return refuse(sink, slot, Refusal::Busy, buffer);
         }
         let start = if self.origin.is_none() {
@@ -106,7 +104,8 @@ impl Looper {
         let energy = &s.bar_energy[..s.recorded_bars as usize];
         let peak = energy.iter().copied().fold(0.0, f32::max);
         s.suggested_bars = energy.iter().rposition(|&e| e > peak * 0.0004).map_or(s.recorded_bars, |i| i as u32 + 1);
-        s.len = s.suggested_bars as u64 * bar;
+        let old = std::mem::replace(&mut s.len, s.suggested_bars as u64 * bar);
+        self.loop_shortened(t.slot, old);
         self.grid_take_event(t.slot, sink);
     }
 

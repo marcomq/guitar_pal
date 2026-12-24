@@ -21,9 +21,11 @@ use std::time::{Duration, Instant};
 use fx::clock::BarClock;
 use fx::looper::{DEFAULT_TAKE_S, LoopCommand, LoopSnapshot, MAX_BARS, MAX_TAKE_S, SLOTS, seam_frames};
 use fx::repeat::{self, Analysis, Choice, POST_ROLL_S, Search};
+use fx::stretch::stretch;
 use mq_bridge::Publisher;
 use serde::{Deserialize, Serialize};
 
+use crate::engine::Guitar;
 use crate::looper::{Desk, LoopAction, LoopStatus};
 
 /// A length within this many bars of a whole bar count is that bar count.
@@ -36,6 +38,14 @@ const CAPTURE_WAIT: Duration = Duration::from_secs(3);
 const CAPTURE_WAIT_PER_S: f32 = 0.05;
 /// While listening, only this much is looked at: it is copied and analysed again every `HEARING_EVERY`.
 const HEARING_S: f32 = 58.0;
+/// A take begins no sooner than this after a click over the loudspeaker, so that it is not in the take.
+const CLICK_HEARD_S: f32 = 0.15;
+/// With the metronome, repeats are looked for this close to its tempo.
+const CLICK_RANGE: f32 = 1.06;
+/// `Job::Retime` keeps originals of up to this much together: 70 MB at 48 kHz.
+const ORIGINALS_S: f32 = 180.0;
+/// The looper takes the new loops in with its next callback.
+const RETIME_WAIT: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(5);
 
 /// What the record button does; the UI keeps these (settings.cfg) and sends them on start.
@@ -91,6 +101,16 @@ pub(crate) enum Job {
         end: u32,
     },
     Settings(TakeSettings),
+    /// All parts at this tempo.
+    Retime(f32),
+}
+
+/// A loop as it was recorded, for the next `Job::Retime`: stretched only once, it sounds best.
+struct Original {
+    stereo: Box<[f32]>,
+    bpm: f32,
+    /// Of the loop made from it: with another one, the slot holds something else by now.
+    revision: u64,
 }
 
 /// The last take, kept for `Job::Choose`.
@@ -127,7 +147,14 @@ impl Taker {
         lock(&desk).set_jobs(tx);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
-        let worker = Worker { desk, status, settings: TakeSettings::default(), armed: None, kept: None };
+        let worker = Worker {
+            desk,
+            status,
+            settings: TakeSettings::default(),
+            armed: None,
+            kept: None,
+            originals: Default::default(),
+        };
         let thread =
             std::thread::Builder::new().name("guitar-take".into()).spawn(move || worker.run(rx, &stopped)).ok();
         Self { stop, thread }
@@ -153,6 +180,7 @@ struct Worker {
     settings: TakeSettings,
     armed: Option<Armed>,
     kept: Option<Kept>,
+    originals: [Option<Original>; SLOTS],
 }
 
 impl Worker {
@@ -165,6 +193,12 @@ impl Worker {
                 Ok(Job::Choose(bars)) => self.choose(bars),
                 Ok(Job::Trim { slot, start, end }) => self.trim(slot, start, end),
                 Ok(Job::Settings(s)) => self.settings = s,
+                Ok(Job::Retime(bpm)) => {
+                    if let Err(why) = self.retime(bpm) {
+                        self.say(LoopStatus::Refused { slot: None, why: why.into() });
+                    }
+                    self.fit_originals();
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -199,12 +233,15 @@ impl Worker {
                 // Also when nothing plays: a loop may still be fading out, and the microphone would hear it.
                 let _ = lock(&self.desk).send(LoopCommand::Stop);
                 self.kept = None;
+                let _ = lock(&self.desk).send(LoopCommand::Listening(true));
                 let generation = lock(&self.desk).generation();
-                self.armed = Some(Armed::Listening { from: st.frame, heard_at: Instant::now(), into, generation });
+                let from = st.frame + (click_left_s(&st) * rate) as u64;
+                self.armed = Some(Armed::Listening { from, heard_at: Instant::now(), into, generation });
                 self.say(LoopStatus::Listening);
             }
             Some(Armed::Listening { from, into, generation, .. }) => {
-                self.finish(rate, from, st.frame, into, generation)
+                self.finish(rate, from, st.frame, into, generation);
+                let _ = lock(&self.desk).send(LoopCommand::Listening(false));
             }
             Some(Armed::Recording { slot }) => {
                 let _ = lock(&self.desk).send(LoopCommand::FinishTake { slot });
@@ -237,24 +274,34 @@ impl Worker {
     fn hear(&mut self) {
         let Some(Armed::Listening { from, heard_at, into, generation }) = self.armed else { return };
         let Some((rate, st)) = self.state() else { return };
-        if heard_at.elapsed() < HEARING_EVERY || ((st.frame - from) as f32) < HEARING_FROM_S * rate {
+        if heard_at.elapsed() < HEARING_EVERY || (st.frame.saturating_sub(from) as f32) < HEARING_FROM_S * rate {
             return;
         }
         self.armed = Some(Armed::Listening { from, heard_at: Instant::now(), into, generation });
-        let bpb = if alone(&st, into) { self.settings.beats_per_bar } else { st.beats_per_bar };
+        let search = self.search(&st, alone(&st, into));
         let from = from.max(st.frame.saturating_sub((HEARING_S * rate) as u64));
         let Some(stereo) = self.capture(rate, from, st.frame) else { return };
         let mono = mono(&stereo);
-        if let Some(a) = repeat::analyse(&mono, rate, mono.len(), &self.search(bpb)) {
+        if let Some(a) = repeat::analyse(&mono, rate, mono.len(), &search) {
             let c = a.best();
             self.say(LoopStatus::Hearing { bars: c.bars, passes: a.passes, bpm: c.bpm });
         }
     }
 
-    /// The first loop is in the meter of the settings, later ones in that of the parts there are.
-    fn search(&self, beats_per_bar: u32) -> Search {
+    /// The first loop is in the meter of the settings, later ones in that of the parts there are. With the
+    /// metronome, the first one is in its meter and near its tempo.
+    fn search(&self, st: &LoopSnapshot, first: bool) -> Search {
         let s = &self.settings;
-        Search { beats_per_bar, min_bpm: s.min_bpm, max_bpm: s.max_bpm, repeats: s.repeats }
+        let clicked = first && self.to_the_click(st);
+        let beats_per_bar = if first && !clicked { s.beats_per_bar } else { st.beats_per_bar };
+        let (min_bpm, max_bpm) =
+            if clicked { (st.bpm / CLICK_RANGE, st.bpm * CLICK_RANGE) } else { (s.min_bpm, s.max_bpm) };
+        Search { beats_per_bar, min_bpm, max_bpm, repeats: s.repeats }
+    }
+
+    /// Whether the first loop is whole bars of the metronome.
+    fn to_the_click(&self, st: &LoopSnapshot) -> bool {
+        st.metronome && self.settings.quantize
     }
 
     /// The ring from frame `from` to `to`, stereo, once `to` is played.
@@ -293,10 +340,11 @@ impl Worker {
             return self.say(LoopStatus::Missed { why: "reset".into() });
         }
         let first = alone(&st, into);
-        let bpb = if first { self.settings.beats_per_bar } else { st.beats_per_bar };
+        let search = self.search(&st, first);
+        let bpb = search.beats_per_bar;
         let mono = mono(&stereo);
-        let end = (end - from) as usize;
-        let Some(analysis) = repeat::analyse(&mono, rate, end, &self.search(bpb)) else {
+        let end = end.saturating_sub(from) as usize;
+        let Some(analysis) = repeat::analyse(&mono, rate, end, &search) else {
             return self.say(LoopStatus::Missed { why: "silence".into() });
         };
         let Some(slot) = into.or_else(|| free_slot(&st)) else {
@@ -312,7 +360,8 @@ impl Worker {
         self.place_choice(rate, 0, false);
     }
 
-    /// What the take may become: for the first loop the analysis decides the tempo, later ones are whole bars.
+    /// What the take may become: for the first loop the analysis decides the tempo, later ones are whole bars, and
+    /// so is the first with the metronome, unless its repeats show that nobody played to it.
     fn choices(&self, rate: f32, a: &Analysis, end: usize, first: bool, bpb: u32, st: &LoopSnapshot) -> Vec<Choice> {
         if first && !self.settings.quantize {
             let len = if a.passes > 1 { a.best().len } else { end.saturating_sub(a.start) }.max(1);
@@ -321,12 +370,12 @@ impl Worker {
             let bars = (BarClock::MIN_BPM / one_bar).ceil().max(1.0);
             return vec![Choice { len, bars: bars as u32, bpm: one_bar * bars }];
         }
-        if first {
-            return a.choices.clone();
-        }
         let bar = BarClock::new(rate, st.bpm, st.beats_per_bar).samples_per_bar() as f32;
         let x = if a.passes > 1 { a.best().len } else { a.end.saturating_sub(a.start) } as f32 / bar;
         let near = x.round().max(1.0);
+        if first && (!self.to_the_click(st) || (a.passes > 1 && (x - near).abs() > SNAP_BARS)) {
+            return a.choices.clone();
+        }
         let bars = if a.passes > 1 || (x - near).abs() <= SNAP_BARS {
             vec![near]
         } else {
@@ -370,6 +419,75 @@ impl Worker {
         self.place(rate, Choice { len, bars, bpm }, start, len.min(k.end.saturating_sub(start)), true);
     }
 
+    fn retime(&mut self, bpm: f32) -> Result<(), &'static str> {
+        let (rate, state) = lock(&self.desk).attached().ok_or("busy")?;
+        let revisions = std::array::from_fn(|s| state.slot_revision[s].load(Ordering::Relaxed));
+        let st = state.snapshot();
+        if self.armed.is_some() || st.running || st.fading || st.recording.is_some() {
+            return Err("busy");
+        }
+        // The UI knows whole numbers: the one of a recorded tempo is that tempo.
+        let mut recorded = (0..SLOTS).filter_map(|s| self.originals[s].as_ref().filter(|o| o.revision == revisions[s]));
+        let bpm = recorded.find(|o| o.bpm.round() == bpm).map_or(bpm, |o| o.bpm);
+        let clock = BarClock::new(rate, bpm, st.beats_per_bar);
+        if alone(&st, None) || clock.bpm == st.bpm {
+            return Ok(());
+        }
+        self.say(LoopStatus::Retiming);
+        let seam = seam_frames(rate) as usize;
+        let mut audio: [Option<Box<[f32]>>; SLOTS] = Default::default();
+        for slot in (0..SLOTS).filter(|&s| st.slot_bars[s] > 0) {
+            if self.originals[slot].as_ref().is_none_or(|o| o.revision != revisions[slot]) {
+                self.originals[slot] = None;
+                let (pcm, frames, revision) = Guitar::export(&self.desk, slot).map_err(|_| "busy")?;
+                self.originals[slot] =
+                    Some(Original { stereo: pcm[..2 * frames as usize].into(), bpm: st.bpm, revision });
+            }
+            let Some(o) = &self.originals[slot] else { return Err("busy") };
+            if !(0.5..=2.0).contains(&(clock.bpm / o.bpm)) {
+                return Err("range");
+            }
+            let frames = |c: BarClock| (st.slot_bars[slot] as u64 * c.samples_per_bar()) as usize;
+            let recorded = frames(BarClock { bpm: o.bpm, ..clock });
+            audio[slot] = Some(stretch(&o.stereo, recorded, frames(clock), seam, rate).into());
+        }
+        lock(&self.desk).send(LoopCommand::Retime { bpm: clock.bpm, audio, revisions }).map_err(|_| "busy")?;
+        self.kept = None;
+        let start = Instant::now();
+        for (slot, original) in self.originals.iter_mut().enumerate() {
+            let Some(o) = original.as_mut().filter(|_| st.slot_bars[slot] > 0) else {
+                *original = None;
+                continue;
+            };
+            let revision = revisions[slot] + 1;
+            let done =
+                || state.slot_revision[slot].load(Ordering::Relaxed) == revision && state.snapshot().bpm == clock.bpm;
+            while !done() && start.elapsed() < RETIME_WAIT {
+                std::thread::sleep(POLL);
+            }
+            // Refused, or edited again already: then this is not what the slot was made from.
+            if done() {
+                o.revision = revision;
+            } else {
+                *original = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Forgets the originals that are too much together.
+    fn fit_originals(&mut self) {
+        let mut left = self.state().map_or(0, |(rate, _)| (ORIGINALS_S * rate) as usize);
+        for original in &mut self.originals {
+            let used = original.as_ref().map_or(0, |o| o.stereo.len() / 2);
+            if used > left {
+                *original = None;
+            } else {
+                left -= used;
+            }
+        }
+    }
+
     /// Plays the selected range while keeping the original audio for further adjustments; `adjust` for those.
     fn place(&mut self, rate: f32, c: Choice, start: usize, len: usize, adjust: bool) {
         let Some(k) = &mut self.kept else { return };
@@ -378,13 +496,7 @@ impl Worker {
         let frames = c.bars as usize * bar;
         let start_bar = (start.saturating_sub(k.analysis.start) + bar / 2) / bar;
         let available = k.end.saturating_sub(k.analysis.start).div_ceil(bar).min(MAX_BARS as usize);
-        // A pass shorter than the bars ends early (a moment of silence), so the next attack is not in it twice;
-        // the seam goes on from where the pass ended.
-        let body = len.min(frames);
-        let seam = seam_frames(rate) as usize;
-        let mut audio = vec![0.0; 2 * (frames + seam)];
-        copy_frames(&mut audio[..2 * body], &k.stereo, start);
-        copy_frames(&mut audio[2 * frames..], &k.stereo, start + body);
+        let audio = pass(&k.stereo, start, len, frames, seam_frames(rate) as usize);
         let place = LoopCommand::Place {
             slot: k.slot,
             audio: audio.into(),
@@ -417,6 +529,24 @@ impl Worker {
     }
 }
 
+/// The audio of one pass of `frames` from `start` on, plus the `seam` that runs on into the next pass. A cut `len`
+/// clearly shorter than the pass fades out and leaves a moment of silence, so the next attack is not in it twice.
+fn pass(stereo: &[f32], start: usize, len: usize, frames: usize, seam: usize) -> Vec<f32> {
+    let mut audio = vec![0.0; 2 * (frames + seam)];
+    let there = (stereo.len() / 2).saturating_sub(start);
+    if len + seam >= frames && there >= frames + seam {
+        copy_frames(&mut audio, stereo, start);
+        return audio;
+    }
+    let body = len.min(frames).min(there);
+    copy_frames(&mut audio[..2 * body], stereo, start);
+    for (i, frame) in audio[..2 * body].rchunks_mut(2).take(seam).enumerate() {
+        let gain = i as f32 / seam as f32;
+        frame.iter_mut().for_each(|s| *s *= gain);
+    }
+    audio
+}
+
 /// Fills `into` with `stereo` from frame `from` on; past its end `into` stays as it is.
 fn copy_frames(into: &mut [f32], stereo: &[f32], from: usize) {
     let rest = stereo.get(2 * from..).unwrap_or_default();
@@ -426,6 +556,12 @@ fn copy_frames(into: &mut [f32], stereo: &[f32], from: usize) {
 
 fn mono(stereo: &[f32]) -> Vec<f32> {
     stereo.as_chunks::<2>().0.iter().map(|[l, r]| 0.5 * (l + r)).collect()
+}
+
+/// How long the microphone may still hear the metronome's last click.
+fn click_left_s(st: &LoopSnapshot) -> f32 {
+    let since = st.beat_phase * 60.0 / st.bpm;
+    if st.metronome { (CLICK_HEARD_S - since).max(0.0) } else { 0.0 }
 }
 
 /// Whether no slot but `into` holds a loop: then the take sets the tempo.
@@ -440,6 +576,28 @@ fn free_slot(st: &LoopSnapshot) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the ear gets at the joint: the pass, then the seam faded into the start of the next one.
+    fn steps(audio: &[f32], frames: usize, seam: usize) -> f32 {
+        let at = |i: usize| audio[2 * i];
+        let next = (0..seam).map(|i| {
+            let x = i as f32 / seam as f32;
+            at(i) * x + at(frames + i) * (1.0 - x)
+        });
+        let heard: Vec<f32> = (0..frames).map(at).chain(next).collect();
+        heard.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn the_joint_has_no_step_when_the_cut_is_shorter_than_the_bars() {
+        let (frames, seam) = (4800, 240);
+        let level = vec![0.5; 2 * 10_000];
+        for (start, len) in [(0, frames), (0, frames - 4), (0, frames - 1000), (6000, 4000), (5100, frames)] {
+            let audio = pass(&level, start, len, frames, seam);
+            assert_eq!(audio.len(), 2 * (frames + seam));
+            assert!(steps(&audio, frames, seam) < 0.01, "start {start}, len {len}");
+        }
+    }
 
     /// A loop may end after the last captured frame: its seam then starts past the end.
     #[test]

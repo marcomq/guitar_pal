@@ -171,6 +171,8 @@ impl Looper {
         }
         let playing = self.voice.take_if(|v| v.slot == slot);
         if clock != newer_clock {
+            let old = self.free.take().unwrap_or(newer_clock);
+            self.regrid(old);
             sink.event(LoopEvent::Tempo { bpm: clock.bpm, beats_per_bar: clock.beats_per_bar });
             if self.origin.is_some() {
                 (self.queued, self.stop_at, self.count_in_until) = (None, None, 0);

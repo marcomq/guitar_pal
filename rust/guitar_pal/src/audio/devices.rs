@@ -1,27 +1,12 @@
 //! Which microphone and output to use. On Android the default input follows routing, so a plugged-in headset
 //! would take over without asking; the choice is made here instead.
 
-/// Which microphone to record from (Android). Unavailable sources fall back to the built-in mic.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MicSource {
-    #[default]
-    Builtin,
-    Usb,
-    /// Wired headset or jack adapter (USB headsets count as `Usb`).
-    Headset,
-}
-
-impl MicSource {
-    pub const ALL: [Self; 3] = [Self::Builtin, Self::Usb, Self::Headset];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Builtin => "builtin",
-            Self::Usb => "usb",
-            Self::Headset => "headset",
-        }
-    }
-}
+/// The microphone used unless another is chosen, and while that one is not connected: the built-in one on Android,
+/// the system's choice on desktop.
+pub const BUILTIN: &str = "builtin";
+/// The other microphones Android tells apart: the one at the back of the phone, USB, and a wired headset or jack
+/// adapter (USB headsets count as `usb`). On desktop a microphone goes by its device name.
+pub const ANDROID_MICS: [&str; 4] = [BUILTIN, "back", "usb", "headset"];
 
 /// Android devices with their descriptions; empty when enumeration is unavailable.
 #[cfg(target_os = "android")]
@@ -56,59 +41,80 @@ fn is_usb_mic_output(out: &cpal::DeviceDescription, inputs: &[(cpal::Device, cpa
 }
 
 /// Bluetooth mics are skipped: Android only routes them in call mode (SCO), which also degrades the output.
-pub(crate) fn mic_source_of(desc: &cpal::DeviceDescription) -> Option<MicSource> {
+#[cfg(target_os = "android")]
+fn mic_source_of(desc: &cpal::DeviceDescription) -> Option<&'static str> {
     use cpal::{DeviceType, InterfaceType};
     if desc.interface_type() == InterfaceType::Bluetooth {
         None
     } else if desc.interface_type() == InterfaceType::Usb {
-        Some(MicSource::Usb)
+        Some("usb")
     } else if desc.device_type() == DeviceType::Headset {
-        Some(MicSource::Headset)
+        Some("headset")
     } else if desc.device_type() == DeviceType::Microphone {
-        Some(MicSource::Builtin)
+        Some(if desc.address() == Some("back") { "back" } else { BUILTIN })
     } else {
         None
     }
 }
 
-/// The connected microphones; empty where there is no choice: on desktop, the system has one.
+/// The connected microphones to choose from.
 #[cfg(target_os = "android")]
-pub fn mic_sources() -> Vec<MicSource> {
+pub fn mic_sources() -> Vec<String> {
     let inputs = android_devices(&cpal::default_host(), true);
     let found: Vec<_> = inputs.iter().filter_map(|(_, d)| mic_source_of(d)).collect();
-    MicSource::ALL.into_iter().filter(|s| found.contains(s)).collect()
+    ANDROID_MICS.into_iter().filter(|s| found.contains(s)).map(String::from).collect()
 }
 
 #[cfg(not(target_os = "android"))]
-pub fn mic_sources() -> Vec<MicSource> {
-    Vec::new()
+pub fn mic_sources() -> Vec<String> {
+    use cpal::traits::HostTrait;
+    let mut sources = vec![BUILTIN.to_string()];
+    for name in cpal::default_host().input_devices().into_iter().flatten().filter_map(|d| device_name(&d)) {
+        if !sources.contains(&name) {
+            sources.push(name);
+        }
+    }
+    sources
 }
 
-/// The preferred `source` when it is connected, else the built-in mic.
+#[cfg(not(target_os = "android"))]
+fn device_name(dev: &cpal::Device) -> Option<String> {
+    use cpal::traits::DeviceTrait;
+    dev.description().ok().map(|d| d.name().to_string())
+}
+
+/// The preferred `source` when it is connected, else the built-in mic; with the source it is.
 #[cfg(target_os = "android")]
-pub(crate) fn input_device(host: &cpal::Host, source: MicSource, _rate: u32) -> Option<cpal::Device> {
+pub(crate) fn input_device(host: &cpal::Host, source: &str, _rate: u32) -> Option<(cpal::Device, String)> {
     use cpal::traits::HostTrait;
     let mut devs = android_devices(host, true);
     let find = |s| devs.iter().position(|(_, d)| mic_source_of(d) == Some(s));
-    find(source)
-        .or_else(|| find(MicSource::Builtin))
-        .map(|i| devs.swap_remove(i).0)
-        .or_else(|| host.default_input_device())
+    let found = find(source).map(|i| (i, source)).or_else(|| find(BUILTIN).map(|i| (i, BUILTIN)));
+    found
+        .map(|(i, s)| (devs.swap_remove(i).0, s.to_string()))
+        .or_else(|| host.default_input_device().map(|d| (d, BUILTIN.into())))
 }
 
-/// The default input, unless it cannot record at `rate` (e.g. a Bluetooth headset mic at 16 kHz on macOS); then
-/// the first input that can.
+/// The preferred `source` when it is connected, else the default input; unless they cannot record at `rate` (e.g.
+/// a Bluetooth headset mic at 16 kHz on macOS), then the first input that can. With the source it is.
 #[cfg(not(target_os = "android"))]
-pub(crate) fn input_device(host: &cpal::Host, _source: MicSource, rate: u32) -> Option<cpal::Device> {
+pub(crate) fn input_device(host: &cpal::Host, source: &str, rate: u32) -> Option<(cpal::Device, String)> {
     use cpal::traits::{DeviceTrait, HostTrait};
     let takes_rate = |d: &cpal::Device| {
         d.supported_input_configs()
             .is_ok_and(|mut c| c.any(|r| (r.min_sample_rate()..=r.max_sample_rate()).contains(&rate)))
     };
+    let named = |d: &cpal::Device| device_name(d).as_deref() == Some(source);
+    if source != BUILTIN
+        && let Some(dev) = host.input_devices().ok().and_then(|mut all| all.find(|d| named(d) && takes_rate(d)))
+    {
+        return Some((dev, source.to_string()));
+    }
     host.default_input_device()
         .filter(takes_rate)
-        .or_else(|| host.input_devices().ok()?.find(takes_rate))
+        .or_else(|| host.input_devices().ok().and_then(|mut all| all.find(takes_rate)))
         .or_else(|| host.default_input_device())
+        .map(|d| (d, BUILTIN.into()))
 }
 
 /// Whether headphones (wired, USB, Bluetooth, hearing aid, line out) are connected. `None` when unknown:

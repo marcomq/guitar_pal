@@ -20,6 +20,7 @@ impl Param {
 }
 
 pub struct Params {
+    /// Volume of everything heard; below `SILENT_BELOW_DB` it is off.
     pub output_gain_db: Param,
     /// Bass and treble of everything heard, in dB; 0 leaves the sound as it is.
     pub low_db: Param,
@@ -48,11 +49,14 @@ pub struct Params {
     headphones: AtomicU8,
 }
 
+/// The volume knob goes one step further down than this, to silence.
+pub const SILENT_BELOW_DB: f32 = -12.0;
+
 /// Name, minimum, maximum and default of each knob the control side may set.
 /// The defaults are a usual start for an acoustic guitar: a small, warm room at 20-30 % mix with a decay of
 /// about 1.5 s, and a soft echo with a few repeats.
 pub const KNOBS: [(&str, f32, f32, f32); 14] = [
-    ("output_gain_db", -40.0, 24.0, -6.0),
+    ("output_gain_db", SILENT_BELOW_DB - 1.0, 12.0, -6.0),
     ("low_db", -12.0, 12.0, 0.0),
     ("high_db", -12.0, 12.0, 0.0),
     ("effects", 0.0, 1.0, 1.0),

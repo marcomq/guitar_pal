@@ -4,6 +4,8 @@ extends "res://tests/app_driver.gd"
 ## check early without failing the program.
 
 const Settings = preload("res://settings.gd")
+const Metronome = preload("res://metronome.gd")
+const Stepper = preload("res://stepper.gd")
 const G := [98.0, 146.8, 196.0, 246.9]
 const D := [146.8, 220.0, 293.7, 370.0]
 const EM := [82.4, 123.5, 164.8, 246.9]
@@ -34,14 +36,20 @@ func _initialize() -> void:
 func _run() -> void:
 	await process_frame
 	await _start()
-	var only := OS.get_environment("ONLY")
-	for part in [_live_guitar, _faders, _first_part, _trim, _delete_undo_retake, _layers, _names, _next_part, _part_menu,
-			_order, _songs, _import, _playing_settings, _pedal, _restart, _take_settings, _latency, _mics, _defaults]:
-		if only == "" or part.get_method() in only.split(","):
+	var parts: Array[Callable] = [_live_guitar, _faders, _tuner, _metronome, _first_part, _trim, _delete_undo_retake, _layers, _names,
+			_next_part, _part_menu, _order, _songs, _import, _playing_settings, _pedal, _restart, _take_settings,
+			_latency, _mics, _defaults]
+	var names := parts.map(func(part: Callable) -> String: return part.get_method().trim_prefix("_"))
+	var only := Array(OS.get_environment("ONLY").split(",", false)).map(
+		func(name: String) -> String: return name.strip_edges().trim_prefix("_"))
+	for name in only:
+		check(name in names, "ONLY: no part is called '%s', there are: %s" % [name, ", ".join(names)])
+	for part in parts:
+		if only.is_empty() or part.get_method().trim_prefix("_") in only:
 			var since := Time.get_ticks_msec()
 			await part.call()
 			print("%5.1f s  %s" % [(Time.get_ticks_msec() - since) / 1000.0, part.get_method().trim_prefix("_")])
-	if only == "":
+	if only.is_empty():
 		for id in never_pressed():
 			check(false, "never pressed: " + id)
 	print("%d controls" % how_many())
@@ -90,8 +98,8 @@ func _switch(key: String, on: bool) -> void:
 
 func _number(key: String, value: int) -> void:
 	await _settings_open()
-	await type(app._settings_menu._controls[key].get_line_edit(), key, str(value))
-	check(app._settings[key] == value, "%s: typed %d, is %s" % [key, value, app._settings[key]])
+	await _step(app._settings_menu._controls[key], value)
+	check(app._settings[key] == value, "%s: set to %d, is %s" % [key, value, app._settings[key]])
 
 
 ## ●, `input`, ■ Done; the slot of the new part, -1 when there is none.
@@ -147,9 +155,133 @@ func _fader(knob: String, value: float) -> void:
 	await slide(app._effects._faders[knob], knob, value)
 
 
+## Opened, all effects are on the screen, and a finger beside the faders doesn't scroll them away.
+func _effects_in_view() -> void:
+	await _effects_close()
+	app._pedal_scroll.scroll_vertical = 0
+	await _effects_open()
+	await frames(5)
+	var page: ScrollContainer = app._pedal_scroll
+	var all := func() -> bool: return page.get_global_rect().grow(1.0).encloses(app._effects.get_global_rect())
+	check(all.call(), "all effects are in view: %s in %s" % [app._effects.get_global_rect(), page.get_global_rect()])
+	var before := page.scroll_vertical
+	var volume: Slider = app._effects._faders["output_gain_db"]
+	for from in [volume.global_position - Vector2(8, -40), volume.global_position + Vector2(40, volume.size.y + 12)]:
+		await _swipe(from, Vector2(0, 150))
+		check(page.scroll_vertical == before, "a swipe beside the faders: %d, was %d" % [page.scroll_vertical, before])
+	page.scroll_vertical = 0
+	await frames(2)
+	await _swipe(app._msg.get_global_rect().get_center(), Vector2(0, -150))
+	check(page.scroll_vertical > 0, "elsewhere a swipe scrolls the page")
+
+
+func _swipe(from: Vector2, by: Vector2) -> void:
+	Input.emulate_touch_from_mouse = true # only then does Godot scroll by dragging
+	for step in 12:
+		var event: InputEventMouse
+		if step == 0 or step == 11:
+			event = InputEventMouseButton.new()
+			event.button_index = MOUSE_BUTTON_LEFT
+			event.pressed = step == 0
+		else:
+			event = InputEventMouseMotion.new()
+			event.relative = by / 10.0
+		event.button_mask = MOUSE_BUTTON_MASK_LEFT if step < 11 else 0
+		event.position = from + by * minf(step, 10) / 10.0
+		event.global_position = event.position
+		root.push_input(event, true)
+		await process_frame
+	Input.emulate_touch_from_mouse = false
+
+
 # --- The guitar itself ------------------------------------------------------------------------------------
 
 ## The switch decides, except that nobody hears the guitar over a loudspeaker: it would howl.
+## − or + until `value` is there; a long way by holding it.
+func _step(stepper: Stepper, value: int) -> void:
+	while stepper.value != value:
+		var from := stepper.value
+		var way := absi(value - from)
+		var b: Button = stepper._plus if value > from else stepper._minus
+		var hold_s := 0.0
+		if way > 6:
+			var small := mini(way, Stepper.SMALL_STEPS)
+			var steps := small + (way - small) / Stepper.BIG_STEP
+			hold_s = Stepper.HOLD_S + (steps - 3) * Stepper.REPEAT_S
+		var done := func() -> bool: return stepper.value != from if way > 6 else stepper.value == from + signi(value - from)
+		if not await press(b, stepper._label.text + b.text, done, hold_s):
+			return
+
+
+func _metronome_on(on: bool) -> void:
+	await press(app._metronome_button, "Metronome", func() -> bool: return app._metronome.visible == on)
+
+
+func _tuner() -> void:
+	await press(button(app, "Tuner"), "Tuner", _shown(app._tuner))
+	for string in [[82.41, "E2", "In tune"], [107.0, "A2", "Too low"], [251.0, "B3", "Too high"]]:
+		var tone := PackedFloat32Array()
+		for i in 4 * RATE:
+			tone.append(0.2 * sin(TAU * string[0] * i / RATE) + 0.1 * sin(TAU * 2.0 * string[0] * i / RATE))
+		guitar.player_play(tone)
+		check(await until(func() -> bool:
+			return app._tuner._string == string[1] and app._tuner._advice.text.begins_with(string[2])),
+			"%s Hz: %s, %s" % [string[0], app._tuner._note.text, app._tuner._advice.text])
+	check(await until(func() -> bool: return app._tuner._string == "", 10.0), "in silence it waits for a string")
+	await press(app._tuner.get_ok_button(), "Tuner: Close", _shown(app._tuner, false))
+
+
+## Without parts: it clicks at its tempo, is silent while the microphone records it, and the part takes its tempo.
+func _metronome() -> void:
+	await fade_away()
+	await _metronome_on(true)
+	check(await until(_is("bpm", 120.0)), "it starts at the tempo of the settings: %s" % app._loop.bpm)
+	check(level(await hear(BAR)) > LOUD, "it clicks without a part")
+	await _in_time()
+	await press(app._metronome._tap, "Tap", func() -> bool: return app._metronome._taps.size() == 1)
+	var tempo: Stepper = app._metronome._tempo
+	await press(tempo._plus, "hold +", func() -> bool: return tempo.value > 122, 1.0)
+	await _step(tempo, 120)
+	check(await until(_is("bpm", 120.0)), "− and + set the tempo: %s" % app._loop.bpm)
+	await _plug(false)
+	await press(app._rec, "● Record", func() -> bool: return app._take == "listening")
+	await hear(0.5)
+	check(level(await hear(BAR)) < QUIET, "over the speaker it is silent while recording")
+	check(app._metronome._tap.disabled, "the tempo stays while recording")
+	await _until_done(times(_verse, 2.1))
+	check(absf(app._loop.bpm - 120.0) < 0.01, "the part has the metronome's tempo: %s" % app._loop.bpm)
+	await _metronome_on(false)
+	await _plug(null)
+	await _delete_all()
+
+
+## Strikes that come a little later against each beat than the one before: the dots go through all the colours.
+func _in_time() -> void:
+	check(await until(func() -> bool: return app._measure_button.visible), "it asks to measure over the speaker too")
+	var strikes := PackedFloat32Array()
+	strikes.resize(60 * RATE / 2)
+	for k in 55:
+		for i in 1000:
+			strikes[int(k * 0.51 * RATE) + i] = 0.4 * exp(-i / 200.0) * sin(TAU * 3000.0 * i / RATE)
+	for known in [false, true]:
+		if known:
+			app._latency[app._route] = 0.0
+		var before: int = app._loop.strikes
+		var seen := {}
+		guitar.player_play(strikes)
+		await until(func() -> bool:
+			var ms: float = app._loop.strike_ms
+			var mark: Color = app._metronome._marks[app._loop.strike_beat]
+			if app._loop.strikes != before and mark.a > 0.9:
+				seen[Color(mark, 1.0)] = ms
+				check(Color(mark, 1.0) == Metronome.color_of(ms), "%.0f ms beside the beat: %s" % [ms, mark])
+			return seen.size() == 5 or app._loop.strikes >= before + (50 if known else 10), 20.0)
+		check(app._loop.strikes > before, "it hears the strikes")
+		check(seen.size() == (5 if known else 0), "delay known: %s, colours: %s" % [known, seen])
+		guitar.player_play(PackedFloat32Array([0.0]))
+	app._latency.erase(app._route)
+
+
 func _live_guitar() -> void:
 	for on in [false, true, false]:
 		await _switch("monitor", on)
@@ -184,14 +316,18 @@ func _faders() -> void:
 	var dry := await _echoes()
 	check(level(dry, 0.05) < QUIET, "without hall and echo nothing follows: %.5f" % level(dry, 0.05))
 
-	await _fader("output_gain_db", -20.0)
+	await _effects_in_view()
+
+	await _fader("output_gain_db", -13.0)
+	check(level(await _echoes(), 0.0, 0.05) < QUIET, "Volume at the bottom: silent")
+	await _fader("output_gain_db", -12.0)
 	var soft := await _echoes()
 	await _fader("output_gain_db", 0.0)
 	var strong := await _echoes()
 	var gain := linear_to_db(level(strong, 0.0, 0.05) / level(soft, 0.0, 0.05))
-	check(absf(gain - 20.0) < 2.0, "Volume from -20 to 0 dB: %.1f dB louder" % gain)
+	check(absf(gain - 12.0) < 1.5, "Volume from -12 to 0 dB: %.1f dB louder" % gain)
 
-	await _fader("output_gain_db", 20.0)
+	await _fader("output_gain_db", 12.0)
 	var boosted := await _echoes()
 	check(level(boosted, 0.0, 0.05) > 1.5 * level(strong, 0.0, 0.05), "Volume above 0 dB: louder still")
 	await _fader("output_gain_db", 0.0)
@@ -208,11 +344,11 @@ func _faders() -> void:
 	var hall := await _echoes()
 	check(level(hall, 0.1, 1.0) > 20.0 * level(dry, 0.1, 1.0) + 1e-5, "Hall Mix: a tail")
 	var effects_on: CheckButton = app._effects.on_switch
-	await press(effects_on, "Effects off", func() -> bool: return not effects_on.button_pressed)
+	await press(effects_on, "Effects off", func() -> bool: return not effects_on.button_pressed and effects_on.text == "Off")
 	var off := await _echoes()
 	check(level(off, 0.05) < QUIET, "effects off: no hall, %.5f" % level(off, 0.05))
 	check(level(off, 0.0, 0.05) > LOUD, "effects off: the guitar itself stays")
-	await press(effects_on, "Effects on", func() -> bool: return effects_on.button_pressed)
+	await press(effects_on, "Effects on", func() -> bool: return effects_on.button_pressed and effects_on.text == "On")
 	for knob in ["room", "wood", "tone"]:
 		await _fader(knob, 0.0)
 		var low := await _echoes()
@@ -300,14 +436,15 @@ func _trim() -> void:
 		var before: int = app._bars(0)
 		var suggested := dialog.find_children("*", "Button", true, false).filter(
 			func(b: Button) -> bool: return b.text.begins_with("Use suggested"))
-		var spins := dialog.find_children("*", "SpinBox", true, false)
+		var steps := dialog.find_children("*", "HBoxContainer", true, false).filter(
+			func(row: Node) -> bool: return row.get_script() == Stepper)
 		match how:
 			"cancel":
 				await press(dialog.get_cancel_button(), "Trim: Cancel", func() -> bool: return _trim_dialog() == null)
 				check(app._bars(0) == before, "Cancel trims nothing")
 			"apply":
-				await type(spins[0].get_line_edit(), "First bar", "2")
-				await type(spins[1].get_line_edit(), "Last bar", "3")
+				await _step(steps[0], 2)
+				await _step(steps[1], 3)
 				await press(dialog.get_ok_button(), "Trim: Apply", func() -> bool: return app._bars(0) == 2)
 			"suggested":
 				await press(suggested[0], "Trim: suggested", func() -> bool: return app._bars(0) == suggested_bars)
@@ -684,12 +821,21 @@ func _playing_settings() -> void:
 	await _volume(0, 0.0)
 	await press(app._parts._part_buttons[0], "tap a part", _is("playing", 0))
 	await fade_away()
-	check(level(await hear(BAR)) < QUIET, "no click without the setting")
-	await _switch("metronome", true)
-	await _settings_close()
+	check(level(await hear(BAR)) < QUIET, "no click without the metronome")
+	await _metronome_on(true)
 	check(level(await hear(BAR)) > LOUD, "the click is heard while a part plays")
-	await _switch("metronome", false)
-	await _settings_close()
+	check(app._metronome._tap.disabled, "the parts set the tempo now")
+	await press(app._song_button, "■ Stop", func() -> bool: return not app._loop.running and not app._sounds())
+	var tempo: Stepper = app._metronome._tempo
+	var of_parts: float = app._loop.bpm
+	check(tempo.value == roundi(of_parts), "without a part playing it starts at their tempo: %d" % tempo.value)
+	await _step(tempo, tempo.value - 3)
+	check(await until(_is("click_bpm", float(tempo.value))), "and can be set: %s" % app._loop.click_bpm)
+	check(app._loop.bpm == of_parts, "the parts keep theirs: %s" % app._loop.bpm)
+	await press(app._parts._part_buttons[0], "tap a part", _is("playing", 0))
+	check(await until(_is("click_bpm", of_parts)), "a part takes it along again: %s" % app._loop.click_bpm)
+	await _faster(of_parts)
+	await _metronome_on(false)
 	await hear(0.5)
 	check(level(await hear(BAR)) < QUIET, "and gone again")
 	await _volume(0, 1.0)
@@ -706,6 +852,47 @@ func _playing_settings() -> void:
 	await press(app._song_button, "■ Stop again", func() -> bool: return not app._sounds(), 0.0, 0.2)
 	await _switch("fade_out", false)
 	await _settings_close()
+
+
+## All parts at another tempo, and back at the one they were recorded at.
+func _faster(of_parts: float) -> void:
+	var tempo: Stepper = app._metronome._tempo
+	var along: Button = app._metronome._take_along
+	var bars: Array = Array(app._loop.slot_bars)
+	check(along.disabled, "while a part plays the parts keep their tempo")
+	for bpm in [roundi(of_parts) + 30, roundi(of_parts)]:
+		await _stop()
+		check(await until(func() -> bool: return not app._sounds()), "it is quiet")
+		check(along.disabled, "they have that tempo already: " + along.text)
+		await _step(tempo, bpm)
+		await press(along, "Play the parts at a tempo", func() -> bool: return roundi(app._loop.bpm) == bpm, 0.0, 20.0)
+		check(await until(func() -> bool: return app._msg.text == "The parts play at %d BPM now" % bpm), app._msg.text)
+		check(Array(app._loop.slot_bars) == bars, "the parts have as many bars as before: %s" % [app._loop.slot_bars])
+		await press(app._parts._part_buttons[0], "tap a part", _is("playing", 0))
+		check(await _click_bpm(bpm), "the click has the tempo of the parts")
+		await _metronome_on(false)
+		await _volume(0, 1.0)
+		await fade_away()
+		check(level(await hear(BAR)) > LOUD, "the part sounds at %d BPM" % bpm)
+		await _volume(0, 0.0)
+		await _metronome_on(true)
+	check(app._loop.bpm == of_parts, "back at the recorded tempo: %s, was %s" % [app._loop.bpm, of_parts])
+	await fade_away()
+
+
+## The metronome as heard, with nothing else sounding: whether its clicks are as far apart as `bpm` says.
+func _click_bpm(bpm: int) -> bool:
+	await fade_away()
+	var sound := await hear(8.0)
+	var at: Array[int] = []
+	for i in sound.size():
+		if absf(sound[i]) > LOUD and (at.is_empty() or i - at[-1] > RATE / 5):
+			at.append(i)
+	if at.size() < 4:
+		return false
+	var heard := 60.0 * RATE * (at.size() - 1) / (at[-1] - at[0])
+	print("click: %.2f BPM of %d" % [heard, bpm])
+	return absf(heard / bpm - 1.0) < 0.005
 
 
 func _pedal() -> void:
@@ -871,11 +1058,30 @@ func _measure(what: String, says: String) -> void:
 
 
 func _close_latency() -> void:
-	await press(app._latency_dialog.get_ok_button(), "Headphone delay: Close", _shown(app._latency_dialog, false))
+	await press(app._latency_dialog.get_ok_button(), "Sound delay: Close", _shown(app._latency_dialog, false))
 
 
 func _plug(headphones: Variant) -> void:
 	check(guitar.publish("fx.control", JSON.stringify({"kind": "headphones", "connected": headphones})), "headphones")
+
+
+## The result is there, but the audio starts with another microphone before anyone asked for it.
+func _measured_before_a_restart() -> void:
+	var before := str(app._latency)
+	var route: String = app._route
+	guitar.player_echo(3.0, 200.0)
+	app._latency_dialog._measure.pressed.emit()
+	OS.delay_msec(3000)
+	guitar.set_mic_source("usb")
+	guitar.start()
+	check(app._route != route, "another microphone is another route: " + app._route)
+	await frames(10)
+	check(str(app._latency) == before, "a delay measured before the restart is not kept: %s" % app._latency)
+	check(not app._latency_dialog._measure.disabled, "it can be measured again")
+	guitar.set_mic_source("builtin")
+	guitar.start()
+	check(await until(func() -> bool: return app._route == route), "back on the first route: " + app._route)
+	guitar.player_echo(0.0, 0.0)
 
 
 ## Measured by the tones, kept for the devices, and used: the count-in records whole bars, cut that much later.
@@ -890,7 +1096,7 @@ func _latency() -> void:
 	await _plug(true)
 	check(await until(func() -> bool: return app._measure_button.visible), "with headphones it asks to measure")
 	var before := await _place_of_take()
-	await press(app._measure_button, "Measure the headphone delay", _shown(app._latency_dialog))
+	await press(app._measure_button, "Measure the sound delay", _shown(app._latency_dialog))
 	await _measure("Measure, unheard", "not heard clearly")
 	check(app._latency.is_empty() and guitar.get_knob("latency_ms") == 0.0, "no guess: %s" % app._latency)
 	for ms in [800.0, 200.0]:
@@ -918,6 +1124,7 @@ func _latency() -> void:
 	await _switch("fallback", false)
 	check(app._settings_menu._delay.text.contains("200 ms"), app._settings_menu._delay.text)
 	await press(button(app._settings_menu, "Measure …"), "Measure again", _shown(app._latency_dialog))
+	await _measured_before_a_restart()
 	await _close_latency()
 
 
@@ -953,7 +1160,7 @@ func _mics() -> void:
 	await _stop()
 	await _plug(true)
 	app._on_latency(300.0)
-	for mic in [["usb", "Mic: USB"], ["headset", "Mic: headset"], ["builtin", "Mic: built-in"]]:
+	for mic in [["back", "Mic: built-in, back"], ["usb", "Mic: USB"], ["headset", "Mic: headset"], ["builtin", "Mic: built-in"]]:
 		await press(app._mic_button, mic[1], func() -> bool:
 			return guitar.mic_source() == mic[0] and app._mic_button.text == mic[1])
 		check(app._settings.mic_source == mic[0], "it is kept: %s" % app._settings.mic_source)
@@ -962,7 +1169,13 @@ func _mics() -> void:
 		check(await until(func() -> bool: return is_equal_approx(guitar.get_knob("latency_ms"), want)),
 			"%s: its own latency, %s" % [mic[0], guitar.get_knob("latency_ms")])
 		check(await until(func() -> bool: return app._measure_button.visible == (want == 0.0)), "%s: asks to measure only when needed" % mic[0])
-	await press(app._mic_button, "Mic: USB", func() -> bool: return guitar.mic_source() == "usb")
+	await _settings_open()
+	var mics: OptionButton = app._settings_menu._mic
+	check(mics.text == "built-in", "the settings show the one in use: " + mics.text)
+	await press(mics, "Microphone", _shown(mics.get_popup()))
+	await _choose(mics.get_popup(), "USB")
+	check(await until(func() -> bool: return guitar.mic_source() == "usb"), "chosen in the settings: " + guitar.mic_source())
+	check(app._settings.mic_source == "usb" and mics.text == "USB", "the settings show it: " + mics.text)
 
 
 func _defaults() -> void:

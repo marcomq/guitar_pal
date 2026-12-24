@@ -56,6 +56,12 @@ fn new_parts_are_named_in_turn_and_a_taken_name_gets_a_number() {
     assert!(matches!(audio.next_command(), Some(LoopCommand::Song { len: 2, again: 0, .. })));
 }
 
+/// The looper has deleted the loop in `slot`.
+fn emptied(state: &LoopState, slot: usize) {
+    state.slot_bars[slot].store(0, Ordering::Relaxed);
+    state.slot_revision[slot].fetch_add(1, Ordering::Relaxed);
+}
+
 #[test]
 fn undo_gives_a_deleted_part_its_name_back() {
     let (mut desk, _audio, _) = Desk::new();
@@ -65,7 +71,7 @@ fn undo_gives_a_deleted_part_its_name_back() {
     state.slot_bars[1].store(4, Ordering::Relaxed);
     for (taken, want) in [(false, "Verse"), (true, "Verse 2")] {
         desk.act(LoopAction::Clear, Some("Verse")).unwrap();
-        state.slot_bars[1].store(0, Ordering::Relaxed);
+        emptied(&state, 1);
         state.undo.store(1, Ordering::Relaxed);
         if taken {
             let bars = state.snapshot().slot_bars;
@@ -106,10 +112,26 @@ fn a_delete_that_is_refused_does_not_cost_the_deleted_part_its_name() {
         state.slot_bars[slot].store(4, Ordering::Relaxed);
     }
     desk.act(LoopAction::Clear, Some("Verse")).unwrap();
-    state.slot_bars[1].store(0, Ordering::Relaxed);
+    emptied(&state, 1);
     state.undo.store(1, Ordering::Relaxed);
     desk.name_part(1, "Free", &[0; SLOTS]).unwrap();
     desk.act(LoopAction::Clear, Some("Chorus")).unwrap();
+    desk.undo().unwrap();
+    assert_eq!(desk.slots().names()[1], "Verse");
+}
+
+#[test]
+fn a_take_that_is_refused_does_not_cost_the_deleted_part_its_name() {
+    let (mut desk, _audio, _) = Desk::new();
+    let state = Arc::new(LoopState::default());
+    desk.attach(8_000.0, state.clone());
+    state.slot_bars[1].store(4, Ordering::Relaxed);
+    desk.act(LoopAction::Clear, Some("Verse")).unwrap();
+    emptied(&state, 1);
+    state.undo.store(1, Ordering::Relaxed);
+    desk.name_part(1, "Riff", &[0; SLOTS]).unwrap();
+    // The looper never does this one: the revision stays.
+    desk.act(LoopAction::Record, Some("Riff")).unwrap();
     desk.undo().unwrap();
     assert_eq!(desk.slots().names()[1], "Verse");
 }
@@ -137,9 +159,41 @@ fn a_loaded_loop_comes_back_as_an_export() {
         while let Some(cmd) = audio.next_command() {
             looper.command(cmd, &mut audio);
         }
-        looper.process(&mut left, &mut right, &mut audio);
+        looper.process(&mut left, &mut right, &mut [0.0; 256], &mut audio);
     }
     let (slot, pcm, got, _) = desk.take_export().expect("the export");
     assert_eq!((slot, got), (2, frames as u64));
     assert!(pcm[..2 * frames].iter().all(|&v| v == 0.25));
+}
+
+#[test]
+fn an_export_ends_at_once_when_the_parts_are_deleted() {
+    let (mut desk, mut audio, _) = Desk::new();
+    let state = Arc::new(LoopState::default());
+    state.slot_bars[0].store(1, Ordering::Relaxed);
+    desk.attach(8_000.0, state);
+    let desk = std::sync::Mutex::new(desk);
+    let start = std::time::Instant::now();
+    std::thread::scope(|s| {
+        let export = s.spawn(|| crate::Guitar::export(&desk, 0));
+        while audio.next_command().is_none() {
+            assert!(start.elapsed().as_secs() < 5, "the looper is never asked");
+            std::thread::yield_now();
+        }
+        desk.lock().unwrap().send(LoopCommand::Reset).unwrap();
+        assert!(export.join().unwrap().is_err());
+    });
+    assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
+}
+
+#[test]
+fn an_export_ends_at_once_when_the_audio_stops() {
+    let (mut desk, audio, _) = Desk::new();
+    let state = Arc::new(LoopState::default());
+    state.slot_bars[0].store(1, Ordering::Relaxed);
+    desk.attach(8_000.0, state);
+    drop(audio);
+    let start = std::time::Instant::now();
+    assert!(crate::Guitar::export(&std::sync::Mutex::new(desk), 0).is_err());
+    assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
 }

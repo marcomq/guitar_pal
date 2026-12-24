@@ -33,6 +33,7 @@ impl GuitarNode {
             Music::Chord { name, .. } => s.chord().emit(&GString::from(&name.unwrap_or_default())),
             Music::Beat { bpm, .. } => s.beat().emit(bpm as f64),
             Music::BeatOff { .. } => s.beat_off().emit(),
+            Music::Frame { freq: Some(freq), clarity, .. } => s.pitch().emit(freq as f64, clarity as f64),
             Music::Onset { .. } | Music::Frame { .. } => {}
         }
     }
@@ -49,6 +50,8 @@ impl GuitarNode {
             LoopStatus::Loaded { slot, bars } => self.emit_loop("loaded", Some(slot), bars, ""),
             LoopStatus::Restored { slot, bars } => self.emit_loop("restored", Some(slot), bars, ""),
             LoopStatus::Layers { slot, layers } => self.emit_loop("layers", Some(slot), layers, ""),
+            LoopStatus::Retiming => self.emit_loop("retiming", None, 0, ""),
+            LoopStatus::Retimed { bpm } => self.emit_loop("retimed", None, bpm.round() as u32, ""),
             LoopStatus::Refused { slot, why } => self.emit_loop("refused", slot, 0, &why),
             LoopStatus::Tempo { .. } => {}
             LoopStatus::Listening => self.emit_take(TakeEvent { kind: "listening", ..Default::default() }),

@@ -61,8 +61,20 @@ pub enum Command {
         #[serde(default)]
         slot: Option<String>,
     },
+    /// Clicks, also without a loop; over a loudspeaker not while a take is recorded.
     Metronome {
         on: bool,
+    },
+    /// The metronome's tempo, refused while something plays; parts keep their own, and it follows them again
+    /// as soon as one plays.
+    Tempo {
+        bpm: f32,
+        beats_per_bar: u32,
+    },
+    /// All parts at another tempo and the same pitch, half to double the recorded one; refused while something
+    /// plays or is recorded.
+    Retime {
+        bpm: f32,
     },
     /// The volume of the part in `slot`: 1 as recorded, up to `fx::looper::MAX_GAIN`.
     PartVolume {
@@ -136,7 +148,7 @@ impl Control {
             get_or_create_channel(&MemoryConfig::new(topic, Some(CAPACITY))).drain_messages();
         }
         music::register();
-        let listener = Middleware::Custom { name: music::NAME.into(), config: serde_json::json!({}) };
+        let listener = Middleware::Custom { name: music::NAME.into(), config: serde_json::json!({ "frames": true }) };
         let handler = ThreadedHandler::new(move |msg: CanonicalMessage, _: &HandlerContext| {
             apply(&params, desk.as_deref(), &msg)?;
             Ok(Handled::Ack)
@@ -223,6 +235,8 @@ fn apply(params: &Params, desk: Option<&Mutex<Desk>>, msg: &CanonicalMessage) ->
         Command::Set { .. } | Command::Headphones { .. } => Ok(()),
         Command::Loop { action, slot } => desk.act(action, slot.as_deref()),
         Command::Metronome { on } => desk.metronome(on),
+        Command::Tempo { bpm, beats_per_bar } => desk.tempo(bpm, beats_per_bar),
+        Command::Retime { bpm } => desk.job(Job::Retime(bpm)),
         Command::PartVolume { slot, gain } => desk.volume(slot, gain),
         Command::StopFade { seconds } => {
             desk.set_stop_fade(seconds);

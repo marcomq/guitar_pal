@@ -74,10 +74,11 @@ test_app() {
 
 # Runs godot/tests/$1.gd, which ends with the line $2; the rest goes to Godot.
 godot_test() {
-    name=$1; ok=$2; shift 2
-    out=$("$GODOT" --headless --path godot --script "res://tests/$name.gd" "$@" 2>&1) || true
-    if ! echo "$out" | grep -q "^$ok\$" || echo "$out" | grep -q 'SCRIPT ERROR'; then
+    name=$1; ok=$2; status=0; shift 2
+    out=$("$GODOT" --headless --path godot --script "res://tests/$name.gd" "$@" 2>&1) || status=$?
+    if [ "$status" -ne 0 ] || ! echo "$out" | grep -q "^$ok\$" || echo "$out" | grep -q 'SCRIPT ERROR'; then
         echo "$out" >&2
+        echo "$name failed (exit status $status)" >&2
         exit 1
     fi
     echo "$ok"

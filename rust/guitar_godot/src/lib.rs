@@ -12,9 +12,9 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use godot::classes::{INode, Node};
 use godot::prelude::*;
-use guitar_pal::audio::{AudioOptions, mic_sources};
+use guitar_pal::audio::{ANDROID_MICS, AudioOptions, mic_sources};
 use guitar_pal::looper::PART_NAMES;
-use guitar_pal::{Command, Export, Guitar, KNOBS, LoopAction, MicSource, TakeSettings};
+use guitar_pal::{Command, Export, Guitar, KNOBS, LoopAction, TakeSettings};
 
 struct GuitarExtension;
 
@@ -86,6 +86,9 @@ impl GuitarNode {
     /// A single note began: "E2", MIDI number, cents off.
     #[signal]
     fn note(name: GString, midi: i64, cents: f64);
+    /// The pitch in Hz heard now, about 16 times a second, and how clear it is, 0 to 1.
+    #[signal]
+    fn pitch(freq: f64, clarity: f64);
     #[signal]
     fn note_off(midi: i64);
     /// Another chord: "Am", "G7", ...; empty when none sounds any more.
@@ -97,7 +100,7 @@ impl GuitarNode {
     #[signal]
     fn beat_off();
     /// The looper: count_in, recording, recorded (with `bars`), playing, queued, stopped, cleared, restored
-    /// (by `undo`, with `bars`) or refused (with `why`: empty, busy, tempo, slot); `slot` is an index into `slot_names`, -1 for none.
+    /// (by `undo`, with `bars`), retiming, retimed (BPM as `bars`) or refused (with `why`: empty, busy, tempo, slot, range); `slot` is an index into `slot_names`, -1 for none.
     #[signal]
     fn loop_event(kind: GString, slot: i64, bars: i64, why: GString);
     /// The record button: listening, hearing (`bars`, `bpm`, `passes` so far), cutting, took (`slot`, `bars`,
@@ -140,24 +143,24 @@ impl GuitarNode {
         self.guitar.is_some()
     }
 
-    /// The connected microphones to choose from: builtin, usb, headset; none on desktop.
+    /// The connected microphones to choose from: builtin, back, usb, headset; on desktop builtin, for the system's
+    /// choice, and the device names.
     #[func]
     fn mic_sources(&self) -> PackedStringArray {
-        let sources = if self.options.emulated { MicSource::ALL.to_vec() } else { mic_sources() };
-        sources.iter().map(|s| GString::from(s.name())).collect()
+        let sources = if self.options.emulated { ANDROID_MICS.map(String::from).to_vec() } else { mic_sources() };
+        sources.iter().map(GString::from).collect()
     }
 
     /// The microphone in use; empty while stopped.
     #[func]
     fn mic_source(&self) -> GString {
-        self.guitar.as_ref().map(|g| GString::from(g.info().mic_source.name())).unwrap_or_default()
+        self.guitar.as_ref().map(|g| GString::from(&g.info().mic_source)).unwrap_or_default()
     }
 
     /// The microphone to use from the next `start` on, the built-in one while it is not connected.
     #[func]
     fn set_mic_source(&mut self, name: GString) {
-        let name = name.to_string();
-        self.options.mic_source = MicSource::ALL.into_iter().find(|s| s.name() == name).unwrap_or_default();
+        self.options.mic_source = name.to_string();
     }
 
     /// Whether headphones are known to be connected.
@@ -325,9 +328,31 @@ impl GuitarNode {
         self.guitar.as_ref().map_or(0, |g| g.input_clipped() as i64)
     }
 
+    /// How often the microphone was interrupted since the start: x times it ran dry, y times too much piled up.
+    #[func]
+    fn mic_breaks(&self) -> Vector2i {
+        self.guitar.as_ref().map_or(Vector2i::ZERO, |g| {
+            let (gaps, skips) = g.mic_breaks();
+            Vector2i::new(gaps as i32, skips as i32)
+        })
+    }
+
+    /// Clicks on every beat, also without a loop.
     #[func]
     fn metronome(&mut self, on: bool) {
         self.send(Command::Metronome { on });
+    }
+
+    /// The metronome's tempo while there are no parts.
+    #[func]
+    fn tempo(&mut self, bpm: f64, beats_per_bar: i64) {
+        self.send(Command::Tempo { bpm: bpm as f32, beats_per_bar: beats_per_bar.clamp(1, 16) as u32 });
+    }
+
+    /// All parts at another tempo and the same pitch; `loop_event` says "retiming", then "retimed" or "refused".
+    #[func]
+    fn retime(&mut self, bpm: f64) {
+        self.send(Command::Retime { bpm: bpm as f32 });
     }
 
     #[func]
@@ -337,7 +362,8 @@ impl GuitarNode {
 
     /// running, counting_in, recording / playing / queued / undo / redo (slot or -1), fading (a loop on its way
     /// out), layering, bar, bars, beat, beat_phase, bpm, beats_per_bar, metronome, song_part (or -1), slot_bars
-    /// (bars per slot, 0 = empty), slot_gain (volume per slot), slot_layers (layers heard per slot).
+    /// (bars per slot, 0 = empty), slot_gain (volume per slot), slot_layers (layers heard per slot),
+    /// strikes on a beat of the metronome so far, strike_beat and strike_ms (after the beat; below 0 before) of the last.
     #[func]
     fn loop_state(&self) -> VarDictionary {
         let st = self.guitar.as_ref().map(Guitar::loop_state).unwrap_or_default();
@@ -357,6 +383,7 @@ impl GuitarNode {
             "beat" => st.beat as i64,
             "beat_phase" => st.beat_phase as f64,
             "bpm" => st.bpm as f64,
+            "click_bpm" => st.click_bpm as f64,
             "beats_per_bar" => st.beats_per_bar as i64,
             "metronome" => st.metronome,
             "slot_bars" => &slot_bars,
@@ -366,6 +393,9 @@ impl GuitarNode {
             "redo" => slot(st.redo),
             "layering" => st.layering,
             "slot_layers" => &slot_layers,
+            "strikes" => st.strikes as i64,
+            "strike_beat" => st.strike_beat as i64,
+            "strike_ms" => st.strike_ms as f64,
         }
     }
 
@@ -374,6 +404,14 @@ impl GuitarNode {
     fn songs(&self, dir: GString) -> PackedStringArray {
         let dir = std::path::PathBuf::from(dir.to_string());
         self.guitar.as_ref().map(|g| g.songs(&dir).iter().map(GString::from).collect()).unwrap_or_default()
+    }
+
+    /// The slots the song `name` in `dir` has loops for.
+    #[func]
+    fn song_slots(&self, dir: GString, name: GString) -> PackedInt32Array {
+        let dir = std::path::PathBuf::from(dir.to_string());
+        let slots = self.guitar.as_ref().map(|g| g.song_slots(&dir, &name.to_string())).unwrap_or_default();
+        slots.into_iter().map(|s| s as i32).collect()
     }
 
     /// Saves the loops, names and tempo as the song `name` in `dir`, over one of that name; the error or "".
@@ -473,11 +511,16 @@ impl GuitarNode {
     }
 
     fn open(&mut self, params: Option<std::sync::Arc<guitar_pal::Params>>) {
-        match Guitar::start(self.options, params) {
+        if self.measuring.take().is_some() {
+            // It was measured on the devices used until now.
+            let error = GString::from("the audio started again, please measure again");
+            self.signals().latency_measured().emit(-1.0, &error);
+        }
+        match Guitar::start(self.options.clone(), params) {
             Ok(g) => {
                 let info = g.info();
                 self.guitar = Some(g);
-                let mic = format!("{} ({})", info.mic_name, info.mic_source.name());
+                let mic = format!("{} ({})", info.mic_name, info.mic_source);
                 let output = GString::from(&info.output);
                 self.signals().started().emit(&GString::from(&mic), info.sample_rate as i64, info.bluetooth, &output);
             }

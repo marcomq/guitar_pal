@@ -60,7 +60,7 @@ func open_song(name: String) -> String:
 	var data: Dictionary = Settings.arrangements().get_value("songs", name, {})
 	var error: String = _guitar.load_song(songs_dir(), name)
 	if error == "":
-		_song.begin_loading(data, name)
+		_song.begin_loading(data, name, Array(_guitar.song_slots(songs_dir(), name)))
 	return error
 
 
@@ -102,9 +102,8 @@ func restore_session() -> bool:
 	for name in [SESSION, LEGACY_SESSION]:
 		if _guitar.load_song(session_dir(), name) == "":
 			var data: Dictionary = cfg.get_value("session", name, {})
-			_song.begin_loading(data, data.get("name", ""))
+			_song.begin_loading(data, data.get("name", ""), Array(_guitar.song_slots(session_dir(), name)))
 			return true
-	_mark_session(false)
 	return false
 
 

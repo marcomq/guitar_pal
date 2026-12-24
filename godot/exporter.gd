@@ -63,6 +63,10 @@ static func copy(from: String, to: String) -> String:
 	if to.begins_with("content://") or not FileAccess.file_exists(to):
 		return _write(from, to)
 	var part := to + ".saving"
+	var n := 1
+	while FileAccess.file_exists(part) or DirAccess.dir_exists_absolute(part):
+		n += 1
+		part = "%s.saving%d" % [to, n]
 	var error := _write(from, part)
 	if error == "":
 		var renamed := DirAccess.rename_absolute(part, to)

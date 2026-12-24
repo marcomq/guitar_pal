@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// Frames an export copies in a callback of `block` frames: large callbacks come less often, and copy more.
+/// Every layer is as much work as the loop itself.
+pub(super) fn export_frames(rate: f32, layers: usize, block: usize) -> u64 {
+    let shares = (block as f32 / (EXPORT_BLOCK_S * rate)).ceil().max(1.0);
+    ((EXPORT_S * rate * shares) as u64 / (1 + layers as u64)).max(1)
+}
+
 impl Looper {
     pub(super) fn load(&mut self, slot: usize, audio: Box<[f32]>, bars: u32, sink: &mut impl Sink) {
         let frames = bars as u64 * self.clock.samples_per_bar();
@@ -31,6 +38,46 @@ impl Looper {
         self.slots[slot] = Slot { buffer: Some(audio), len, copied, ..Slot::default() };
         self.invalidate_slot(slot);
         sink.event(LoopEvent::Loaded { slot, bars });
+    }
+
+    pub(super) fn retime(
+        &mut self,
+        bpm: f32,
+        audio: [Option<Box<[f32]>>; SLOTS],
+        revisions: [u64; SLOTS],
+        sink: &mut impl Sink,
+    ) {
+        let clock = BarClock::new(self.rate, bpm, self.clock.beats_per_bar);
+        let (old_bar, bar) = (self.clock.samples_per_bar(), clock.samples_per_bar());
+        let in_use = self.origin.is_some()
+            || self.listening
+            || self.fading.is_some()
+            || self.finishing.is_some()
+            || self.layering.is_some()
+            || self.export.is_some();
+        let fits = |slot: usize| {
+            let frames = audio[slot].as_ref().map_or(0, |a| (a.len() / 2) as u64);
+            let len = self.slots[slot].len;
+            (len > 0) == audio[slot].is_some()
+                && frames >= len / old_bar * bar
+                && revisions[slot] == self.state.slot_revision[slot].load(Relaxed)
+        };
+        if in_use || !(0..SLOTS).all(fits) {
+            sink.event(LoopEvent::Refused { slot: None, why: Refusal::Busy });
+            return audio.into_iter().flatten().for_each(|a| sink.free(a));
+        }
+        self.set_undo(None, sink);
+        for (slot, audio) in audio.into_iter().enumerate() {
+            let Some(audio) = audio else { continue };
+            let (len, copied) = (self.slots[slot].len / old_bar * bar, (audio.len() / 2) as u64);
+            self.empty(slot, sink);
+            self.slots[slot] = Slot { buffer: Some(audio), len, copied, ..Slot::default() };
+            self.invalidate_slot(slot);
+        }
+        let old = self.click_clock();
+        (self.clock, self.free) = (clock, None);
+        self.regrid(old);
+        sink.event(LoopEvent::Retimed { bpm: clock.bpm });
     }
 
     #[allow(clippy::too_many_arguments, reason = "the fields of `LoopCommand::Place`")]
@@ -64,7 +111,7 @@ impl Looper {
             self.make_room(slot, sink);
         }
         if tempo.is_some() {
-            self.clock = clock;
+            (self.clock, self.free) = (clock, None);
             sink.event(LoopEvent::Tempo { bpm: self.clock.bpm, beats_per_bar: self.clock.beats_per_bar });
         }
         if self.fades(slot) {
@@ -104,12 +151,11 @@ impl Looper {
     }
 
     /// Copies the next piece of the export; hands it over once complete.
-    pub(super) fn export_step(&mut self, sink: &mut impl Sink) {
+    pub(super) fn export_step(&mut self, block: usize, sink: &mut impl Sink) {
         let Some(e) = &mut self.export else { return };
         let s = &self.slots[e.slot];
         let Some(buf) = &s.buffer else { return };
-        // Every layer is as much work as the loop itself.
-        let n = ((EXPORT_S * self.rate) as u64 / (1 + s.heard as u64)).max(1).min(e.frames - e.done);
+        let n = export_frames(self.rate, s.heard, block).min(e.frames - e.done);
         let (a, b) = (2 * e.done as usize, 2 * (e.done + n) as usize);
         let start = 2 * s.start as usize;
         e.into[a..b].copy_from_slice(&buf[start + a..start + b]);

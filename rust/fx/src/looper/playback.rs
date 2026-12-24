@@ -24,15 +24,35 @@ impl Looper {
             return sink.event(LoopEvent::Playing { slot });
         };
         let at = match (switch, self.voice) {
-            (Switch::LoopEnd, Some(v)) => {
-                let len = self.slots[v.slot].len.max(1);
-                v.start + (self.now - v.start).div_ceil(len) * len
-            }
+            (Switch::LoopEnd, Some(v)) => self.loop_end(v),
             _ => self.next_bar(),
         };
         self.stop_at = None;
         self.queued = Some((slot, at));
         sink.event(LoopEvent::Queued { slot });
+    }
+
+    /// When `v` comes round to its start, now or next.
+    fn loop_end(&self, v: Voice) -> u64 {
+        let len = self.slots[v.slot].len.max(1);
+        v.start + (self.now - v.start).div_ceil(len) * len
+    }
+
+    /// The loop in `slot` was `old` frames long until now: what waits for its end comes sooner.
+    pub(super) fn loop_shortened(&mut self, slot: usize, old: u64) {
+        let Some(v) = self.voice.filter(|v| v.slot == slot && v.start <= self.now) else { return };
+        let end = self.loop_end(v);
+        if let Some((_, at)) = &mut self.queued {
+            // One that waits for the next bar line comes no later than that anyway.
+            *at = end.min(*at);
+        }
+        let len = self.slots[slot].len;
+        if let Some(s) = &mut self.song {
+            s.next = match s.at {
+                None => end.min(s.next),
+                Some(i) => (s.next - (old - len) * s.parts[i].1.max(1) as u64).max(self.now),
+            };
+        }
     }
 
     pub(super) fn stop(&mut self, fade_s: Option<f32>, sink: &mut impl Sink) {
@@ -71,10 +91,7 @@ impl Looper {
             return;
         }
         let next = match self.voice {
-            Some(v) if self.slots[v.slot].len > 0 => {
-                let l = self.slots[v.slot].len;
-                v.start + (self.now - v.start).div_ceil(l) * l
-            }
+            Some(v) if self.slots[v.slot].len > 0 => self.loop_end(v),
             _ => {
                 if self.origin.is_none() {
                     self.start_transport();

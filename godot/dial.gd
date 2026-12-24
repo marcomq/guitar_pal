@@ -17,8 +17,9 @@ const WHEEL_R := 64.0
 ## From the wheel's centre to the outside of its progress arc.
 const WHEEL_OUT := WHEEL_R + 26.0
 const HEIGHT := 2.0 * WHEEL_OUT + 8.0
-## Where the flower's petals end while it is quiet, as part of the screen's height (flower.gdshader).
-const FLOWER_END := 0.36
+## Where the flower sits and how far its petals reach while it is quiet, as part of the height (flower.gdshader).
+const FLOWER_AT := 0.2
+const FLOWER_REACH := 0.16
 ## From the edge of the screen when the wheel stands beside the flower.
 const CORNER_MARGIN := 8.0
 
@@ -83,7 +84,7 @@ func _draw() -> void:
 	var y := bottom - HEIGHT
 	if top and y < top.get_global_rect().end.y:
 		return
-	if y < FLOWER_END * size.y:
+	if y < FLOWER_AT * size.y + FLOWER_REACH * minf(size.y, size.x * 16.0 / 9.0):
 		_draw_corner(font, bottom)
 		_draw_wheel(font, Vector2(size.x - CORNER_MARGIN - WHEEL_OUT, y + 4.0 + WHEEL_OUT))
 		return

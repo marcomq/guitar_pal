@@ -110,7 +110,9 @@ vec4 petal_layer(float psi, float r, float rr, float phase, float reach) {
 
 void fragment() {
 	vec2 res = 1.0 / SCREEN_PIXEL_SIZE;
-	vec2 p = (UV - flower_at) * vec2(res.x / res.y, 1.0);
+	// As large as the height allows, but on screens taller than 9:16 no wider than the screen.
+	float aspect = res.x / res.y;
+	vec2 p = (UV - flower_at) * vec2(aspect, 1.0) * max(1.0, 0.5625 / aspect);
 	float r = length(p);
 	// 0 at the bottom (lows) .. 1 at the top (highs), mirrored left/right.
 	float psi = atan(p.x, p.y);

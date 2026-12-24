@@ -14,6 +14,7 @@ mod status;
 mod tests;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use fx::looper::{
     DEFAULT_TAKE_S, LoopCommand, LoopState, MAX_FADE_S, SLOTS, SONG_PARTS, Switch, export_buffer, layer_buffer,
@@ -55,6 +56,8 @@ pub struct Desk {
     /// The name each slot's loop had before it was deleted or replaced, for `undo`: another part may take the
     /// name meanwhile.
     deleted: [Option<String>; SLOTS],
+    /// The same for the last edit sent, and the slot's revision before it: it counts once the looper has done it.
+    replacing: [Option<(Option<String>, u64)>; SLOTS],
 }
 
 impl Desk {
@@ -77,6 +80,7 @@ impl Desk {
             generation: 0,
             slot_edits: [0; SLOTS],
             deleted: Default::default(),
+            replacing: Default::default(),
         };
         let audio = LoopAudio {
             commands: commands_rx,
@@ -214,6 +218,7 @@ impl Desk {
         let Some((_, state)) = &self.attached else { return Err("the looper is not running".into()) };
         let st = state.snapshot();
         let slot = st.undo.ok_or("nothing to undo")?;
+        self.settle_name(slot);
         self.send(LoopCommand::Undo { slot })?;
         if st.slot_bars[slot] == 0
             && let Some(name) = self.deleted[slot].take()
@@ -247,6 +252,11 @@ impl Desk {
         self.send(LoopCommand::Export { slot, into: export_buffer(*rate, st.bpm, st.beats_per_bar, bars) })
     }
 
+    /// Whether the audio is gone, which would answer an export.
+    pub fn is_silent(&self) -> bool {
+        self.exported.is_abandoned()
+    }
+
     pub fn take_export(&mut self) -> Option<Exported> {
         self.exported.pop().ok()
     }
@@ -274,12 +284,24 @@ impl Desk {
         self.send(LoopCommand::Metronome(on))
     }
 
-    fn holds_loop(&self, slot: usize) -> bool {
-        self.attached.as_ref().is_some_and(|(_, state)| state.snapshot().slot_bars.get(slot).is_some_and(|&b| b > 0))
+    /// Whether `slot` holds a loop, and its revision.
+    fn slot_now(&self, slot: usize) -> (bool, u64) {
+        let Some((_, state)) = self.attached.as_ref().filter(|_| slot < SLOTS) else { return (false, 0) };
+        let revision = state.slot_revision[slot].load(Ordering::Relaxed);
+        (state.snapshot().slot_bars[slot] > 0, revision)
+    }
+
+    /// The name from before the last edit of `slot` is the one `undo` brings back, if the looper did that edit.
+    fn settle_name(&mut self, slot: usize) {
+        let revision = self.slot_now(slot).1;
+        if let Some((name, _)) = self.replacing[slot].take_if(|(_, before)| *before != revision) {
+            self.deleted[slot] = name;
+        }
     }
 
     pub(crate) fn send(&mut self, cmd: LoopCommand) -> Result<(), String> {
         let reset = matches!(cmd, LoopCommand::Reset);
+        let retime = matches!(cmd, LoopCommand::Retime { .. });
         let undo = matches!(cmd, LoopCommand::Undo { .. });
         let loaded = matches!(cmd, LoopCommand::Load { .. } | LoopCommand::Place { .. });
         let edit = match &cmd {
@@ -295,20 +317,26 @@ impl Desk {
             _ => None,
         };
         // Read before the audio thread gets the command: a delete or a retake empties the slot.
-        let held = edit.filter(|&slot| !undo && self.holds_loop(slot));
+        let edit = edit.filter(|&slot| slot < SLOTS);
+        let (held, revision) = edit.map_or((false, 0), |slot| self.slot_now(slot));
+        if let Some(slot) = edit {
+            self.settle_name(slot);
+        }
         self.commands.push(cmd).map_err(|_| "the looper's queue is full".to_string())?;
         if reset {
             self.generation += 1;
         }
-        if let Some(slot) = held {
-            self.deleted[slot] = Some(self.slots.names[slot].clone());
-        } else if reset {
-            self.deleted = Default::default();
-        } else if loaded && let Some(name) = edit.and_then(|slot| self.deleted.get_mut(slot)) {
-            *name = None;
+        if reset {
+            (self.deleted, self.replacing) = Default::default();
         }
-        if let Some(edits) = edit.and_then(|slot| self.slot_edits.get_mut(slot)) {
-            *edits += 1;
+        if retime {
+            self.slot_edits.iter_mut().for_each(|edits| *edits += 1);
+        }
+        if let Some(slot) = edit {
+            if !undo && (held || loaded) {
+                self.replacing[slot] = Some((held.then(|| self.slots.names[slot].clone()), revision));
+            }
+            self.slot_edits[slot] += 1;
         }
         Ok(())
     }

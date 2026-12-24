@@ -36,7 +36,6 @@ Simpler code:
 - Rename, Retake and Delete exist twice, as buttons and in the menu on a long press.
 
 Odd or missing in the app:
-- The metronome only clicks while the looper runs.
 - Tapping the part that is playing does nothing.
 - The Delete and Retake buttons only show while a part plays.
 - "Restore defaults" does not ask first.

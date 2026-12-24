@@ -8,6 +8,7 @@ extends Control
 
 const RECORD_AUDIO := "android.permission.RECORD_AUDIO"
 const HEADER_BUTTON_SIZE := Vector2(96, 76)
+const HEADER_COLOR := Color(0.15, 0.2, 0.2)
 ## Between the pedal and the edge of the screen, and between the pedal's edge and its controls.
 const PEDAL_MARGIN := 16
 const PEDAL_PAD := 20
@@ -24,7 +25,7 @@ const SLOT_COLORS = Parts.SLOT_COLORS
 const FADE_OUT_S := 4.0
 ## Layers on one part, as in the looper.
 const MAX_LAYERS := 8
-const MICS := {"builtin": "built-in", "usb": "USB", "headset": "headset"}
+const MICS := {"builtin": "built-in", "back": "built-in, back", "usb": "USB", "headset": "headset"}
 @onready var guitar: Node = $Guitar
 @onready var visual: ColorRect = $Visual
 var _settings := Settings.DEFAULTS.duplicate()
@@ -67,6 +68,9 @@ var _song_menu := preload("res://song_menu.gd").new()
 var _songs_menu := preload("res://songs_menu.gd").new()
 var _settings_menu := preload("res://settings_menu.gd").new()
 var _latency_dialog := preload("res://latency_dialog.gd").new()
+var _tuner := preload("res://tuner_dialog.gd").new()
+var _metronome := preload("res://metronome.gd").new()
+var _metronome_button: Button
 var _exporter := preload("res://exporter.gd").new()
 var _importer := preload("res://importer.gd").new()
 var _pedal := preload("res://pedal.gd").new()
@@ -83,9 +87,14 @@ var _confirmed := Callable()
 var _opened := ""
 var _clipped := 0
 var _clip_check := 0.0
+var _mic_breaks := Vector2i.ZERO
 ## The pedal scrolls once its content is taller than the screen (all parts, effects open).
 var _pedal_scroll: ScrollContainer
 var _pedal_body: VBoxContainer
+## Height of the camera at the top of the screen, which nothing may lie under.
+var _camera := 0.0
+## The open effects stay in view at the end of the page, until the player scrolls away.
+var _at_end := false
 
 
 func _ready() -> void:
@@ -97,7 +106,10 @@ func _ready() -> void:
 	guitar.started.connect(_on_started)
 	guitar.failed.connect(func(msg: String) -> void:
 		printerr("guitar_pal: ", msg)
-		_info.text = "Error: " + msg)
+		_info.text = "Error: " + msg
+		if "microphone: " in msg and _settings.mic_source != Settings.DEFAULTS.mic_source:
+			_give_up_mic()
+			guitar.start.call_deferred())
 	guitar.loop_event.connect(_on_loop_event)
 	guitar.take_event.connect(_on_take_event)
 	if OS.get_name() == "Android":
@@ -114,12 +126,18 @@ func _process(delta: float) -> void:
 	var on := Color(0.35, 1.0, 0.55) if guitar.is_running() else Color(0.2, 0.2, 0.2)
 	(_lamp.get_theme_stylebox("panel") as StyleBoxFlat).bg_color = on
 	_loop = guitar.loop_state()
+	_metronome.refresh(_loop, _settings, _tuner.visible or _latency_dialog.visible, _is_busy() or _sounds(),
+		_route in _latency, delta)
 	_show_dial(mat, delta)
 	_blink = fmod(_blink + delta * 2.0, 1.0)
 	_names_in -= delta
 	if _names_in <= 0.0:
 		_names_in = 0.25
 		_slot_names = guitar.slot_names()
+	var breaks: Vector2i = guitar.mic_breaks()
+	if breaks != _mic_breaks:
+		_mic_breaks = breaks
+		print("guitar_pal: microphone interrupted: %d gaps, %d skips" % [breaks.x, breaks.y])
 	_clip_check -= delta
 	if _latency_dialog.is_measuring():
 		_clipped = guitar.input_clipped() # its own tones, not the guitar
@@ -132,7 +150,9 @@ func _process(delta: float) -> void:
 	_mic_check -= delta
 	if _mic_check <= 0.0:
 		_mic_check = 2.0
-		_mic_sources = guitar.mic_sources()
+		# On desktop, looking for microphones may open each of them: only at a start and for the settings.
+		if OS.get_name() == "Android":
+			_find_mics()
 		_use_mic()
 	if _dirty:
 		_save_in -= delta
@@ -197,7 +217,6 @@ func _apply_settings() -> void:
 		take[key] = _settings[key]
 	guitar.take_settings(take)
 	guitar.set_knob("monitor", 1.0 if _settings.monitor else 0.0)
-	guitar.metronome(_settings.metronome)
 	guitar.stop_fade(FADE_OUT_S if _settings.fade_out else 0.0)
 
 
@@ -212,10 +231,40 @@ func _restore_defaults() -> void:
 
 # --- Microphone and latency -------------------------------------------------------------------------------
 
+func _find_mics() -> void:
+	_mic_sources = guitar.mic_sources()
+	var names := PackedStringArray()
+	for source in _mic_sources:
+		names.append(_mic_name(source))
+	_settings_menu.show_mics(_mic_sources, names)
+
+
+## On desktop a microphone goes by its device name, and "builtin" is the one chosen in the system.
+func _mic_name(source: String) -> String:
+	if source == "builtin" and not "back" in _mic_sources and OS.get_name() != "Android":
+		return "system default"
+	return MICS.get(source, source)
+
+
 ## Goes on to the next connected microphone.
 func _next_mic() -> void:
-	_put("mic_source", _mic_sources[(_mic_sources.find(guitar.mic_source()) + 1) % _mic_sources.size()])
+	_choose_mic(_mic_sources[(_mic_sources.find(guitar.mic_source()) + 1) % _mic_sources.size()])
+
+
+func _choose_mic(source: String) -> void:
+	_put("mic_source", source)
+	if _is_busy():
+		_msg.text = "The microphone changes once the recording is done."
 	_use_mic()
+
+
+## The microphone chosen can't be used: back to the default, and not tried again.
+func _give_up_mic() -> void:
+	_msg.text = "The microphone \"%s\" can't be used." % _mic_name(_settings.mic_source)
+	_settings.mic_source = Settings.DEFAULTS.mic_source
+	guitar.set_mic_source(_settings.mic_source)
+	_settings_menu.refresh()
+	_changed()
 
 
 ## Starts the audio again when the microphone chosen is connected but not the one in use.
@@ -235,7 +284,26 @@ func _open_latency() -> void:
 	if _is_busy():
 		_msg.text = "Finish the recording first."
 	else:
-		_latency_dialog.open()
+		_latency_dialog.open(guitar.headphones())
+
+
+func _open_tuner() -> void:
+	if _is_busy():
+		_msg.text = "Finish the recording first."
+	else:
+		_stop_loops()
+		guitar.backing_stop()
+		_tuner.open()
+
+
+func _toggle_metronome() -> void:
+	_metronome.visible = not _metronome.visible
+	Ui.paint(_metronome_button, Ui.GOLD.darkened(0.5) if _metronome.visible else HEADER_COLOR)
+
+
+func _set_tempo(bpm: float) -> void:
+	_put("bpm", bpm)
+	_settings_menu.refresh()
 
 
 func _measure_latency() -> void:
@@ -288,6 +356,8 @@ func _build_menus() -> void:
 
 	_settings_menu.setup(_settings)
 	_settings_menu.changed.connect(_put)
+	_settings_menu.mic_chosen.connect(_choose_mic)
+	_settings_menu.about_to_popup.connect(_find_mics)
 	_settings_menu.delete_all.connect(func() -> void: _ask("Delete all parts?", "Delete all", _delete_all))
 	_settings_menu.restore_defaults.connect(_restore_defaults)
 	add_child(_settings_menu)
@@ -316,16 +386,31 @@ func _build_menus() -> void:
 	_latency_dialog.start_requested.connect(_measure_latency)
 	_latency_dialog.measured.connect(_on_latency)
 	add_child(_latency_dialog)
+	_tuner.setup(guitar)
+	add_child(_tuner)
 
 	_exporter.setup(guitar)
 	_exporter.message.connect(func(text: String) -> void: _msg.text = text)
 	add_child(_exporter)
 
 
+## How much of the screen's top the phone's camera takes.
+func _camera_height() -> float:
+	if not OS.has_feature("mobile"):
+		return 0.0
+	var to_page := get_viewport_rect().size.y / DisplayServer.window_get_size().y
+	return DisplayServer.get_display_safe_area().position.y * to_page
+
+
 ## The device info at the top, and the dial behind everything.
 func _build_top() -> void:
 	var top := Ui.column(self, 5)
-	top.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE, Control.PRESET_MODE_MINSIZE, 24)
+	var place := func() -> void:
+		top.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE, Control.PRESET_MODE_MINSIZE, 24)
+		_camera = _camera_height()
+		top.position.y += _camera
+	place.call()
+	get_viewport().size_changed.connect(place)
 	_dial.listen(guitar)
 	_dial.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_dial.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -352,12 +437,17 @@ func _build_pedal() -> VBoxContainer:
 	_pedal_scroll = ScrollContainer.new()
 	_pedal_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	pedal.add_child(_pedal_scroll)
+	var bar := _pedal_scroll.get_v_scroll_bar()
+	bar.value_changed.connect(func(at: float) -> void: _at_end = at >= bar.max_value - bar.page - 1.0)
+	bar.changed.connect(func() -> void:
+		if _at_end and _effects.visible:
+			bar.value = bar.max_value)
 	_pedal_body = Ui.column(_pedal_scroll, 10)
 	_pedal_body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	return _pedal_body
 
 
-## Lamp, title and the button for the settings; below them microphone and headphones, when there is a choice.
+## Lamp, title and the buttons for tuner, metronome and settings; below them microphone and headphones, when there is a choice.
 func _build_header(parent: Node) -> void:
 	var head := Ui.row(parent)
 	_lamp = Panel.new()
@@ -370,14 +460,23 @@ func _build_header(parent: Node) -> void:
 	title.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	title.add_theme_color_override("font_color", Ui.CREAM)
 	title.autowrap_mode = TextServer.AUTOWRAP_OFF
-	var settings := Ui.big(head, "⚙", Color(0.15, 0.2, 0.2), _settings_menu.open)
+	var tuner := Ui.big(head, "Tuner", HEADER_COLOR, _open_tuner)
+	_metronome_button = Ui.big(head, "Metronome", HEADER_COLOR, _toggle_metronome)
+	for b in [tuner, _metronome_button]:
+		b.custom_minimum_size.y = HEADER_BUTTON_SIZE.y
+		b.size_flags_horizontal = Control.SIZE_SHRINK_END
+		b.add_theme_font_size_override("font_size", 20)
+	var settings := Ui.big(head, "⚙", HEADER_COLOR, _settings_menu.open)
 	settings.custom_minimum_size = HEADER_BUTTON_SIZE
 	settings.size_flags_horizontal = Control.SIZE_SHRINK_END
 	settings.add_theme_font_size_override("font_size", 32)
 	settings.tooltip_text = "Settings"
+	_metronome.setup(guitar, _settings.bpm)
+	_metronome.tempo_chosen.connect(_set_tempo)
+	parent.add_child(_metronome)
 	var audio := Ui.row(parent)
 	_mic_button = Ui.button(audio, "", _next_mic)
-	_measure_button = Ui.button(audio, "Measure the headphone delay …", _open_latency)
+	_measure_button = Ui.button(audio, "Measure the sound delay …", _open_latency)
 	_measure_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_mic_button.hide()
 	_measure_button.hide()
@@ -402,6 +501,7 @@ func _build_effects(parent: Node) -> void:
 		fold.add_theme_color_override(state, Ui.GOLD)
 	fold.pressed.connect(func() -> void:
 		_effects.visible = not _effects.visible
+		_at_end = _effects.visible
 		fold.text = "EFFECTS  ▾" if _effects.visible else "EFFECTS  ▸")
 
 
@@ -451,7 +551,7 @@ func _build_looper(parent: Node) -> void:
 
 ## As tall as its content, but never taller than the screen: the rest scrolls.
 func _fit_pedal() -> void:
-	var room := get_viewport_rect().size.y - 2 * PEDAL_PAD - PEDAL_MARGIN - 40
+	var room := get_viewport_rect().size.y - 2 * PEDAL_PAD - PEDAL_MARGIN - 40 - _camera
 	var want := minf(_pedal_body.get_combined_minimum_size().y, room)
 	if not is_equal_approx(_pedal_scroll.custom_minimum_size.y, want):
 		_pedal_scroll.custom_minimum_size.y = want
@@ -604,7 +704,6 @@ func _layer() -> void:
 		_open_latency()
 		return
 	if not _is_layering():
-		_choices.hide() # another cut of the part would not fit the layer
 		_msg.text = "Play over %s: each pass adds to the layer.\nTap ■ Done whenever you like." % _name(_loop.get("playing", -1))
 	guitar.layer()
 
@@ -671,18 +770,22 @@ func _open_part_menu(slot: int) -> void:
 	_part_menu.open(slot, _name(slot), _gain(slot))
 
 
-## The microphone, where there is a choice; the measuring, until it is done for these headphones.
+## The microphone, where there is a choice; the measuring, until it is done for these headphones; for the
+## loudspeaker only the metronome needs it.
 func _show_audio_buttons() -> void:
 	var free: bool = guitar.is_running() and not _is_busy()
 	_mic_button.visible = free and _mic_sources.size() > 1
-	_mic_button.text = "Mic: " + MICS.get(guitar.mic_source(), "")
-	_measure_button.visible = free and guitar.headphones() and not _route in _latency
+	_mic_button.text = "Mic: " + _mic_name(guitar.mic_source()).left(24)
+	_measure_button.visible = free and (guitar.headphones() or _metronome.visible) \
+		and not _route in _latency
 
 
 func _show_buttons() -> void:
 	var recording: bool = _loop.get("recording", -1) >= 0 or _loop.get("counting_in", false)
 	var layering := _is_layering()
 	_rec.disabled = _take == "cutting" or layering
+	if layering:
+		_choices.hide() # another cut of the part would not fit the layer
 	match _take:
 		"listening":
 			_rec.text = "■ Done"
@@ -812,11 +915,18 @@ func _on_loop_event(kind: String, slot: int, bars: int, why: String) -> void:
 		"layers":
 			_session_changed()
 			_msg.text = "%s: %s" % [_name(slot), "no layer" if bars == 0 else "1 layer" if bars == 1 else "%d layers" % bars]
+		"retiming":
+			_msg.text = "Changing the tempo …"
+		"retimed":
+			_choices.hide()
+			_session_changed()
+			_msg.text = "The parts play at %d BPM now" % bars
 		"refused":
 			var reasons := {
 				"empty": "%s is empty" % _name(slot),
 				"busy": "%s is playing: ■ Stop first" % _name(slot) if slot >= 0 else "Busy right now",
 				"tempo": "The tempo is fixed while there are parts",
+				"range": "Parts can play between half and double the tempo they were recorded at",
 				"slot": "There is no such part",
 				"speaker": "Layers need headphones: the microphone would record the loop again.",
 			}
@@ -842,8 +952,13 @@ func _on_started(mic: String, sample_rate: int, bluetooth: bool, output: String)
 	_audio_hint.text = "Loop playback works over Bluetooth. Live monitoring has a delay." if bluetooth else ""
 	_audio_hint.visible = bluetooth
 	_effects.send()
+	_metronome.on_started()
 	_apply_settings()
 	_use_latency()
+	_find_mics()
+	if guitar.mic_source() == Settings.DEFAULTS.mic_source and guitar.mic_source() != _settings.mic_source \
+			and _settings.mic_source in _mic_sources:
+		_give_up_mic()
 	_slot_names = guitar.slot_names()
 	_song.clear()
 	_show_song()
@@ -865,7 +980,7 @@ func _show_dial(mat: ShaderMaterial, delta: float) -> void:
 	_tint = _tint.lerp(want, 1.0 - exp(-delta * 3.0))
 	mat.set_shader_parameter("tint", _tint)
 	var beat := _dial.pulse
-	if _loop.get("running", false):
+	if _loop.get("running", false) or _metronome.visible:
 		beat = pow(1.0 - float(_loop.get("beat_phase", 0.0)), 3.0)
 	mat.set_shader_parameter("rim_glow", 1.0 + (2.5 * beat if recording else 0.0))
 

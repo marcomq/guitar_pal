@@ -56,6 +56,19 @@ impl Biquad {
         }
     }
 
+    pub fn notch(sample_rate: f32, hz: f32, q: f32) -> Self {
+        let (cos, alpha) = Self::omega(sample_rate, hz, q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: 1.0 / a0,
+            b1: -2.0 * cos / a0,
+            b2: 1.0 / a0,
+            a1: -2.0 * cos / a0,
+            a2: (1.0 - alpha) / a0,
+            ..Self::passthrough()
+        }
+    }
+
     /// A peaking EQ of `gain_db` at `hz`. Keeps the state, so it can change while running.
     pub fn set_peaking(&mut self, sample_rate: f32, hz: f32, q: f32, gain_db: f32) {
         let (cos, alpha) = Self::omega(sample_rate, hz, q);

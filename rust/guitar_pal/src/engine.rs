@@ -13,7 +13,7 @@ use fx::clock::BarClock;
 use fx::display::Display;
 use fx::looper::{LoopSnapshot, SLOTS};
 
-use crate::audio::{Audio, AudioOptions, MicSource, headphones_connected};
+use crate::audio::{Audio, AudioOptions, headphones_connected};
 use crate::backing::BackingDesk;
 use crate::control::{Command, Control};
 use crate::export::{Export, LoopCopy, Recording};
@@ -31,7 +31,7 @@ const TAP_SECONDS: usize = 1;
 /// A quarter second of (microphone, output) pairs for the display; the UI reads it every frame, and drops what
 /// it missed.
 const DISPLAY_SECONDS: f32 = 0.25;
-/// The looper hands out 2 s a callback: a part of 30 minutes takes 10 s, more with large callbacks.
+/// The looper hands out 2 s a callback: a part of 30 minutes takes up to 10 s, with all its layers up to 45 s.
 const EXPORT_WAIT: Duration = Duration::from_secs(100);
 // There is one export ring per running engine. Saving and exporting use the same ring.
 static EXPORT: Mutex<()> = Mutex::new(());
@@ -41,7 +41,8 @@ static EXPORT: Mutex<()> = Mutex::new(());
 pub struct Info {
     pub sample_rate: u32,
     pub mic_name: String,
-    pub mic_source: MicSource,
+    /// The microphone in use, one of `audio::mic_sources`.
+    pub mic_source: String,
     /// Bluetooth output: far too late to play along.
     pub bluetooth: bool,
     /// What the sound comes out of, by name.
@@ -83,12 +84,13 @@ impl Guitar {
             // Known before the first sound: the microphone must not reach the loudspeaker even for a moment.
             params.set_headphones(headphones_connected());
         }
+        let emulated = opts.emulated;
         let audio =
             Audio::start(opts, params.clone(), listen_tap, display_tx, loop_audio, backing_audio, latency_audio)?;
         desk.lock().unwrap_or_else(|e| e.into_inner()).attach(audio.sample_rate as f32, audio.loop_state.clone());
         let reporter = Reporter::start(loop_reports, control.loop_publisher());
         let taker = Taker::start(desk.clone(), control.loop_publisher());
-        let headphones = (!opts.emulated).then(|| Headphones::watch(control.command_publisher()));
+        let headphones = (!emulated).then(|| Headphones::watch(control.command_publisher()));
         let listen = Listen::start(audio.sample_rate, listening);
         let rate = audio.sample_rate as f32;
         Ok(Self {
@@ -195,6 +197,12 @@ impl Guitar {
         song::write(&folder, &song, &pcm)
     }
 
+    /// The slots the song `name` in `dir` has loops for.
+    pub fn song_slots(&self, dir: &Path, name: &str) -> Vec<usize> {
+        let song = song::folder(dir, name).and_then(|folder| song::read(&folder));
+        song.map(|s| s.loops.iter().map(|l| l.slot).collect()).unwrap_or_default()
+    }
+
     /// Deletes the song `name` from `dir`; the loops in the looper stay.
     pub fn delete_song(&self, dir: &Path, name: &str) -> Result<()> {
         song::delete(dir, name)
@@ -278,16 +286,28 @@ impl Guitar {
     }
 
     /// A copy of the loop, its frame count, and the slot revision of the copied audio.
-    fn export(desk: &Mutex<Desk>, slot: usize) -> Result<(Box<[f32]>, u64, u64)> {
+    pub(crate) fn export(desk: &Mutex<Desk>, slot: usize) -> Result<(Box<[f32]>, u64, u64)> {
         let _guard = EXPORT.lock().unwrap_or_else(|e| e.into_inner());
         let lock = || desk.lock().unwrap_or_else(|e| e.into_inner());
-        lock().export(slot).map_err(Error::Song)?;
+        let generation = {
+            let mut desk = lock();
+            // The answer to one that was given up may still be there.
+            while desk.take_export().is_some() {}
+            desk.export(slot).map_err(Error::Song)?;
+            desk.generation()
+        };
         let start = Instant::now();
         while start.elapsed() < EXPORT_WAIT {
             if let Some((got, pcm, frames, revision)) = lock().take_export()
                 && got == slot
             {
                 return Ok((pcm, frames, revision));
+            }
+            if lock().generation() != generation {
+                return Err(Error::Song("the parts were deleted meanwhile".into()));
+            }
+            if lock().is_silent() {
+                return Err(Error::Song("the audio stopped meanwhile".into()));
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -303,12 +323,18 @@ impl Guitar {
         self.audio.stats.input_clipped.load(Ordering::Relaxed)
     }
 
+    /// How often the microphone was interrupted since the start: it ran dry, and too much had piled up.
+    pub fn mic_breaks(&self) -> (usize, usize) {
+        let b = &self.audio.stats.mic_breaks;
+        (b.gaps.load(Ordering::Relaxed), b.skips.load(Ordering::Relaxed))
+    }
+
     pub fn info(&self) -> Info {
         let a = &self.audio;
         Info {
             sample_rate: a.sample_rate,
             mic_name: a.mic_name.clone(),
-            mic_source: a.mic_source,
+            mic_source: a.mic_source.clone(),
             bluetooth: a.bluetooth,
             output: a.output.clone(),
         }

@@ -1,6 +1,6 @@
 //! What goes into the looper and what comes out of it.
 
-use super::SONG_PARTS;
+use super::{SLOTS, SONG_PARTS};
 
 /// When a queued slot takes over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,7 +13,8 @@ pub enum Switch {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant, reason = "a boxed song would be freed on the audio thread")]
 pub enum LoopCommand {
-    /// Only while stopped and with all slots empty: the loops are cut to the grid.
+    /// Only while stopped. With loops, which are cut to the grid, only the metronome's own tempo until the next one
+    /// plays or is recorded.
     Tempo {
         bpm: f32,
         beats_per_bar: u32,
@@ -83,7 +84,10 @@ pub enum LoopCommand {
         audio: Box<[f32]>,
         bars: u32,
     },
+    /// Clicks on every beat: of the loops, or without one, of the tempo set.
     Metronome(bool),
+    /// What is played now becomes a take (`Capture`): over a loudspeaker, the metronome is silent meanwhile.
+    Listening(bool),
     /// Another ring, from `ring_buffer`: it bounds the length of a take. What the old one holds is gone; it stays
     /// until a running take or capture is through.
     Ring {
@@ -108,6 +112,14 @@ pub enum LoopCommand {
         tempo: Option<(f32, u32)>,
         anchor: u64,
         adjust: bool,
+    },
+    /// All loops at another tempo, as long as before in bars: `audio` holds each one again, with its seam, made from
+    /// the loop at `revisions` (`LoopState::slot_revision`). Only while nothing sounds or is recorded; refused if a
+    /// loop changed since. Nothing from before can be undone afterwards.
+    Retime {
+        bpm: f32,
+        audio: [Option<Box<[f32]>>; SLOTS],
+        revisions: [u64; SLOTS],
     },
     /// Plays `parts[..len]`, (slot, times) each, from the end of the loop playing now; after the last, again
     /// from `parts[again]`. Any other `Play`, `Stop`, `Record` or `Place` ends it.
@@ -179,6 +191,10 @@ pub enum LoopEvent {
     Tempo {
         bpm: f32,
         beats_per_bar: u32,
+    },
+    /// All loops play at this tempo from now on.
+    Retimed {
+        bpm: f32,
     },
     Refused {
         slot: Option<usize>,

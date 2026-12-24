@@ -171,6 +171,40 @@ fn took(run: &Run) -> Option<(usize, u32, f32, Vec<u32>)> {
     })
 }
 
+/// With the metronome the first part is whole bars of its tempo, though the player drifts a little from it.
+#[test]
+fn the_metronome_sets_the_tempo_of_the_first_part() {
+    let player = Player { bpm: 91.0, repeats: 3, ..Player::default() };
+    let played = player.play();
+    let (first, last) = (played.downbeats[0] as f32 / SR, *played.downbeats.last().unwrap() as f32 / SR);
+    let session = Session::start(Params::default(), 4.0);
+    let tempo = Tap { at_s: 0.05, command: Command::Tempo { bpm: 90.0, beats_per_bar: 4 } };
+    let on = Tap { at_s: 0.1, command: Command::Metronome { on: true } };
+    let run = session.run(&played.audio, &[tempo, on, take(first - 0.4), take(last + 0.1)], 3.0);
+    report("with the metronome", &played, &run);
+    let left = run.left();
+    let listening = &left[((first + 0.2) * SR) as usize..(last * SR) as usize];
+    assert!(peak(&left[..((first - 0.4) * SR) as usize]) > 0.1, "it clicks before the take");
+    assert!(peak(listening) < 1e-3, "and is silent while it listens: {}", peak(listening));
+    let (slot, bars, bpm, _) = took(&run).expect("the part");
+    assert_eq!((slot, bars, bpm), (0, 4, 90.0));
+}
+
+/// Neither the reverb nor the volume changes the click: between two of them it is silent.
+#[test]
+fn the_metronome_stays_out_of_the_effects() {
+    let params = Params::default();
+    params.set("reverb_mix", 1.0);
+    params.set("output_gain_db", -40.0);
+    let session = Session::start(params, 4.0);
+    let on = Tap { at_s: 0.1, command: Command::Metronome { on: true } };
+    let left = session.run(&[], &[on], 3.0).left();
+    let first = left.iter().position(|v| v.abs() > 0.01).expect("a click");
+    let after = |s: f32| first + (s * SR) as usize;
+    assert!(peak(&left[first..after(0.03)]) > 0.1);
+    assert!(peak(&left[after(0.05)..after(0.45)]) < 1e-3, "{}", peak(&left[after(0.05)..after(0.45)]));
+}
+
 #[test]
 fn a_second_part_keeps_the_tempo_and_a_song_plays_both() {
     let verse = Player { repeats: 3, ..Player::default() };
@@ -510,4 +544,112 @@ fn the_guitar_is_heard_only_with_the_switch_on_and_never_over_the_speaker() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// How far each sample is from what the two before it say of a tone of `hz`: next to nothing, but for clicks.
+fn clicks_in(v: &[f32], hz: f32) -> f32 {
+    let c = 2.0 * (std::f32::consts::TAU * hz / SR).cos();
+    v.windows(3).map(|s| (s[2] - c * s[1] + s[0]).abs()).fold(0.0, f32::max)
+}
+
+/// A tone is played live from the first sample on, recorded, looped, layered over by the guitar, changed to another
+/// part, stopped, and made faster: at no moment does the sound jump.
+#[test]
+fn a_steady_tone_never_clicks() {
+    const HZ: f32 = 220.0;
+    const CLICK: f32 = 0.004;
+    // It begins and ends softly: a hard edge would be a click of its own.
+    let tone = |s: f32| {
+        let (n, soft) = ((s * SR) as usize, 0.05 * SR);
+        let phase = |i: usize| std::f64::consts::TAU * HZ as f64 * i as f64 / SR as f64;
+        let level = |i: usize| 0.3 * (i.min(n - i) as f32 / soft).min(1.0);
+        (0..n).map(|i| level(i) * phase(i).sin() as f32).collect::<Vec<_>>()
+    };
+    let mut clicked = tone(1.0);
+    let clean = clicks_in(&clicked, HZ);
+    clicked[20_000..].iter_mut().for_each(|v| *v *= 0.95);
+    let found = clicks_in(&clicked, HZ);
+    assert!(clean < CLICK / 10.0 && found > CLICK, "the measure: {clean} without, {found} with a click");
+
+    let params = Params::default();
+    for (knob, value) in [("monitor", 1.0), ("effects", 0.0), ("output_gain_db", -6.0)] {
+        params.set(knob, value);
+    }
+    let session = Session::start(params, 4.0);
+    let play = |at_s: f32, slot| tap(at_s, LoopAction::Play, Some(slot));
+    let headphones = Tap { at_s: 0.0, command: Command::Headphones { connected: Some(true) } };
+    let tempo = Tap { at_s: 0.0, command: Command::Tempo { bpm: 120.0, beats_per_bar: 4 } };
+    let mut wrong = Vec::new();
+    let mut check = |what: &str, left: &[f32], loud: bool| {
+        let worst = clicks_in(left, HZ);
+        println!("{what}: {worst:.5}, rms {:.3}", rms(left));
+        if worst >= CLICK || (loud && rms(left) < 0.02) {
+            wrong.push(format!("{what}: a jump of {worst}, rms {}", rms(left)));
+        }
+    };
+    check("start", &session.run(&tone(3.0), &[headphones, tempo], 1.0).left(), true);
+    for part in ["Verse", "Chorus"] {
+        let record = |at_s| tap(at_s, LoopAction::Record, Some(part));
+        let run = session.run(&tone(9.0), &[record(0.1), record(6.0)], 5.0);
+        // Counting in clicks, for a bar.
+        check(part, &run.left()[(2.2 * SR) as usize..], true);
+        check("stop", &session.run(&[], &[tap(0.5, LoopAction::Stop, None)], 2.0).left(), false);
+    }
+    let st = session.guitar.loop_state();
+    assert!(st.slot_bars[1] > 0 && st.slot_bars[2] > 0, "{st:?}");
+    check("parts", &session.run(&[], &[play(0.1, "Verse"), play(3.0, "Chorus")], 12.0).left(), true);
+    check("stop", &session.run(&[], &[tap(0.5, LoopAction::Stop, None)], 2.0).left(), false);
+    for bpm in [140.0, 90.0] {
+        let run = session.run(&[], &[Tap { at_s: 0.1, command: Command::Retime { bpm } }], 3.0);
+        assert!(run.events.iter().any(|(_, e)| *e == LoopStatus::Retimed { bpm }), "{:?}", run.events);
+        check("another tempo", &session.run(&[], &[play(0.1, "Verse"), play(3.0, "Chorus")], 12.0).left(), true);
+        check("stop", &session.run(&[], &[tap(0.5, LoopAction::Stop, None)], 2.0).left(), false);
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The parts play faster, the click with them, and back at the recorded tempo they are what was recorded.
+#[test]
+fn recorded_parts_play_at_another_tempo_and_go_back() {
+    let session = Session::start(Params::default(), 4.0);
+    let verse = Player { repeats: 3, ..Player::default() }.play();
+    let (first, last) = (verse.downbeats[0] as f32 / SR, *verse.downbeats.last().unwrap() as f32 / SR);
+    let run = session.run(&verse.audio, &[take(first - 0.5), take(last + 0.1)], 1.0);
+    let (slot, bars, recorded, _) = took(&run).expect("the verse");
+    let retime = |bpm: f32| {
+        let run = session.run(&[], &[Tap { at_s: 0.05, command: Command::Retime { bpm } }], 3.0);
+        run.events.into_iter().map(|(_, e)| e).collect::<Vec<_>>()
+    };
+    let refused = retime(120.0);
+    assert!(refused.iter().any(|e| matches!(e, LoopStatus::Refused { .. })), "while it plays: {refused:?}");
+    session.run(&[], &[tap(0.05, LoopAction::Stop, None)], 2.0);
+
+    let dir = std::env::temp_dir().join(format!("guitar_pal_retime_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let export = |name: &str| {
+        let path = dir.join(name);
+        let done = session.guitar.export_wav(Export::Part(slot), path.clone());
+        session.run(&vec![0.0; SR as usize], &[], 1.0);
+        done.recv_timeout(std::time::Duration::from_secs(20)).unwrap().unwrap();
+        guitar_pal::song::read_wav(&path).unwrap().1
+    };
+    let original = export("original.wav");
+    let refused = retime(2.5 * recorded);
+    assert!(refused.iter().any(|e| matches!(e, LoopStatus::Refused { why, .. } if why == "range")), "{refused:?}");
+
+    let events = retime(120.0);
+    assert!(events.contains(&LoopStatus::Retimed { bpm: 120.0 }), "{events:?}");
+    let st = session.guitar.loop_state();
+    assert_eq!((st.bpm, st.click_bpm, st.slot_bars[slot]), (120.0, 120.0, bars));
+    let faster = export("faster.wav");
+    assert_eq!(faster.len(), 2 * (bars as f32 * 2.0 * SR) as usize);
+    assert!((rms(&faster) / rms(&original) - 1.0).abs() < 0.15, "{} was {}", rms(&faster), rms(&original));
+
+    let events = retime(recorded.round());
+    assert!(events.contains(&LoopStatus::Retimed { bpm: recorded }), "{events:?}");
+    let back = export("back.wav");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(back.len(), original.len());
+    let off = back.iter().zip(&original).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(off < 1e-3, "not what was recorded: {off}");
 }

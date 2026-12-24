@@ -62,11 +62,15 @@ func to_data() -> Dictionary:
 	return {"order": order, "song": arranged, "name": name}
 
 
-## The loops of a saved song are on their way in; `data` is its `to_data`.
-func begin_loading(data: Dictionary, song_name: String) -> void:
+## The loops of a saved song are on their way in, one for each of `slots`; `data` is its `to_data`. Where the two
+## differ, the loops decide.
+func begin_loading(data: Dictionary, song_name: String, slots: Array) -> void:
 	clear()
 	name = song_name
-	_loading = data
+	var saved: Array = data.get("order", [])
+	var wanted := saved.filter(func(s: int) -> bool: return s in slots)
+	wanted.append_array(slots.filter(func(s: int) -> bool: return not s in wanted))
+	_loading = {"order": wanted, "song": data.get("song", [])}
 
 
 func is_loading() -> bool:

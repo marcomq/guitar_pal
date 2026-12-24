@@ -1,6 +1,6 @@
 //! What happens to every block of microphone, whatever drives it: the clean `fx::Chain::front`, the looper (it
-//! records that clean signal and adds the loops), `fx::Chain::back` with the effects on both, and on top a
-//! finished song to play along with. The display gets pairs in mono: the microphone as the front left it, so the
+//! records that clean signal and adds the loops), `fx::Chain::back` with the effects on both, and on top the
+//! metronome and a finished song to play along with. The display gets pairs in mono: the microphone as the front left it, so the
 //! flower follows the playing even when it isn't heard, and the result. The cpal output callback (`duplex.rs`)
 //! and the emulated device (`memory.rs`) both run it, so a test on the emulator runs the same code as the phone.
 
@@ -27,6 +27,7 @@ pub struct Process {
     pub left: Box<[f32]>,
     pub right: Box<[f32]>,
     mic: Box<[f32]>,
+    clicks: Box<[f32]>,
 }
 
 impl Process {
@@ -48,6 +49,7 @@ impl Process {
             left: vec![0.0; MAX_FRAMES].into_boxed_slice(),
             right: vec![0.0; MAX_FRAMES].into_boxed_slice(),
             mic: vec![0.0; MAX_FRAMES].into_boxed_slice(),
+            clicks: vec![0.0; MAX_FRAMES].into_boxed_slice(),
         }
     }
 
@@ -71,8 +73,12 @@ impl Process {
         while let Some(cmd) = io.next_command() {
             looper.command(cmd, io);
         }
-        looper.process(left, right, io);
+        let clicks = &mut self.clicks[..n];
+        looper.process(left, right, clicks, io);
         self.chain.back(left, right);
+        for ((l, r), c) in left.iter_mut().zip(right.iter_mut()).zip(clicks.iter()) {
+            (*l, *r) = ((*l + c).clamp(-1.0, 1.0), (*r + c).clamp(-1.0, 1.0));
+        }
         let (backing, io) = &mut self.backing;
         io.run(backing, left, right);
         self.latency.run(mic, left, right);

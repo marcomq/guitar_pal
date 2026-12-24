@@ -10,6 +10,8 @@
 //! pitch     YIN: the pitch of a single note
 //! chord     chromagram and chord templates (from the crate song_parts)
 //! rhythm    onsets (spectral flux), tempo and beat phase (from the crate song_parts)
+//! strike    when a string is struck, on the audio thread, to compare it with the beat
+//! stretch   another tempo for a loop, at the same pitch
 //! clock     the bar grid: sample position ↔ bar, beat and phase at a set tempo and meter
 //! repeat    finds the loop in a take: period, start, bars and tempo, or whole bars of one pass
 //! backing   a finished song to play along with: from any section, or one section over and over
@@ -34,6 +36,8 @@ pub mod params;
 pub mod pitch;
 pub mod repeat;
 pub mod reverb;
+pub mod stretch;
+pub mod strike;
 
 pub use chain::Chain;
 pub use params::Params;
