@@ -204,7 +204,7 @@ pub struct Tap {
 }
 
 pub fn tap(at_s: f32, action: LoopAction, slot: Option<&'static str>) -> Tap {
-    Tap { at_s, command: Command::Loop { action, slot: slot.map(String::from), late_ms: 0 } }
+    Tap { at_s, command: Command::Loop { action, slot: slot.map(String::from) } }
 }
 
 /// The record button.
@@ -222,6 +222,15 @@ pub struct Run {
 impl Run {
     pub fn left(&self) -> Vec<f32> {
         self.out.iter().step_by(2).copied().collect()
+    }
+}
+
+/// Keeps the emulated device running in real time for `seconds`, while the test waits for the `Guitar`.
+pub fn feed_silence(seconds: f32) {
+    let inp = get_or_create_channel(&MemoryConfig::new(audio::IN, Some(audio::memory::CAPACITY)));
+    for _ in 0..(seconds * SR) as usize / BLOCK {
+        inp.sender.send_blocking(vec![audio::memory::pcm(&[0.0; BLOCK])]).expect("feed the emulated mic");
+        std::thread::sleep(Duration::from_secs_f32(BLOCK as f32 / SR));
     }
 }
 

@@ -1,7 +1,8 @@
 extends Control
 ## A block just above the pedal, beside the flower and never over it: the song as a chain of parts, the note,
 ## chord and tempo with the beats of the bar, and on the right a small circle of fifths (the note sounding, the
-## chord's tones) ringed by the progress of the part playing. main.gd fills the fields every frame.
+## chord's tones) ringed by the progress of the part playing. When the pedal reaches up to the flower, only the
+## wheel, note, chord and tempo are left, in the corners beside it. What is played comes from `listen`, the rest from main.gd every frame.
 
 const FIFTHS := ["C", "G", "D", "A", "E", "B", "F♯", "D♭", "A♭", "E♭", "B♭", "F"]
 const LETTERS := ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
@@ -16,6 +17,11 @@ const WHEEL_R := 64.0
 ## From the wheel's centre to the outside of its progress arc.
 const WHEEL_OUT := WHEEL_R + 26.0
 const HEIGHT := 2.0 * WHEEL_OUT + 8.0
+## Where the flower sits and how far its petals reach while it is quiet, as part of the height (flower.gdshader).
+const FLOWER_AT := 0.2
+const FLOWER_REACH := 0.16
+## From the edge of the screen when the wheel stands beside the flower.
+const CORNER_MARGIN := 8.0
 
 ## The labels above and the pedal below: the block sits on the pedal, and only if it fits under the labels.
 var top: Control
@@ -26,6 +32,8 @@ var note_text := ""
 var cents := 0.0
 var chord := ""
 var bpm := 0.0
+## 1 on a beat heard, falling to 0 until the next.
+var pulse := 0.0
 var loop: Dictionary = {}
 ## The song as [name, colour]; `song_at` the part playing, -1 for none.
 var song: Array = []
@@ -36,7 +44,26 @@ var _chord_root := -1
 var _last_note := ""
 
 
-func set_chord(name: String) -> void:
+func listen(guitar: Node) -> void:
+	guitar.note.connect(func(name: String, midi: int, off: float) -> void:
+		note_text = name
+		note_pc = midi % 12
+		cents = off)
+	guitar.note_off.connect(func(_midi: int) -> void:
+		note_text = ""
+		note_pc = -1)
+	guitar.chord.connect(_set_chord)
+	guitar.beat.connect(func(tempo: float) -> void:
+		bpm = tempo
+		pulse = 1.0)
+	guitar.beat_off.connect(func() -> void: bpm = 0.0)
+
+
+func _process(delta: float) -> void:
+	pulse = lerpf(pulse, 0.0, 1.0 - exp(-delta * 6.0))
+
+
+func _set_chord(name: String) -> void:
 	chord = name
 	_chord_pcs = []
 	_chord_root = -1
@@ -56,6 +83,10 @@ func _draw() -> void:
 	var bottom := (pedal.get_global_rect().position.y if pedal else size.y) - 10.0
 	var y := bottom - HEIGHT
 	if top and y < top.get_global_rect().end.y:
+		return
+	if y < FLOWER_AT * size.y + FLOWER_REACH * minf(size.y, size.x * 16.0 / 9.0):
+		_draw_corner(font, bottom)
+		_draw_wheel(font, Vector2(size.x - CORNER_MARGIN - WHEEL_OUT, y + 4.0 + WHEEL_OUT))
 		return
 	var wheel := Vector2(size.x - MARGIN - WHEEL_OUT, y + 4.0 + WHEEL_OUT)
 	var left := Rect2(MARGIN, y, wheel.x - WHEEL_OUT - 12.0 - MARGIN, HEIGHT)
@@ -116,6 +147,18 @@ func _draw_music(font: Font, box: Rect2) -> void:
 		var t := "%d BPM" % roundi(bpm)
 		var w := font.get_string_size(t, HORIZONTAL_ALIGNMENT_LEFT, -1, 24).x
 		_text(font, Vector2(box.end.x - w, box.position.y + 160.0), t, 24, Color(CREAM, 0.75))
+
+
+## Tempo, chord and note above one another, left of the flower.
+func _draw_corner(font: Font, bottom: float) -> void:
+	if note_text != "":
+		_last_note = note_text
+	var live := note_text != ""
+	var c := IN_TUNE if live and absf(cents) <= 5.0 else CREAM
+	_text(font, Vector2(MARGIN, bottom - 12.0), _last_note, 48, Color(c, 1.0 if live else 0.35))
+	_text(font, Vector2(MARGIN, bottom - 68.0), chord, 36, tint.lightened(0.35))
+	if bpm > 0.0:
+		_text(font, Vector2(MARGIN, bottom - 116.0), "%d BPM" % roundi(bpm), 24, Color(CREAM, 0.75))
 
 
 ## A dot per beat of the bar; the one sounding now swells and fades with it.

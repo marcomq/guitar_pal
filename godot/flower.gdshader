@@ -1,10 +1,9 @@
 shader_type canvas_item;
 
 // A flower with a loudspeaker at its heart, moved by the microphone: loudness, FFT spectrum (40 Hz .. 16 kHz,
-// 0..1) and waveform (-1..1); the water around it by the output's loudness (`out_rms`), e.g. a loop playing. After the visuals of flono (same author). `tint` is the colour of what plays; `alarm`
-// 0..1 turns it towards magenta while the feedback guard holds a howl down; `rim_glow` brightens the speaker's rim.
+// 0..1) and waveform (-1..1); the water around it by the output's loudness (`out_rms`), e.g. a loop playing.
+// After the visuals of flono (same author). `tint` is the colour of what plays; `rim_glow` brightens the speaker's rim.
 uniform vec4 tint : source_color = vec4(0.1, 0.55, 0.45, 1.0);
-uniform float alarm = 0.0;
 uniform float rim_glow = 1.0;
 // Where the flower sits, in UV.
 uniform vec2 flower_at = vec2(0.5, 0.2);
@@ -111,7 +110,9 @@ vec4 petal_layer(float psi, float r, float rr, float phase, float reach) {
 
 void fragment() {
 	vec2 res = 1.0 / SCREEN_PIXEL_SIZE;
-	vec2 p = (UV - flower_at) * vec2(res.x / res.y, 1.0);
+	// As large as the height allows, but on screens taller than 9:16 no wider than the screen.
+	float aspect = res.x / res.y;
+	vec2 p = (UV - flower_at) * vec2(aspect, 1.0) * max(1.0, 0.5625 / aspect);
 	float r = length(p);
 	// 0 at the bottom (lows) .. 1 at the top (highs), mirrored left/right.
 	float psi = atan(p.x, p.y);
@@ -120,8 +121,7 @@ void fragment() {
 	float loud = clamp(rms * 9.0, 0.0, 2.0);
 	float flow = clamp(out_rms * 9.0, 0.0, 2.0);
 	float ring_r = 0.12 + 0.03 * loud;
-	vec3 lit = mix(tint.rgb, vec3(0.9, 0.2, 0.75), clamp(alarm, 0.0, 1.0));
-	vec3 base = max(lit, vec3(0.06, 0.09, 0.14));
+	vec3 base = max(tint.rgb, vec3(0.06, 0.09, 0.14));
 	float drift = sin(TIME * 0.12) * 0.25;
 	vec2 dir = p / max(r, 1e-4);
 	float rr = ring_r + 0.004 * sin(TIME * 0.4);
@@ -176,7 +176,7 @@ void fragment() {
 	}
 	col += hue(base, drift + 0.15) * 0.6 * rim_glow * exp(-abs(r - rr) * 220.0 / sqrt(rim_glow));
 
-	col += lit * (0.12 + 0.18 * loud) * exp(-r * r * 30.0);
+	col += tint.rgb * (0.12 + 0.18 * loud) * exp(-r * r * 30.0);
 
 	col *= mix(0.6, 1.0, smoothstep(0.95, 0.2, r));
 	col = 1.0 - exp(-col * 1.15);

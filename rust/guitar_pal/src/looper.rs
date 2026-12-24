@@ -7,261 +7,52 @@
 //!   [loop.status] ◄── Reporter thread ◄── ring ◄── LoopEvent         buffers it lets go ──► dropped here
 //! ```
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::JoinHandle;
-use std::time::Duration;
+mod ends;
+mod names;
+mod status;
+#[cfg(test)]
+mod tests;
 
-use fx::looper::{LoopCommand, LoopEvent, LoopState, Refusal, SLOTS, SONG_PARTS, Sink, Switch, slot_buffer};
-use mq_bridge::{CanonicalMessage, Publisher};
-use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use fx::looper::{
+    DEFAULT_TAKE_S, LoopCommand, LoopState, MAX_FADE_S, SLOTS, SONG_PARTS, Switch, export_buffer, layer_buffer,
+    ring_buffer, slot_buffer,
+};
 
 use crate::take::Job;
+
+pub(crate) use ends::Reporter;
+pub use ends::{Exported, LoopAudio, LoopReports};
+use names::same;
+pub use names::{DEFAULT_NAMES, PART_NAMES, Slots};
+pub use status::{LoopAction, LoopStatus};
 
 /// Commands waiting for the audio thread; a few at a time are plenty.
 const COMMANDS: usize = 32;
 /// Events and returned buffers: room for more than the commands can cause between two looks.
 const EVENTS: usize = 256;
-const IDLE: Duration = Duration::from_millis(5);
-/// The most a command may reach back: speech takes 1-2 s, far less than the ring's 30 s.
-const MAX_LATE_MS: u32 = 4000;
 
-pub const DEFAULT_NAMES: [&str; SLOTS] = ["Intro", "Verse", "Chorus", "Bridge", "Solo", "Outro", "Loop 7", "Loop 8"];
-/// Other words for a default name, lower case: German ones, and how Parakeet writes English ones said in German.
-/// The names offered for a part; new parts get them in this order, without the intro: Verse, Chorus, ...
-pub const PART_NAMES: [&str; 5] = ["Intro", "Verse", "Chorus", "Bridge", "Solo"];
-pub(crate) const SYNONYMS: [(&str, &str); 3] = [("strophe", "verse"), ("refrain", "chorus"), ("korus", "chorus")];
-
-/// What to do with a slot, on `[fx.control]` as `Command::Loop`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LoopAction {
-    /// The one button per slot: record it when empty, end the take when it is recording, else play it.
-    Select,
-    /// Record it, also over what it holds.
-    Record,
-    /// Without a slot: the one that played last, else the first that holds a loop.
-    Play,
-    Clear,
-    /// Stop on the next bar line; needs no slot.
-    Stop,
-    /// Stop at once and clear every slot; needs no slot.
-    Reset,
-}
-
-/// What travels on `[loop.status]`: `fx::looper::LoopEvent`, slots by index (`Guitar::slot_names`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum LoopStatus {
-    CountIn {
-        slot: usize,
-    },
-    Recording {
-        slot: usize,
-    },
-    Recorded {
-        slot: usize,
-        bars: u32,
-    },
-    Playing {
-        slot: usize,
-    },
-    Queued {
-        slot: usize,
-    },
-    Stopped,
-    Cleared {
-        slot: usize,
-    },
-    /// From a saved song.
-    Loaded {
-        slot: usize,
-        bars: u32,
-    },
-    Tempo {
-        bpm: f32,
-        beats_per_bar: u32,
-    },
-    /// `why`: empty, busy, tempo or slot.
-    Refused {
-        slot: Option<usize>,
-        why: String,
-    },
-    /// The record button: everything played from now on counts.
-    Listening,
-    /// While listening: what the take holds so far.
-    Hearing {
-        bars: u32,
-        passes: u32,
-        bpm: f32,
-    },
-    /// The second tap: the loop is being cut.
-    Cutting,
-    /// The take plays as `slot`; `choices` are the bar counts `Command::TakeLength` may still pick.
-    Took {
-        slot: usize,
-        bars: u32,
-        bpm: f32,
-        passes: u32,
-        choices: Vec<u32>,
-    },
-    /// No loop came of the take; `why`: silence, full (all slots hold one) or busy.
-    Missed {
-        why: String,
-    },
-}
-
-impl LoopStatus {
-    pub fn to_message(&self) -> CanonicalMessage {
-        CanonicalMessage::from(serde_json::to_string(self).unwrap_or_default())
-    }
-}
-
-impl From<LoopEvent> for LoopStatus {
-    fn from(e: LoopEvent) -> Self {
-        match e {
-            LoopEvent::CountIn { slot } => Self::CountIn { slot },
-            LoopEvent::Recording { slot } => Self::Recording { slot },
-            LoopEvent::Recorded { slot, bars } => Self::Recorded { slot, bars },
-            LoopEvent::Playing { slot } => Self::Playing { slot },
-            LoopEvent::Queued { slot } => Self::Queued { slot },
-            LoopEvent::Stopped => Self::Stopped,
-            LoopEvent::Cleared { slot } => Self::Cleared { slot },
-            LoopEvent::Loaded { slot, bars } => Self::Loaded { slot, bars },
-            LoopEvent::Tempo { bpm, beats_per_bar } => Self::Tempo { bpm, beats_per_bar },
-            LoopEvent::Refused { slot, why } => {
-                let why = match why {
-                    Refusal::Empty => "empty",
-                    Refusal::Busy => "busy",
-                    Refusal::Tempo => "tempo",
-                    Refusal::Slot => "slot",
-                };
-                Self::Refused { slot, why: why.into() }
-            }
-        }
-    }
-}
-
-/// The names of the slots: found regardless of case and spaces around, with the German words for the defaults.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Slots {
-    names: [String; SLOTS],
-}
-
-impl Default for Slots {
-    fn default() -> Self {
-        Self { names: DEFAULT_NAMES.map(String::from) }
-    }
-}
-
-/// Names compare as `Slots::find` does: case-insensitive, beyond ASCII too.
-fn same(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
-}
-
-impl Slots {
-    pub fn names(&self) -> &[String; SLOTS] {
-        &self.names
-    }
-
-    pub fn find(&self, name: &str) -> Option<usize> {
-        let name = name.trim().to_lowercase();
-        let by = |n: &str| self.names.iter().position(|s| s.to_lowercase() == n);
-        by(&name).or_else(|| SYNONYMS.iter().find(|s| s.0 == name).and_then(|s| by(s.1)))
-    }
-
-    /// `false` for a slot out of range, an empty name, or one another slot has.
-    /// `base`, else "base 2", "base 3", ...: the first that no other slot holding a loop has.
-    pub fn numbered(&self, slot: usize, base: &str, bars: &[u32; SLOTS]) -> String {
-        let held = |n: &str| (0..SLOTS).any(|s| s != slot && bars[s] > 0 && same(&self.names[s], n));
-        (1..)
-            .map(|k| if k == 1 { base.to_string() } else { format!("{base} {k}") })
-            .find(|n| !held(n))
-            .unwrap_or_default()
-    }
-
-    /// Names `slot`; an empty slot of that name takes the old name of `slot` instead.
-    pub fn give(&mut self, slot: usize, name: &str) {
-        let name = name.trim();
-        if slot >= SLOTS || name.is_empty() {
-            return;
-        }
-        if let Some(other) = (0..SLOTS).find(|&s| s != slot && same(&self.names[s], name)) {
-            self.names[other] = self.names[slot].clone();
-        }
-        self.names[slot] = name.to_string();
-    }
-
-    pub fn rename(&mut self, slot: usize, name: &str) -> bool {
-        let name = name.trim();
-        let taken = self.find(name).is_some_and(|s| s != slot);
-        if slot >= SLOTS || name.is_empty() || taken {
-            return false;
-        }
-        self.names[slot] = name.to_string();
-        true
-    }
-}
-
-/// The audio thread's ends of the rings, for `Audio::start_with_looper`.
-pub struct LoopAudio {
-    commands: rtrb::Consumer<(LoopCommand, u64)>,
-    events: rtrb::Producer<LoopEvent>,
-    freed: rtrb::Producer<Box<[f32]>>,
-    exported: rtrb::Producer<Exported>,
-    captured: rtrb::Producer<(u64, Box<[f32]>)>,
-}
-
-/// A loop copied out of the looper: its slot, the stereo audio and how many frames of it hold the loop.
-pub type Exported = (usize, Box<[f32]>, u64, u64);
-
-impl LoopAudio {
-    /// The commands that came in since the last callback, each with how many frames ago it was meant.
-    pub fn next_command(&mut self) -> Option<(LoopCommand, u64)> {
-        self.commands.pop().ok()
-    }
-}
-
-impl Sink for LoopAudio {
-    fn event(&mut self, e: LoopEvent) {
-        let _ = self.events.push(e);
-    }
-
-    fn free(&mut self, buffer: Box<[f32]>) {
-        // Full only if the reporter stopped: then leak it rather than free on the audio thread.
-        if let Err(rtrb::PushError::Full(b)) = self.freed.push(buffer) {
-            std::mem::forget(b);
-        }
-    }
-
-    fn exported(&mut self, slot: usize, audio: Box<[f32]>, frames: u64, revision: u64) {
-        if let Err(rtrb::PushError::Full((_, b, _, _))) = self.exported.push((slot, audio, frames, revision)) {
-            std::mem::forget(b);
-        }
-    }
-
-    fn captured(&mut self, from: u64, audio: Box<[f32]>) {
-        if let Err(rtrb::PushError::Full((_, b))) = self.captured.push((from, audio)) {
-            std::mem::forget(b);
-        }
-    }
-}
-
-/// The reporter's ends: what the looper says, and the buffers it is done with.
-pub struct LoopReports {
-    events: rtrb::Consumer<LoopEvent>,
-    freed: rtrb::Consumer<Box<[f32]>>,
+/// What `Command::TrimTake` can choose from in a slot: the loop starts at bar `start` of the `available` ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrimRange {
+    pub start: u32,
+    pub available: u32,
+    /// The bars `Command::TakeLength` takes for the cut the app suggested; none once the take itself is gone.
+    pub suggested: Option<u32>,
 }
 
 /// Where `Command::Loop` goes: names to slots, allocation, the queue to the audio thread.
 pub struct Desk {
-    pub(crate) remote_output: bool,
-    pub(crate) remote_grid: Option<(f32, u32, Option<u64>)>,
     slots: Slots,
-    commands: rtrb::Producer<(LoopCommand, u64)>,
+    commands: rtrb::Producer<LoopCommand>,
     /// Set once the audio runs: its rate and the looper's state.
     attached: Option<(f32, Arc<LoopState>)>,
-    switch: Switch,
+    /// Seconds a loop fades out over on `LoopAction::Stop`; 0 stops at once.
+    stop_fade_s: f32,
+    /// The longest take the looper's ring holds, in seconds.
+    take_s: f32,
     /// The slot last asked to play.
     last: Option<usize>,
     exported: rtrb::Consumer<Exported>,
@@ -271,6 +62,13 @@ pub struct Desk {
     /// Counts `LoopAction::Reset`s: a take begun before one belongs to parts that are gone.
     generation: u64,
     slot_edits: [u64; SLOTS],
+    /// The slot the last take went to, as long as the whole take is kept, with its `slot_edits` then.
+    kept_take: Option<(usize, u64, TrimRange)>,
+    /// The name each slot's loop had before it was deleted or replaced, for `undo`: another part may take the
+    /// name meanwhile.
+    deleted: [Option<String>; SLOTS],
+    /// The same for the last edit sent, and the slot's revision before it: it counts once the looper has done it.
+    replacing: [Option<(Option<String>, u64)>; SLOTS],
 }
 
 impl Desk {
@@ -281,18 +79,20 @@ impl Desk {
         let (exported_tx, exported) = rtrb::RingBuffer::new(SLOTS);
         let (captured_tx, captured) = rtrb::RingBuffer::new(2);
         let desk = Self {
-            remote_output: false,
-            remote_grid: None,
             slots: Slots::default(),
             commands,
             attached: None,
-            switch: Switch::LoopEnd,
+            stop_fade_s: 0.0,
+            take_s: DEFAULT_TAKE_S,
             last: None,
             exported,
             captured,
             jobs: None,
             generation: 0,
             slot_edits: [0; SLOTS],
+            kept_take: None,
+            deleted: Default::default(),
+            replacing: Default::default(),
         };
         let audio = LoopAudio {
             commands: commands_rx,
@@ -324,6 +124,25 @@ impl Desk {
         self.slot_edits[slot]
     }
 
+    /// The whole last take can be trimmed as `range` until `slot` is edited; `None` once the take is gone.
+    pub(crate) fn keep_take(&mut self, kept: Option<(usize, TrimRange)>) {
+        self.kept_take = kept.map(|(slot, range)| (slot, self.slot_edits[slot], range));
+    }
+
+    /// The range of the last take, if `slot` still holds a cut of it.
+    pub(crate) fn kept_range(&self, slot: usize) -> Option<TrimRange> {
+        self.kept_take.filter(|&(s, edits, _)| s == slot && self.slot_edits[s] == edits).map(|k| k.2)
+    }
+
+    /// What the part in `slot` can be trimmed to: bars of the whole last take, or else of what the slot holds.
+    pub fn trim_range(&self, slot: usize) -> TrimRange {
+        self.kept_range(slot).unwrap_or_else(|| {
+            let Some((_, state)) = self.attached.as_ref().filter(|_| slot < SLOTS) else { return TrimRange::default() };
+            let st = state.snapshot();
+            TrimRange { start: st.slot_start[slot], available: st.slot_available[slot], suggested: None }
+        })
+    }
+
     pub(crate) fn set_jobs(&mut self, jobs: std::sync::mpsc::Sender<Job>) {
         self.jobs = Some(jobs);
     }
@@ -331,10 +150,6 @@ impl Desk {
     /// Hands `job` to the record button's thread.
     pub(crate) fn job(&self, job: Job) -> Result<(), String> {
         self.jobs.as_ref().ok_or("no record button")?.send(job).map_err(|_| "the record button stopped".to_string())
-    }
-
-    pub(crate) fn command(&mut self, cmd: LoopCommand) -> Result<(), String> {
-        self.send(cmd, 0)
     }
 
     pub(crate) fn take_captured(&mut self) -> Option<(u64, Box<[f32]>)> {
@@ -364,78 +179,113 @@ impl Desk {
     }
 
     /// Plays `parts` (slot, times) in turn, over and over: from the start, or `endless` without a leading intro.
+    /// An error for more than `SONG_PARTS`.
     pub fn song(&mut self, parts: &[(usize, u32)], endless: bool) -> Result<(), String> {
-        let len = parts.len().min(SONG_PARTS);
+        let len = parts.len();
         let mut song = [(0, 0); SONG_PARTS];
-        song[..len].copy_from_slice(&parts[..len]);
+        song.get_mut(..len).ok_or(format!("a song holds {SONG_PARTS} parts, not {len}"))?.copy_from_slice(parts);
         let intro =
             |&(s, _): &(usize, u32)| self.slots.names.get(s).is_some_and(|n| n.to_lowercase().starts_with("intro"));
         let again = if endless { song[..len].iter().position(|p| !intro(p)).unwrap_or(0) } else { 0 };
-        self.send(LoopCommand::Song { parts: song, len, again }, 0)
+        self.send(LoopCommand::Song { parts: song, len, again })
     }
 
-    pub fn rename(&mut self, slot: &str, name: &str) -> Result<(), String> {
-        let i = self.slots.find(slot).ok_or_else(|| format!("no slot named {slot}"))?;
-        if self.slots.rename(i, name) { Ok(()) } else { Err(format!("can't rename {slot} to {name:?}")) }
+    /// Whether `LoopAction::Stop` fades out, and over how many seconds; 0 stops at once.
+    pub fn set_stop_fade(&mut self, seconds: f32) {
+        self.stop_fade_s = if seconds.is_finite() { seconds.clamp(0.0, MAX_FADE_S) } else { 0.0 };
     }
 
-    /// Whether a queued slot takes over on the next bar line or once the playing loop is through.
-    pub fn set_switch_at_loop_end(&mut self, at_loop_end: bool) {
-        self.switch = if at_loop_end { Switch::LoopEnd } else { Switch::NextBar };
+    pub(crate) fn take_seconds(&self) -> f32 {
+        self.take_s
+    }
+
+    /// Sets how long a take can be; what was played before is no longer there to cut from.
+    pub(crate) fn set_take_seconds(&mut self, seconds: f32) -> Result<(), String> {
+        if seconds == self.take_s {
+            return Ok(());
+        }
+        let Some((rate, _)) = &self.attached else { return Err("the looper is not running".into()) };
+        self.send(LoopCommand::Ring { buffer: ring_buffer(*rate, seconds) })?;
+        self.take_s = seconds;
+        Ok(())
+    }
+
+    /// The volume of the part in `slot`: 1 as recorded, up to `fx::looper::MAX_GAIN`.
+    pub fn volume(&mut self, slot: usize, gain: f32) -> Result<(), String> {
+        self.send(LoopCommand::Volume { slot, gain })
     }
 
     pub fn act(&mut self, action: LoopAction, slot: Option<&str>) -> Result<(), String> {
-        self.act_late(action, slot, 0)
-    }
-
-    /// As `act`, for one said `late_ms` ago: the looper cuts on the bar line nearest to then.
-    pub fn act_late(&mut self, action: LoopAction, slot: Option<&str>, late_ms: u32) -> Result<(), String> {
         let Some((rate, state)) = self.attached.clone() else { return Err("the looper is not running".into()) };
-        let late = (late_ms.min(MAX_LATE_MS) as f32 * rate / 1000.0) as u64;
         let needs_slot = || {
             let name = slot.ok_or_else(|| format!("{action:?} needs a slot"))?;
             self.slots.find(name).ok_or_else(|| format!("no slot named {name}"))
         };
         let st = state.snapshot();
-        let record = |slot| LoopCommand::Record { slot, buffer: slot_buffer(rate, st.bpm, st.beats_per_bar) };
+        let take_s = self.take_s;
+        let record = |slot| LoopCommand::Record { slot, buffer: slot_buffer(rate, st.bpm, st.beats_per_bar, take_s) };
         let cmd = match action {
+            LoopAction::Stop if self.stop_fade_s > 0.0 => LoopCommand::FadeOut { seconds: self.stop_fade_s },
             LoopAction::Stop => LoopCommand::Stop,
             LoopAction::Reset => LoopCommand::Reset,
-            LoopAction::Clear => LoopCommand::Clear { slot: needs_slot()? },
+            LoopAction::Clear => LoopCommand::Delete { slot: needs_slot()? },
             LoopAction::Record => record(needs_slot()?),
             LoopAction::Play if slot.is_none() => {
                 let full = st.slot_bars.iter().position(|&b| b > 0);
                 let slot = st.playing.or(self.last).filter(|&s| st.slot_bars[s] > 0).or(full);
-                LoopCommand::Play { slot: slot.ok_or("no loop recorded yet")?, switch: self.switch }
+                LoopCommand::Play { slot: slot.ok_or("no loop recorded yet")?, switch: Switch::LoopEnd }
             }
-            LoopAction::Play => LoopCommand::Play { slot: needs_slot()?, switch: self.switch },
-            LoopAction::Select => {
-                let slot = needs_slot()?;
-                if st.recording == Some(slot) {
-                    // Ends the take; an empty buffer allocates nothing.
-                    LoopCommand::Record { slot, buffer: Box::new([]) }
-                } else if st.slot_bars[slot] > 0 {
-                    // Hands-free, a full slot also ends the take of another one.
-                    if let Some(other) = st.recording.filter(|&r| r != slot) {
-                        self.send(LoopCommand::Record { slot: other, buffer: Box::new([]) }, late)?;
-                    }
-                    LoopCommand::Play { slot, switch: self.switch }
-                } else {
-                    record(slot)
-                }
-            }
+            LoopAction::Play => LoopCommand::Play { slot: needs_slot()?, switch: Switch::LoopEnd },
         };
         if let LoopCommand::Play { slot, .. } = cmd {
             self.last = Some(slot);
         }
-        self.send(cmd, late)
+        self.send(cmd)
+    }
+
+    /// Takes back the last delete, retake or trim; again, and the newer loop returns. Else takes the newest layer
+    /// off. A deleted part gets its name back, numbered if another part has it by now.
+    pub fn undo(&mut self) -> Result<(), String> {
+        let Some((_, state)) = &self.attached else { return Err("the looper is not running".into()) };
+        let st = state.snapshot();
+        let slot = st.undo.ok_or("nothing to undo")?;
+        self.settle_name(slot);
+        self.send(LoopCommand::Undo { slot })?;
+        if st.slot_bars[slot] == 0
+            && let Some(name) = self.deleted[slot].take()
+        {
+            self.name_part(slot, &name, &st.slot_bars)?;
+        }
+        Ok(())
+    }
+
+    /// Puts the layer back that `undo` took off.
+    pub fn redo(&mut self) -> Result<(), String> {
+        let Some((_, state)) = &self.attached else { return Err("the looper is not running".into()) };
+        let slot = state.snapshot().redo.ok_or("nothing to redo")?;
+        self.send(LoopCommand::Redo { slot })
+    }
+
+    /// Records a layer over the part that plays; again, and it is done.
+    pub fn layer(&mut self) -> Result<(), String> {
+        let Some((rate, state)) = &self.attached else { return Err("the looper is not running".into()) };
+        let st = state.snapshot();
+        let slot = st.playing.ok_or("no part plays")?;
+        let bars = if st.layering { 0 } else { st.slot_bars[slot] };
+        self.send(LoopCommand::Layer { slot, buffer: layer_buffer(*rate, st.bpm, st.beats_per_bar, bars) })
     }
 
     /// Asks the looper for a copy of `slot`; it comes back through `take_export`.
     pub fn export(&mut self, slot: usize) -> Result<(), String> {
         let Some((rate, state)) = &self.attached else { return Err("the looper is not running".into()) };
         let st = state.snapshot();
-        self.send(LoopCommand::Export { slot, into: slot_buffer(*rate, st.bpm, st.beats_per_bar) }, 0)
+        let bars = st.slot_bars.get(slot).copied().unwrap_or(0);
+        self.send(LoopCommand::Export { slot, into: export_buffer(*rate, st.bpm, st.beats_per_bar, bars) })
+    }
+
+    /// Whether the audio is gone, which would answer an export.
+    pub fn is_silent(&self) -> bool {
+        self.exported.is_abandoned()
     }
 
     pub fn take_export(&mut self) -> Option<Exported> {
@@ -444,7 +294,7 @@ impl Desk {
 
     /// Puts `bars` bars of stereo audio at the looper's tempo into `slot`.
     pub fn load(&mut self, slot: usize, audio: Box<[f32]>, bars: u32) -> Result<(), String> {
-        self.send(LoopCommand::Load { slot, audio, bars }, 0)
+        self.send(LoopCommand::Load { slot, audio, bars })
     }
 
     /// Names every slot at once; `false`, and nothing changed, for an empty name or one used twice.
@@ -458,173 +308,68 @@ impl Desk {
     }
 
     pub fn tempo(&mut self, bpm: f32, beats_per_bar: u32) -> Result<(), String> {
-        self.send(LoopCommand::Tempo { bpm, beats_per_bar }, 0)
+        self.send(LoopCommand::Tempo { bpm, beats_per_bar })
     }
 
     pub fn metronome(&mut self, on: bool) -> Result<(), String> {
-        self.send(LoopCommand::Metronome(on), 0)
+        self.send(LoopCommand::Metronome(on))
     }
 
-    fn send(&mut self, cmd: LoopCommand, late: u64) -> Result<(), String> {
+    /// Whether `slot` holds a loop, and its revision.
+    fn slot_now(&self, slot: usize) -> (bool, u64) {
+        let Some((_, state)) = self.attached.as_ref().filter(|_| slot < SLOTS) else { return (false, 0) };
+        let revision = state.slot_revision[slot].load(Ordering::Relaxed);
+        (state.snapshot().slot_bars[slot] > 0, revision)
+    }
+
+    /// The name from before the last edit of `slot` is the one `undo` brings back, if the looper did that edit.
+    fn settle_name(&mut self, slot: usize) {
+        let revision = self.slot_now(slot).1;
+        if let Some((name, _)) = self.replacing[slot].take_if(|(_, before)| *before != revision) {
+            self.deleted[slot] = name;
+        }
+    }
+
+    pub(crate) fn send(&mut self, cmd: LoopCommand) -> Result<(), String> {
         let reset = matches!(cmd, LoopCommand::Reset);
+        let retime = matches!(cmd, LoopCommand::Retime { .. });
+        let undo = matches!(cmd, LoopCommand::Undo { .. });
+        let loaded = matches!(cmd, LoopCommand::Load { .. } | LoopCommand::Place { .. });
         let edit = match &cmd {
-            LoopCommand::Record { slot, buffer } | LoopCommand::RecordAligned { slot, buffer, .. }
-                if !buffer.is_empty() =>
-            {
-                Some(*slot)
-            }
+            LoopCommand::Record { slot, buffer } if !buffer.is_empty() => Some(*slot),
             LoopCommand::Clear { slot }
+            | LoopCommand::Delete { slot }
+            | LoopCommand::Undo { slot }
+            | LoopCommand::Redo { slot }
+            | LoopCommand::Layer { slot, .. }
             | LoopCommand::Load { slot, .. }
             | LoopCommand::Place { slot, .. }
-            | LoopCommand::Receive { slot, .. } => Some(*slot),
+            | LoopCommand::TrimRecorded { slot, .. } => Some(*slot),
             _ => None,
         };
-        self.commands.push((cmd, late)).map_err(|_| "the looper's queue is full".to_string())?;
+        // Read before the audio thread gets the command: a delete or a retake empties the slot.
+        let edit = edit.filter(|&slot| slot < SLOTS);
+        let (held, revision) = edit.map_or((false, 0), |slot| self.slot_now(slot));
+        if let Some(slot) = edit {
+            self.settle_name(slot);
+        }
+        self.commands.push(cmd).map_err(|_| "the looper's queue is full".to_string())?;
         if reset {
             self.generation += 1;
+            self.kept_take = None;
         }
-        if let Some(edits) = edit.and_then(|slot| self.slot_edits.get_mut(slot)) {
-            *edits += 1;
+        if reset {
+            (self.deleted, self.replacing) = Default::default();
+        }
+        if retime {
+            self.slot_edits.iter_mut().for_each(|edits| *edits += 1);
+        }
+        if let Some(slot) = edit {
+            if !undo && (held || loaded) {
+                self.replacing[slot] = Some((held.then(|| self.slots.names[slot].clone()), revision));
+            }
+            self.slot_edits[slot] += 1;
         }
         Ok(())
-    }
-}
-
-/// Publishes what the looper reports on `[loop.status]` and drops the buffers it let go.
-pub(crate) struct Reporter {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Reporter {
-    pub fn start(mut reports: LoopReports, status: Publisher) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
-        let thread = std::thread::Builder::new()
-            .name("guitar-loop".into())
-            .spawn(move || {
-                while !stopped.load(Ordering::Relaxed) {
-                    while reports.freed.pop().is_ok() {}
-                    let mut idle = true;
-                    while let Ok(e) = reports.events.pop() {
-                        idle = false;
-                        if let Err(e) = status.blocking_send(LoopStatus::from(e).to_message()) {
-                            eprintln!("guitar_pal: loop status: {e}");
-                        }
-                    }
-                    if idle {
-                        std::thread::sleep(IDLE);
-                    }
-                }
-            })
-            .ok();
-        Self { stop, thread }
-    }
-}
-
-impl Drop for Reporter {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn names_are_found_by_case_synonym_and_new_name() {
-        let mut s = Slots::default();
-        assert_eq!(s.find(" chorus "), Some(2));
-        assert_eq!(s.find("Strophe"), Some(1));
-        assert_eq!(s.find("REFRAIN"), Some(2));
-        assert_eq!(s.find("nope"), None);
-        assert!(s.rename(1, "Verse 2"));
-        assert_eq!(s.find("verse 2"), Some(1));
-        assert_eq!(s.find("strophe"), None);
-        assert!(!s.rename(0, "chorus"));
-        assert!(!s.rename(0, "  "));
-        assert!(!s.rename(SLOTS, "x"));
-    }
-
-    #[test]
-    fn select_records_an_empty_slot_and_ends_its_take() {
-        let (mut desk, mut audio, _) = Desk::new();
-        assert!(desk.act(LoopAction::Select, Some("verse")).is_err());
-        let state = Arc::new(LoopState::default());
-        desk.attach(8_000.0, state.clone());
-        assert!(desk.act(LoopAction::Play, None).is_err());
-        desk.act(LoopAction::Select, Some("Strophe")).unwrap();
-        assert!(
-            matches!(audio.next_command(), Some((LoopCommand::Record { slot: 1, buffer }, 0)) if !buffer.is_empty())
-        );
-        state.recording.store(1, Ordering::Relaxed);
-        desk.act(LoopAction::Select, Some("verse")).unwrap();
-        assert!(
-            matches!(audio.next_command(), Some((LoopCommand::Record { slot: 1, buffer }, 0)) if buffer.is_empty())
-        );
-        state.recording.store(-1, Ordering::Relaxed);
-        state.slot_bars[1].store(4, Ordering::Relaxed);
-        desk.set_switch_at_loop_end(true);
-        desk.act(LoopAction::Select, Some("verse")).unwrap();
-        assert!(matches!(audio.next_command(), Some((LoopCommand::Play { slot: 1, switch: Switch::LoopEnd }, 0))));
-        state.slot_bars[3].store(2, Ordering::Relaxed);
-        desk.act(LoopAction::Play, None).unwrap();
-        assert!(matches!(audio.next_command(), Some((LoopCommand::Play { slot: 1, .. }, 0))));
-
-        state.recording.store(2, Ordering::Relaxed);
-        desk.act_late(LoopAction::Select, Some("verse"), 500).unwrap();
-        assert!(
-            matches!(audio.next_command(), Some((LoopCommand::Record { slot: 2, buffer }, 4000)) if buffer.is_empty())
-        );
-        assert!(matches!(audio.next_command(), Some((LoopCommand::Play { slot: 1, .. }, 4000))));
-    }
-
-    #[test]
-    fn new_parts_are_named_in_turn_and_a_taken_name_gets_a_number() {
-        let (mut desk, mut audio, _) = Desk::new();
-        let mut bars = [0; SLOTS];
-        for (slot, want) in [(0, "Verse"), (1, "Chorus"), (2, "Bridge"), (3, "Solo"), (4, "Verse 2")] {
-            assert_eq!(desk.name_new_part(slot, &bars), want);
-            bars[slot] = 4;
-        }
-        let names = desk.slots().names().clone();
-        assert_eq!(names[..5], ["Verse", "Chorus", "Bridge", "Solo", "Verse 2"].map(String::from));
-        assert!(names.iter().enumerate().all(|(i, n)| !names[..i].contains(n)), "{names:?}");
-        assert_eq!(desk.name_part(3, "Intro", &bars).unwrap(), "Intro");
-        assert_eq!(desk.name_part(4, "Chorus", &bars).unwrap(), "Chorus 2");
-        assert_eq!(desk.name_part(1, "chorus", &bars).unwrap(), "chorus");
-        assert_eq!(desk.name_part(2, "Ä", &bars).unwrap(), "Ä");
-        assert_eq!(desk.name_part(0, "ä", &bars).unwrap(), "ä 2");
-        assert_eq!(desk.slots().find("Ä"), Some(2));
-
-        desk.song(&[(3, 1), (0, 2), (1, 1)], true).unwrap();
-        assert!(matches!(audio.next_command(), Some((LoopCommand::Song { len: 3, again: 1, .. }, 0))));
-        desk.song(&[(3, 1), (0, 2)], false).unwrap();
-        assert!(matches!(audio.next_command(), Some((LoopCommand::Song { len: 2, again: 0, .. }, 0))));
-    }
-
-    #[test]
-    fn a_loaded_loop_comes_back_as_an_export() {
-        let (mut desk, mut audio, _reports) = Desk::new();
-        let mut looper = fx::looper::Looper::new(8_000.0);
-        desk.attach(8_000.0, looper.state());
-        // 120 BPM in 4/4 at 8 kHz: 16 000 frames a bar, and 40 of seam.
-        let frames = 2 * 16_000 + 40;
-        desk.load(2, vec![0.25; 2 * frames].into(), 2).unwrap();
-        desk.export(2).unwrap();
-        let (mut left, mut right) = (vec![0.0; 256], vec![0.0; 256]);
-        for _ in 0..10 {
-            while let Some((cmd, late)) = audio.next_command() {
-                looper.command_late(cmd, late, &mut audio);
-            }
-            looper.process(&mut left, &mut right, &mut audio);
-        }
-        let (slot, pcm, got, _) = desk.take_export().expect("the export");
-        assert_eq!((slot, got), (2, frames as u64));
-        assert!(pcm[..2 * frames].iter().all(|&v| v == 0.25));
     }
 }

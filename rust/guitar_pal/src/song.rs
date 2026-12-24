@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
+use hound::{SampleFormat, WavSpec, WavWriter};
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
@@ -32,6 +32,13 @@ pub struct SavedLoop {
     pub slot: usize,
     pub bars: u32,
     pub file: String,
+    /// The part's volume, 1 as recorded; songs saved before 2026-12-21 have none.
+    #[serde(default = "as_recorded")]
+    pub gain: f32,
+}
+
+pub(crate) fn as_recorded() -> f32 {
+    1.0
 }
 
 /// The songs saved in `dir`, sorted by name.
@@ -52,6 +59,16 @@ pub fn folder(dir: &Path, name: &str) -> Result<PathBuf> {
     let name = name.trim();
     let plain = !name.is_empty() && !name.starts_with('.') && !name.ends_with(PART) && !name.contains(['/', '\\', ':']);
     if plain { Ok(dir.join(name)) } else { Err(err(format!("{name:?} can't be a song name"))) }
+}
+
+/// Deletes the song `name` from `dir`, with its loops. The name is taken as `list` gives it, spaces around it too.
+pub fn delete(dir: &Path, name: &str) -> Result<()> {
+    folder(dir, name)?;
+    let folder = dir.join(name);
+    if !folder.join(FILE).is_file() {
+        return Err(err(format!("there is no song {name:?}")));
+    }
+    fs::remove_dir_all(folder).map_err(io)
 }
 
 /// A file name for the loop in `slot` called `name`: "2 Verse.wav".
@@ -91,19 +108,7 @@ pub fn write_wav(path: &Path, rate: u32, stereo: &[f32]) -> Result<()> {
 
 /// The sample rate and the interleaved stereo of a WAV file; mono comes back on both channels.
 pub fn read_wav(path: &Path) -> Result<(u32, Vec<f32>)> {
-    let mut r = WavReader::open(path).map_err(|e| err(format!("{}: {e}", path.display())))?;
-    let spec = r.spec();
-    let samples: Vec<f32> = match spec.sample_format {
-        SampleFormat::Float => r.samples::<f32>().collect::<std::result::Result<_, _>>().map_err(wav)?,
-        SampleFormat::Int => {
-            let full = (1u64 << (spec.bits_per_sample - 1)) as f32;
-            let ints = r.samples::<i32>().collect::<std::result::Result<Vec<_>, _>>().map_err(wav)?;
-            ints.into_iter().map(|s| s as f32 / full).collect()
-        }
-    };
-    let channels = spec.channels.max(1) as usize;
-    let stereo = samples.chunks_exact(channels).flat_map(|f| [f[0], f[channels.min(2) - 1]]).collect();
-    Ok((spec.sample_rate, stereo))
+    Ok(song_parts::read_wav(path)?)
 }
 
 /// Interleaved stereo from one sample rate to another, by linear interpolation.
@@ -123,15 +128,15 @@ pub fn resample(stereo: &[f32], from: u32, to: u32) -> Vec<f32> {
     v
 }
 
-fn err(message: impl Into<String>) -> Error {
+pub(crate) fn err(message: impl Into<String>) -> Error {
     Error::Song(message.into())
 }
 
-fn io(e: std::io::Error) -> Error {
+pub(crate) fn io(e: std::io::Error) -> Error {
     err(e.to_string())
 }
 
-fn wav(e: hound::Error) -> Error {
+pub(crate) fn wav(e: hound::Error) -> Error {
     err(e.to_string())
 }
 
@@ -160,6 +165,35 @@ mod tests {
     }
 
     #[test]
+    fn a_song_from_before_volumes_plays_as_recorded() {
+        let old: SavedLoop = serde_json::from_str(r#"{"slot":1,"bars":2,"file":"2 Verse.wav"}"#).unwrap();
+        assert_eq!(old.gain, 1.0);
+    }
+
+    #[test]
+    fn only_the_song_itself_is_deleted() {
+        let dir = std::env::temp_dir().join(format!("guitar_pal_delete_{}", std::process::id()));
+        for name in ["Old", "Mine"] {
+            fs::create_dir_all(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join(FILE), "{}").unwrap();
+        }
+        fs::create_dir_all(dir.join("No song")).unwrap();
+        // Not saved by the app, but listed: the spaces are part of the name.
+        fs::create_dir_all(dir.join(" Mine ")).unwrap();
+        fs::write(dir.join(" Mine ").join(FILE), "{}").unwrap();
+        assert_eq!(list(&dir), [" Mine ", "Mine", "Old"]);
+        delete(&dir, " Mine ").unwrap();
+        assert_eq!(list(&dir), ["Mine", "Old"]);
+        delete(&dir, "Old").unwrap();
+        assert_eq!(list(&dir), ["Mine"]);
+        for bad in ["Old", "No song", "", "../Mine"] {
+            assert!(delete(&dir, bad).is_err(), "{bad:?}");
+        }
+        assert!(dir.join("No song").is_dir());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_song_is_written_and_read_back() {
         let dir = std::env::temp_dir().join(format!("guitar_pal_songs_{}", std::process::id()));
         let song = Song {
@@ -167,7 +201,7 @@ mod tests {
             beats_per_bar: 3,
             rate: 8_000,
             names: crate::looper::DEFAULT_NAMES.map(String::from).to_vec(),
-            loops: vec![SavedLoop { slot: 1, bars: 2, file: file_name(1, "Verse") }],
+            loops: vec![SavedLoop { slot: 1, bars: 2, file: file_name(1, "Verse"), gain: 0.5 }],
         };
         let pcm: Vec<f32> = (0..200).map(|i| i as f32 / 200.0).collect();
         let at = folder(&dir, "Test").unwrap();

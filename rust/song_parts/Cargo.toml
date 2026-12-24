@@ -1,0 +1,33 @@
+[package]
+name = "song_parts"
+description = "Finds the parts of a song (verse, chorus, ...) and marks them as locators in Ableton Live Sets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["audio", "music", "ableton", "song", "cli"]
+categories = ["multimedia::audio", "command-line-utilities"]
+
+[features]
+default = ["cli"]
+# The command line tool.
+cli = ["files", "dep:clap", "dep:serde_json"]
+# Song files and Live Sets; without it, only the analysis of samples.
+files = ["dep:flate2", "dep:hound", "dep:roxmltree", "dep:rubato", "dep:serde", "dep:symphonia", "dep:thiserror"]
+
+[[bin]]
+name = "song_parts"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"], optional = true }
+flate2 = { version = "1", optional = true }
+hound = { version = "3.5.1", optional = true }
+realfft = "3.5.1"
+roxmltree = { version = "0.21", optional = true }
+rubato = { version = "5.0.1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "id3v2"], optional = true }
+thiserror = { version = "2", optional = true }

@@ -8,6 +8,7 @@ use crate::params::Smoothed;
 
 const MAX_MS: f32 = 1600.0;
 const FEEDBACK_HIGHPASS_HZ: f32 = 150.0;
+const FEEDBACK_LOWPASS_HZ: f32 = 3422.291;
 
 pub struct Echo {
     sample_rate: f32,
@@ -16,7 +17,6 @@ pub struct Echo {
     time: Smoothed,
     lowpass: [OnePole; 2],
     highpass: [OnePole; 2],
-    tone: f32,
 }
 
 impl Echo {
@@ -24,23 +24,15 @@ impl Echo {
         let max = (MAX_MS / 1000.0 * sample_rate) as usize;
         let mut highpass = [OnePole::new(), OnePole::new()];
         highpass.iter_mut().for_each(|f| f.set_cutoff(sample_rate, FEEDBACK_HIGHPASS_HZ));
+        let mut lowpass = [OnePole::new(), OnePole::new()];
+        lowpass.iter_mut().for_each(|f| f.set_cutoff(sample_rate, FEEDBACK_LOWPASS_HZ));
         Self {
             sample_rate,
             left: DelayLine::new(max),
             right: DelayLine::new(max),
             time: Smoothed::new(sample_rate, 150.0, 380.0),
-            lowpass: [OnePole::new(), OnePole::new()],
+            lowpass,
             highpass,
-            tone: -1.0,
-        }
-    }
-
-    /// Once per block: `tone` 0..1 sets how dark the repeats get.
-    pub fn set_tone(&mut self, tone: f32) {
-        if tone != self.tone {
-            self.tone = tone;
-            let hz = 1500.0 * 2f32.powf(tone * 3.4);
-            self.lowpass.iter_mut().for_each(|f| f.set_cutoff(self.sample_rate, hz));
         }
     }
 
@@ -71,7 +63,6 @@ mod tests {
     fn repeats_alternate_left_and_right() {
         let sr = 48_000.0;
         let mut echo = Echo::new(sr);
-        echo.set_tone(1.0);
         let (mut l, mut r) = (Vec::new(), Vec::new());
         for i in 0..(sr as usize) {
             let (a, b) = echo.process(if i == 0 { 1.0 } else { 0.0 }, 380.0, 0.5);

@@ -1,11 +1,11 @@
 //! An emulated audio device on mq-bridge memory topics, for tests and offline runs without a phone:
 //!
 //! ```text
-//!   [audio.in] mono f32 at the device rate ──► thread: taps, Process (Chain + looper) ──► [audio.out] stereo f32
+//!   [audio.in] mono f32 at the device rate ──► thread: tap, Process (Chain + looper) ──► [audio.out] stereo f32
 //! ```
 //!
 //! Time moves only with the input: every frame in gives one frame out, so whoever feeds `[audio.in]` sets the
-//! pace (real time or faster). The taps for the guard and the listening thread are fed as by the microphone.
+//! pace (real time or faster). The tap for the listening thread is fed as by the microphone.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,12 +42,7 @@ pub struct Emulated {
 }
 
 impl Emulated {
-    pub fn start(
-        mut process: Process,
-        mut tap: rtrb::Producer<f32>,
-        mut listen: rtrb::Producer<f32>,
-        stats: Arc<Stats>,
-    ) -> Self {
+    pub fn start(mut process: Process, mut listen: rtrb::Producer<f32>, stats: Arc<Stats>) -> Self {
         let input = get_or_create_channel(&MemoryConfig::new(IN, Some(CAPACITY)));
         let output = get_or_create_channel(&MemoryConfig::new(OUT, Some(CAPACITY)));
         input.drain_messages();
@@ -65,12 +60,9 @@ impl Emulated {
                     };
                     for message in batch {
                         for block in samples(&message).chunks(MAX_FRAMES) {
-                            stats.input_burst.fetch_max(block.len(), Ordering::Relaxed);
-                            stats.output_burst.fetch_max(block.len(), Ordering::Relaxed);
                             let clipped = block.iter().filter(|s| s.abs() >= CLIPPED).count();
                             stats.input_clipped.fetch_add(clipped, Ordering::Relaxed);
                             for &s in block {
-                                let _ = tap.push(s);
                                 let _ = listen.push(s);
                             }
                             process.run(block);

@@ -4,8 +4,10 @@
 mod devices;
 mod duplex;
 pub mod memory;
+mod mic;
 mod process;
+mod unwrap;
 
-pub use devices::{MicSource, headphones_connected};
+pub use devices::{ANDROID_MICS, headphones_connected, mic_sources};
 pub use duplex::{Audio, AudioOptions, Stats};
 pub use memory::{IN, OUT};

@@ -11,6 +11,8 @@ crate-type = ["cdylib"]
 [dependencies]
 godot = { version = "0.5.6", features = ["api-4-7"] }
 guitar_pal.workspace = true
+mq-bridge = { version = "2.2.0", default-features = false, features = ["config"], optional = true }
 
 [features]
-voice = ["guitar_pal/voice"]
+# For godot/tests/app_test.gd only: the emulated audio device, driven from GDScript.
+emulated = ["dep:mq-bridge"]

@@ -1,5 +1,6 @@
 #!/bin/sh
-# Usage: ./build.sh test | demo | godot | android | release | install | log | version
+# Usage: ./build.sh test | test-ui | test-app | demo | godot | desktop | android | release | install | log | version
+# desktop: the app for this computer (macOS arm64, Linux x86_64, Windows x86_64 in Git Bash), packed in build/.
 # android: debug APK in build/; install: also installs it. demo: renders build/demo-*.wav to listen to.
 # release: signed with GODOT_ANDROID_KEYSTORE_RELEASE_PATH / _USER / _PASSWORD. The version comes from
 # rust/Cargo.toml; bump it, then tag the release as v<version>. version/code is major*10000 + minor*100 + patch,
@@ -11,15 +12,76 @@ NDK="${ANDROID_NDK_HOME:-/opt/homebrew/share/android-commandlinetools/ndk/29.0.1
 APK=build/guitar_pal.apk
 LIB=libguitar_pal_godot
 
-# Godot extension for macOS, then start the app.
-run_godot() {
-    (cd rust && cargo build --release -p guitar_godot)
-    mkdir -p godot/bin/macos
+# Godot extension for this computer; $1: Cargo features.
+build_lib() {
+    case "$(uname -s)" in
+        Darwin) os=macos; file=$LIB.dylib ;;
+        Linux) os=linux; file=$LIB.so ;;
+        MINGW* | MSYS*) os=windows; file=${LIB#lib}.dll ;;
+        *) echo "unsupported OS: $(uname -s)" >&2; exit 1 ;;
+    esac
+    (cd rust && cargo build --release -p guitar_godot --features "${1:-}")
+    mkdir -p "godot/bin/$os"
     # A new file, not an overwrite: macOS kills a process that maps a signed library changed in place.
-    rm -f "godot/bin/macos/$LIB.dylib"
-    cp "rust/target/release/$LIB.dylib" godot/bin/macos/
+    rm -f "godot/bin/$os/$file"
+    cp "rust/target/release/$file" "godot/bin/$os/"
     (cd godot && "$GODOT" --headless --import)
+}
+
+run_godot() {
+    build_lib
     "$GODOT" --path godot
+}
+
+# Godot can report a failed export with exit code 0; packing the missing files then stops the script.
+build_desktop() {
+    sync_version
+    build_lib
+    rm -rf "build/$os"
+    mkdir -p "build/$os"
+    case "$os" in
+        macos)
+            (cd godot && "$GODOT" --headless --export-release macOS)
+            # Godot's template is universal, the extension arm64 only: without this an Intel Mac starts a broken app.
+            app="build/macos/Guitar Pal.app"
+            exe="$app/Contents/MacOS/$(defaults read "$PWD/$app/Contents/Info" CFBundleExecutable)"
+            lipo "$exe" -thin arm64 -output "$exe"
+            codesign --force --sign - --preserve-metadata=identifier,entitlements,flags "$app"
+            codesign --verify --deep --strict "$app"
+            ditto -c -k --keepParent "$app" build/guitar_pal-macos-arm64.zip ;;
+        linux)
+            (cd godot && "$GODOT" --headless --export-release Linux)
+            strip --strip-debug "build/linux/$file"
+            tar -czf build/guitar_pal-linux-x86_64.tar.gz -C build/linux guitar_pal.x86_64 "$file" ;;
+        windows)
+            (cd godot && "$GODOT" --headless --export-release Windows)
+            (cd build/windows && powershell -NoProfile -Command \
+                "Compress-Archive -Force -ErrorAction Stop -Path guitar_pal.exe,$file -DestinationPath ../guitar_pal-windows-x86_64.zip") ;;
+    esac
+}
+
+# The screens, without a window or the audio engine. A script error doesn't fail Godot, hence the look at its output.
+test_ui() {
+    (cd godot && "$GODOT" --headless --import > /dev/null 2>&1) || true
+    godot_test ui_test "UI tests: ok" --quit-after 5000
+}
+
+# The real app with the real engine on an emulated audio device: presses every control and measures the sound.
+test_app() {
+    build_lib emulated > /dev/null
+    godot_test app_test "App tests: ok"
+}
+
+# Runs godot/tests/$1.gd, which ends with the line $2; the rest goes to Godot.
+godot_test() {
+    name=$1; ok=$2; status=0; shift 2
+    out=$("$GODOT" --headless --path godot --script "res://tests/$name.gd" "$@" 2>&1) || status=$?
+    if [ "$status" -ne 0 ] || ! echo "$out" | grep -q "^$ok\$" || echo "$out" | grep -q 'SCRIPT ERROR'; then
+        echo "$out" >&2
+        echo "$name failed (exit status $status)" >&2
+        exit 1
+    fi
+    echo "$ok"
 }
 
 demo() {
@@ -34,7 +96,7 @@ version() {
     sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -n 1
 }
 
-# Writes the Cargo version into the Android export preset.
+# Writes the Cargo version into the export presets.
 sync_version() {
     v=$(version)
     code=$(echo "$v" | awk -F. '/^[0-9]+\.[0-9]+\.[0-9]+$/ && $2 < 100 && $3 < 100 {
@@ -44,7 +106,8 @@ sync_version() {
         echo "version $v needs the form major.minor.patch, minor and patch below 100, code at most 2100000000" >&2
         exit 1
     }
-    sed "s/^version\/name=.*/version\/name=\"$v\"/; s/^version\/code=.*/version\/code=$code/" \
+    sed -E "s/^version\/name=.*/version\/name=\"$v\"/; s/^version\/code=.*/version\/code=$code/
+        s/^(application\/(short_|file_|product_)?version)=.*/\1=\"$v\"/" \
         godot/export_presets.cfg > godot/export_presets.cfg.tmp
     mv godot/export_presets.cfg.tmp godot/export_presets.cfg
 }
@@ -63,14 +126,17 @@ build_android() {
 }
 
 case "${1:-}" in
-    test) (cd rust && cargo test --workspace) ;;
+    test) test_ui; test_app; (cd rust && cargo test --workspace) ;;
+    test-ui) test_ui ;;
+    test-app) test_app ;;
     demo) demo ;;
     godot) run_godot ;;
+    desktop) build_desktop ;;
     android) build_android ;;
     release) EXPORT=export-release build_android ;;
     version) version ;;
     # A standalone call, so `set -e` stops on a failed build instead of installing an old APK.
     install) build_android && adb install -r "$APK" ;;
     log) adb logcat -s guitar_pal godot ;;
-    *) echo "usage: $0 test | demo | godot | android | release | install | log | version" >&2; exit 1 ;;
+    *) echo "usage: $0 test | test-ui | test-app | demo | godot | desktop | android | release | install | log | version" >&2; exit 1 ;;
 esac

@@ -56,7 +56,20 @@ impl Biquad {
         }
     }
 
-    /// A peaking EQ; with negative `gain_db` a notch of that depth. Keeps the state, so it can change while running.
+    pub fn notch(sample_rate: f32, hz: f32, q: f32) -> Self {
+        let (cos, alpha) = Self::omega(sample_rate, hz, q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: 1.0 / a0,
+            b1: -2.0 * cos / a0,
+            b2: 1.0 / a0,
+            a1: -2.0 * cos / a0,
+            a2: (1.0 - alpha) / a0,
+            ..Self::passthrough()
+        }
+    }
+
+    /// A peaking EQ of `gain_db` at `hz`. Keeps the state, so it can change while running.
     pub fn set_peaking(&mut self, sample_rate: f32, hz: f32, q: f32, gain_db: f32) {
         let (cos, alpha) = Self::omega(sample_rate, hz, q);
         let a = 10f32.powf(gain_db / 40.0);
@@ -66,6 +79,22 @@ impl Biquad {
         self.b2 = (1.0 - alpha * a) / a0;
         self.a1 = -2.0 * cos / a0;
         self.a2 = (1.0 - alpha / a) / a0;
+    }
+
+    /// Raises or lowers everything above (`high`) or below `hz` by `gain_db`. Keeps the state, like `set_peaking`.
+    pub fn set_shelf(&mut self, sample_rate: f32, hz: f32, gain_db: f32, high: bool) {
+        let (cos, alpha) = Self::omega(sample_rate, hz, std::f32::consts::FRAC_1_SQRT_2);
+        // The high shelf is the low one mirrored: cos and the odd coefficients change sign.
+        let sign = if high { -1.0 } else { 1.0 };
+        let cos = cos * sign;
+        let a = 10f32.powf(gain_db / 40.0);
+        let (up, down, slope) = (a + 1.0, a - 1.0, 2.0 * a.sqrt() * alpha);
+        let a0 = up + down * cos + slope;
+        self.b0 = a * (up - down * cos + slope) / a0;
+        self.b1 = sign * 2.0 * a * (down - up * cos) / a0;
+        self.b2 = a * (up - down * cos - slope) / a0;
+        self.a1 = sign * -2.0 * (down + up * cos) / a0;
+        self.a2 = (up + down * cos - slope) / a0;
     }
 
     fn omega(sample_rate: f32, hz: f32, q: f32) -> (f32, f32) {

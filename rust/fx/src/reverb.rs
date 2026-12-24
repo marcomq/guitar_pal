@@ -30,7 +30,7 @@ const EARLY: [(f32, f32, f32); 8] = [
 ];
 const DIFFUSION_MS: [f32; 4] = [1.7, 2.9, 4.3, 6.1];
 const DIFFUSION_GAIN: f32 = 0.6;
-const MAX_PREDELAY_MS: f32 = 100.0;
+const PREDELAY_MS: f32 = 15.0;
 /// The smallest room is this fraction of the largest.
 const MIN_SCALE: f32 = 0.25;
 /// Line length drift, in samples at 48 kHz, and its rates in Hz.
@@ -73,7 +73,6 @@ pub struct Settings {
     pub room: f32,
     pub decay_s: f32,
     pub tone: f32,
-    pub predelay_ms: f32,
     pub wood: f32,
 }
 
@@ -89,7 +88,6 @@ pub struct Reverb {
     early_level: f32,
     late_level: f32,
     scale: Smoothed,
-    predelay: Smoothed,
     /// Quadrature oscillators for the drift: (cos, sin) and their rotation per sample.
     lfo: [(f32, f32); N],
     lfo_step: [(f32, f32); N],
@@ -108,7 +106,7 @@ impl Reverb {
         input_highpass.set_cutoff(sample_rate, INPUT_HIGHPASS_HZ);
         Self {
             sample_rate,
-            pre: DelayLine::new(ms(MAX_PREDELAY_MS + early_max) as usize + 4),
+            pre: DelayLine::new(ms(PREDELAY_MS + early_max) as usize + 4),
             diffusion,
             lines: LINE_MS.map(|l| DelayLine::new((ms(l) + mod_depth) as usize + 4)),
             damping: std::array::from_fn(|_| OnePole::new()),
@@ -118,7 +116,6 @@ impl Reverb {
             early_level: EARLY_LEVEL,
             late_level: LATE_LEVEL,
             scale: Smoothed::new(sample_rate, 300.0, 0.6),
-            predelay: Smoothed::new(sample_rate, 100.0, 15.0),
             lfo: std::array::from_fn(|i| ((i as f32).cos(), (i as f32).sin())),
             lfo_step: MOD_HZ.map(|hz| ((TAU * hz / sample_rate).cos(), (TAU * hz / sample_rate).sin())),
             mod_depth,
@@ -127,14 +124,10 @@ impl Reverb {
         }
     }
 
-    /// Once per block: decay gains and damping follow `s`. The room size and pre-delay glide inside `process`.
+    /// Once per block: decay gains and damping follow `s`. The room size glides inside `process`.
     pub fn set(&mut self, s: Settings) {
         if self.settings.is_some_and(|old| {
-            old.decay_s == s.decay_s
-                && old.tone == s.tone
-                && old.room == s.room
-                && old.predelay_ms == s.predelay_ms
-                && old.wood == s.wood
+            old.decay_s == s.decay_s && old.tone == s.tone && old.room == s.room && old.wood == s.wood
         }) {
             return;
         }
@@ -161,7 +154,7 @@ impl Reverb {
         let Some(s) = self.settings else { return (0.0, 0.0) };
         let ms = self.sample_rate / 1000.0;
         let scale = self.scale.next(room_scale(s.room));
-        let predelay = self.predelay.next(s.predelay_ms.clamp(0.0, MAX_PREDELAY_MS)) * ms;
+        let predelay = PREDELAY_MS * ms;
 
         self.pre.write(self.input_highpass.highpass(x));
         let (mut early_l, mut early_r) = (0.0, 0.0);
@@ -233,7 +226,7 @@ mod tests {
     use super::*;
 
     fn settings(decay_s: f32) -> Settings {
-        Settings { room: 0.6, decay_s, tone: 0.5, predelay_ms: 10.0, wood: 0.0 }
+        Settings { room: 0.6, decay_s, tone: 0.5, wood: 0.0 }
     }
 
     fn energy(v: &[(f32, f32)]) -> f32 {
